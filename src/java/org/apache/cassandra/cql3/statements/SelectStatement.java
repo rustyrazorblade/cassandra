@@ -31,6 +31,7 @@ import java.util.NavigableSet;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import javax.annotation.concurrent.ThreadSafe;
@@ -120,8 +121,10 @@ import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaResultCache;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
@@ -136,6 +139,9 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.cql3.restrictions.StatementRestrictions.requiresAllowFilteringIfNotSpecified;
@@ -419,24 +425,31 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             query.trackWarnings();
         ResultMessage.Rows rows;
 
+        SchemaResultCache.Key cacheKey = schemaCacheKey(selectors, userLimit, userPerPartitionLimit);
+        // options and pageSize may have been reassigned above (top-K handling); capture stable values for the lambdas.
+        final QueryOptions execOptions = options;
+        final int execPageSize = pageSize;
+
         if (aggregationSpec == null && (pageSize <= 0 || (query.limits().count() <= pageSize) || query.isTopK()))
         {
-            rows = execute(query, options, state.getClientState(), selectors, nowInSec, userLimit, null, requestTime, unmask);
+            rows = executeCacheable(cacheKey, execPageSize,
+                                    () -> execute(query, execOptions, state.getClientState(), selectors, nowInSec, userLimit, null, requestTime, unmask));
         }
         else
         {
-            QueryPager pager = getPager(query, options);
-
-            rows = execute(state,
-                           Pager.forDistributedQuery(pager, cl, state.getClientState()),
-                           options,
-                           selectors,
-                           pageSize,
-                           nowInSec,
-                           userLimit,
-                           aggregationSpec,
-                           requestTime,
-                           unmask);
+            rows = executeCacheable(cacheKey, execPageSize, () -> {
+                QueryPager pager = getPager(query, execOptions);
+                return execute(state,
+                               Pager.forDistributedQuery(pager, cl, state.getClientState()),
+                               execOptions,
+                               selectors,
+                               execPageSize,
+                               nowInSec,
+                               userLimit,
+                               aggregationSpec,
+                               requestTime,
+                               unmask);
+            });
         }
         if (!SchemaConstants.isSystemKeyspace(table.keyspace))
             ClientRequestSizeMetrics.recordReadResponseMetrics(rows, restrictions, selection);
@@ -519,6 +532,82 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         try (PartitionIterator data = query.execute(options.getConsistency(), state, requestTime))
         {
             return processResults(data, options, selectors, nowInSec, userLimit, aggregationSpec, unmask, state);
+        }
+    }
+
+    /**
+     * Wraps a single-message execution with the epoch-keyed serialization cache for {@code system_schema.*}
+     * reads. On a cache hit the row payload is served without reading or re-serializing; the metadata is still
+     * encoded per request, so skip-metadata and result-metadata-id remain correct. A hit is only served when
+     * the request's page size can hold the whole (complete) result, so a paged client is never handed an
+     * over-sized page. Only complete results (no paging continuation) are cached. Ineligible queries
+     * ({@code key == null}) and epochs that are not yet available fall through to {@code executor} unchanged.
+     */
+    private ResultMessage.Rows executeCacheable(SchemaResultCache.Key key,
+                                                int pageSize,
+                                                Supplier<ResultMessage.Rows> executor)
+    {
+        if (key == null)
+            return executor.get();
+
+        long epoch = currentSchemaEpoch();
+        if (epoch < 0)
+            return executor.get();
+
+        SchemaResultCache cache = SchemaResultCache.instance;
+        SchemaResultCache.Entry hit = cache.get(epoch, key);
+        if (hit != null && (pageSize <= 0 || hit.rowCount() <= pageSize))
+            return new ResultMessage.Rows(ResultSet.fromPreserializedRows(hit.metadata().copy(), hit.rowBytes()));
+
+        ResultMessage.Rows rows = executor.get();
+        if (rows.result.metadata.getPagingState() == null) // a complete result, no paging continuation
+            cache.put(epoch, key, toCacheEntry(rows.result));
+        return rows;
+    }
+
+    /**
+     * Returns a cache key when this read is a bare full scan of a {@code system_schema} table (no key,
+     * clustering, index or filtering restriction, no aggregation, no top-K and no limit), otherwise null.
+     * Such a read's rows depend only on the epoch, the table and the requested columns, which the key and
+     * epoch fully capture.
+     */
+    private SchemaResultCache.Key schemaCacheKey(Selectors selectors, int userLimit, int userPerPartitionLimit)
+    {
+        if (!SchemaResultCache.instance.enabled())
+            return null;
+        if (!SchemaConstants.SCHEMA_KEYSPACE_NAME.equals(table.keyspace) || table.hasMaskedColumns())
+            return null;
+        if (userLimit != DataLimits.NO_LIMIT || userPerPartitionLimit != DataLimits.NO_LIMIT)
+            return null;
+        if (hasAggregation() || restrictions.isTopK())
+            return null;
+        if (restrictions.hasPartitionKeyRestrictions()
+            || restrictions.hasClusteringColumnsRestrictions()
+            || restrictions.usesSecondaryIndexing()
+            || restrictions.needFiltering(table))
+            return null;
+        return new SchemaResultCache.Key(table.id, selectors.getColumnFilter().toString());
+    }
+
+    private static long currentSchemaEpoch()
+    {
+        ClusterMetadata metadata = ClusterMetadata.currentNullable();
+        return metadata == null ? -1L : metadata.schema.lastModified().getEpoch();
+    }
+
+    private static SchemaResultCache.Entry toCacheEntry(ResultSet result)
+    {
+        ByteBuf buffer = Unpooled.buffer(result.encodedRowsSize());
+        try
+        {
+            result.encodeRows(buffer);
+            byte[] rowBytes = new byte[buffer.readableBytes()];
+            buffer.readBytes(rowBytes);
+            return new SchemaResultCache.Entry(result.metadata.copy(), rowBytes, result.size());
+        }
+        finally
+        {
+            buffer.release();
         }
     }
 

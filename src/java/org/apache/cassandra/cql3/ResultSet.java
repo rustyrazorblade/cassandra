@@ -47,6 +47,14 @@ public class ResultSet
     public final ResultMetadata metadata;
     public final List<List<byte[]>> rows;
 
+    /**
+     * When non-null, the row section of the native-protocol payload (the row count followed by the
+     * per-value bytes) is already serialized and is written verbatim instead of re-encoding {@link #rows}.
+     * The row encoding is protocol-version independent, so a payload built once can be reused across
+     * connections and protocol versions. Used by the epoch-keyed schema serialization cache.
+     */
+    private final byte[] preserializedRows;
+
     public ResultSet(ResultMetadata resultMetadata)
     {
         this(resultMetadata, new ArrayList<List<byte[]>>());
@@ -56,6 +64,51 @@ public class ResultSet
     {
         this.metadata = resultMetadata;
         this.rows = rows;
+        this.preserializedRows = null;
+    }
+
+    private ResultSet(ResultMetadata resultMetadata, byte[] preserializedRows)
+    {
+        this.metadata = resultMetadata;
+        this.rows = Collections.emptyList();
+        this.preserializedRows = preserializedRows;
+    }
+
+    /**
+     * Builds a ResultSet whose row section is already serialized. Encoding writes {@code preserializedRows}
+     * verbatim after the (freshly encoded) metadata. The metadata is still encoded per request, so
+     * skip-metadata, result-metadata-id and paging flags continue to be honoured by the caller.
+     */
+    public static ResultSet fromPreserializedRows(ResultMetadata resultMetadata, byte[] preserializedRows)
+    {
+        return new ResultSet(resultMetadata, preserializedRows);
+    }
+
+    /**
+     * Serializes only the row section (row count + per-value bytes) into {@code dest}. Protocol-version
+     * independent.
+     */
+    public void encodeRows(ByteBuf dest)
+    {
+        dest.writeInt(rows.size());
+        for (List<byte[]> row : rows)
+        {
+            // Only serialize the first columnCount values, even if the row has more: see ResultMetadata.names.
+            for (int i = 0; i < metadata.columnCount; i++)
+                CBUtil.writeValue(row.get(i), dest);
+        }
+    }
+
+    /** The serialized size of the row section produced by {@link #encodeRows(ByteBuf)}. */
+    public int encodedRowsSize()
+    {
+        int size = 4;
+        for (List<byte[]> row : rows)
+        {
+            for (int i = 0; i < metadata.columnCount; i++)
+                size += CBUtil.sizeOfValue(row.get(i));
+        }
+        return size;
     }
 
     public static ResultSet fromByteBufferRows(ResultMetadata resultMetadata, List<List<ByteBuffer>> bbRows)
@@ -190,24 +243,16 @@ public class ResultSet
         public void encode(ResultSet rs, ByteBuf dest, ProtocolVersion version)
         {
             ResultMetadata.codec.encode(rs.metadata, dest, version);
-            dest.writeInt(rs.rows.size());
-            for (List<byte[]> row : rs.rows)
-            {
-                // Note that we do only want to serialize only the first columnCount values, even if the row
-                // as more: see comment on ResultMetadata.names field.
-                for (int i = 0; i < rs.metadata.columnCount; i++)
-                    CBUtil.writeValue(row.get(i), dest);
-            }
+            if (rs.preserializedRows != null)
+                dest.writeBytes(rs.preserializedRows);
+            else
+                rs.encodeRows(dest);
         }
 
         public int encodedSize(ResultSet rs, ProtocolVersion version)
         {
-            int size = ResultMetadata.codec.encodedSize(rs.metadata, version) + 4;
-            for (List<byte[]> row : rs.rows)
-            {
-                for (int i = 0; i < rs.metadata.columnCount; i++)
-                    size += CBUtil.sizeOfValue(row.get(i));
-            }
+            int size = ResultMetadata.codec.encodedSize(rs.metadata, version);
+            size += rs.preserializedRows != null ? rs.preserializedRows.length : rs.encodedRowsSize();
             return size;
         }
     }
