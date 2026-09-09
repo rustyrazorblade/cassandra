@@ -81,6 +81,9 @@ public class SchemaResultCache
 
     private Generation generationFor(long epoch)
     {
+        // Rapid successive schema changes may rotate the generation more than once; a late reader at an older
+        // epoch can briefly rotate it backward. This only discards a few entries (a re-populate), never serves
+        // stale bytes, so it is a minor cache-warmth thrash, not a correctness concern.
         Generation gen = current.get();
         while (gen.epoch != epoch)
         {
@@ -117,33 +120,30 @@ public class SchemaResultCache
         }
     }
 
-    /** Identifies a cacheable schema read within an epoch: the table plus the requested column projection. */
+    /**
+     * Identifies a cacheable schema read within an epoch. Only a plain wildcard {@code SELECT *} is cacheable
+     * (see {@code SelectStatement.schemaCacheKey}), so every hit for a table has the same result shape and the
+     * table alone is a sufficient key; no column-projection component is needed and no collision is possible.
+     */
     public static final class Key
     {
         private final TableId tableId;
-        private final String columnFilter;
 
-        public Key(TableId tableId, String columnFilter)
+        public Key(TableId tableId)
         {
             this.tableId = tableId;
-            this.columnFilter = columnFilter;
         }
 
         @Override
         public boolean equals(Object o)
         {
-            if (this == o)
-                return true;
-            if (!(o instanceof Key))
-                return false;
-            Key key = (Key) o;
-            return tableId.equals(key.tableId) && columnFilter.equals(key.columnFilter);
+            return this == o || (o instanceof Key && tableId.equals(((Key) o).tableId));
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hash(tableId, columnFilter);
+            return Objects.hash(tableId);
         }
     }
 

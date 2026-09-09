@@ -71,13 +71,13 @@ public class SchemaResultCacheTest
         return new ResultSet(columnsMetadata(), data);
     }
 
-    private static byte[] encode(ResultSet rs)
+    private static byte[] encode(ResultSet rs, ProtocolVersion version)
     {
-        int size = ResultSet.codec.encodedSize(rs, ProtocolVersion.V5);
+        int size = ResultSet.codec.encodedSize(rs, version);
         ByteBuf buf = Unpooled.buffer(size);
         try
         {
-            ResultSet.codec.encode(rs, buf, ProtocolVersion.V5);
+            ResultSet.codec.encode(rs, buf, version);
             byte[] out = new byte[buf.readableBytes()];
             buf.readBytes(out);
             return out;
@@ -108,13 +108,29 @@ public class SchemaResultCacheTest
     public void cachedBytesAreIdenticalToUncachedPath()
     {
         ResultSet source = buildResultSet(500);
-        byte[] uncached = encode(source);
+        byte[] uncached = encode(source, ProtocolVersion.V5);
 
         // The cache stores the row payload plus a metadata template; a hit reconstructs the ResultSet.
         ResultSet fromCache = ResultSet.fromPreserializedRows(source.metadata.copy(), rowPayload(source));
-        byte[] cached = encode(fromCache);
+        byte[] cached = encode(fromCache, ProtocolVersion.V5);
 
         assertArrayEquals("cache hit must be byte-identical to the uncached encode", uncached, cached);
+    }
+
+    @Test
+    public void cachedBytesAreIdenticalAcrossProtocolVersions()
+    {
+        ResultSet source = buildResultSet(300);
+        // The cached row payload is protocol-version independent; at each supported version the reconstructed
+        // ResultSet must encode byte-identically to the inline path (metadata is encoded live per version).
+        byte[] payload = rowPayload(source);
+        for (ProtocolVersion version : new ProtocolVersion[]{ ProtocolVersion.V3, ProtocolVersion.V4, ProtocolVersion.V5 })
+        {
+            byte[] uncached = encode(source, version);
+            ResultSet fromCache = ResultSet.fromPreserializedRows(source.metadata.copy(), payload);
+            byte[] cached = encode(fromCache, version);
+            assertArrayEquals("cache hit must be byte-identical to the uncached encode at " + version, uncached, cached);
+        }
     }
 
     @Test
@@ -122,7 +138,7 @@ public class SchemaResultCacheTest
     {
         SchemaResultCache cache = new SchemaResultCache();
         ResultSet source = buildResultSet(200);
-        SchemaResultCache.Key key = new SchemaResultCache.Key(TableId.generate(), "*");
+        SchemaResultCache.Key key = new SchemaResultCache.Key(TableId.generate());
         SchemaResultCache.Entry entry = new SchemaResultCache.Entry(source.metadata.copy(), rowPayload(source), source.size());
 
         long epoch = 100L;
