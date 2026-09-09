@@ -547,6 +547,8 @@ public enum CassandraRelevantProperties
     SAI_VECTOR_SEARCH_MAX_TOP_K("cassandra.sai.vector_search.max_top_k", "1000"),
 
     SCHEMA_PULL_INTERVAL_MS("cassandra.schema_pull_interval_ms", "60000"),
+    /** Enables the epoch-keyed serialization cache for reads of {@code system_schema.*} tables. */
+    SCHEMA_RESULT_CACHE_ENABLED("cassandra.schema_result_cache.enabled", "true"),
     SCHEMA_UPDATE_HANDLER_FACTORY_CLASS("cassandra.schema.update_handler_factory.class"),
     SEARCH_CONCURRENCY_FACTOR("cassandra.search_concurrency_factor", "1"),
 
