@@ -425,7 +425,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             query.trackWarnings();
         ResultMessage.Rows rows;
 
-        SchemaResultCache.Key cacheKey = schemaCacheKey(selectors, userLimit, userPerPartitionLimit);
+        SchemaResultCache.Key cacheKey = schemaCacheKey(userLimit, userPerPartitionLimit);
         // options and pageSize may have been reassigned above (top-K handling); capture stable values for the lambdas.
         final QueryOptions execOptions = options;
         final int execPageSize = pageSize;
@@ -566,16 +566,22 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     }
 
     /**
-     * Returns a cache key when this read is a bare full scan of a {@code system_schema} table (no key,
-     * clustering, index or filtering restriction, no aggregation, no top-K and no limit), otherwise null.
-     * Such a read's rows depend only on the epoch, the table and the requested columns, which the key and
-     * epoch fully capture.
+     * Returns a cache key when this read is a bare, plain-wildcard full scan of a {@code system_schema} table,
+     * otherwise null. Eligibility is deliberately narrow so the result shape is fully determined by the table
+     * and the epoch: only a non-JSON, non-DISTINCT {@code SELECT *} with no per-column projection and no scalar,
+     * writetime or ttl selector qualifies (all of which make {@code selection.isWildcard()} false), and there
+     * must be no limit, aggregation, top-K, or partition/clustering/index/filtering restriction. Because every
+     * cached read of a table then has the identical shape, the key needs no column component and two
+     * differently-shaped reads can never collide. Drivers fetch the schema with {@code SELECT *}, so this still
+     * covers the hot path.
      */
-    private SchemaResultCache.Key schemaCacheKey(Selectors selectors, int userLimit, int userPerPartitionLimit)
+    private SchemaResultCache.Key schemaCacheKey(int userLimit, int userPerPartitionLimit)
     {
         if (!SchemaResultCache.instance.enabled())
             return null;
         if (!SchemaConstants.SCHEMA_KEYSPACE_NAME.equals(table.keyspace) || table.hasMaskedColumns())
+            return null;
+        if (!selection.isWildcard() || parameters.isJson || parameters.isDistinct)
             return null;
         if (userLimit != DataLimits.NO_LIMIT || userPerPartitionLimit != DataLimits.NO_LIMIT)
             return null;
@@ -586,7 +592,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             || restrictions.usesSecondaryIndexing()
             || restrictions.needFiltering(table))
             return null;
-        return new SchemaResultCache.Key(table.id, selectors.getColumnFilter().toString());
+        return new SchemaResultCache.Key(table.id);
     }
 
     private static long currentSchemaEpoch()

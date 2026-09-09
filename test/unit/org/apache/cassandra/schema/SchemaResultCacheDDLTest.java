@@ -23,9 +23,11 @@ import java.util.Set;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import com.datastax.driver.core.ColumnDefinitions;
 import com.datastax.driver.core.Row;
 import org.apache.cassandra.cql3.CQLTester;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -74,5 +76,43 @@ public class SchemaResultCacheDDLTest extends CQLTester
 
         // After the epoch bump the read must reflect the new schema (no stale cache hit).
         assertTrue("schema change must invalidate the cache", tableNames().contains(ks + '.' + freshTable));
+    }
+
+    /**
+     * Only a plain wildcard {@code SELECT *} is cacheable, so the cache key needs no column-shape component and
+     * two differently-shaped reads can never collide. Reordered projections, {@code SELECT JSON *}, scalar and
+     * writetime selectors, and DISTINCT must all be ineligible: a repeated read of each never produces a cache
+     * hit, and a {@code SELECT JSON *} is never served the plain-row bytes of a prior {@code SELECT *}.
+     */
+    @Test
+    public void ineligibleResultShapesAreNeverCached() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY)");
+
+        // A plain wildcard read is eligible and populates the cache for this epoch.
+        tableNames();
+
+        // A JSON wildcard read shares the (old) wildcard ColumnFilter but a different result shape; it must not
+        // be served the cached plain rows. The JSON result is a single "[json]" column.
+        com.datastax.driver.core.ResultSet json = executeNetWithoutPaging("SELECT JSON * FROM system_schema.tables");
+        ColumnDefinitions defs = json.getColumnDefinitions();
+        assertEquals("SELECT JSON * must not be served cached plain-row bytes", 1, defs.size());
+        assertEquals("[json]", defs.getName(0));
+
+        // Each differently-shaped read must be ineligible: repeating it produces no cache hit.
+        assertNeverCached("SELECT JSON * FROM system_schema.tables");
+        assertNeverCached("SELECT keyspace_name, table_name FROM system_schema.tables");
+        assertNeverCached("SELECT table_name, keyspace_name FROM system_schema.tables");
+        assertNeverCached("SELECT DISTINCT keyspace_name FROM system_schema.tables");
+        assertNeverCached("SELECT keyspace_name, writetime(comment) FROM system_schema.tables");
+    }
+
+    private void assertNeverCached(String query)
+    {
+        long before = SchemaResultCache.instance.hitCount();
+        executeNetWithoutPaging(query);
+        executeNetWithoutPaging(query);
+        assertEquals("ineligible query must never be cached: " + query,
+                     before, SchemaResultCache.instance.hitCount());
     }
 }
