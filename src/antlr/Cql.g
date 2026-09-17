@@ -93,6 +93,9 @@ tokens {
     K_IF,
     K_THEN,
     K_END,
+    K_CASE,
+    K_WHEN,
+    K_ELSE,
     K_IS,
     K_CONTAINS,
     K_BETWEEN,
@@ -241,6 +244,7 @@ tokens {
         m.put("boolean", CqlParser.K_BOOLEAN);
         m.put("by", CqlParser.K_BY);
         m.put("called", CqlParser.K_CALLED);
+        m.put("case", CqlParser.K_CASE);
         m.put("cast", CqlParser.K_CAST);
         m.put("check", CqlParser.K_CHECK);
         m.put("cidrs", CqlParser.K_CIDRS);
@@ -269,6 +273,7 @@ tokens {
         m.put("double", CqlParser.K_DOUBLE);
         m.put("drop", CqlParser.K_DROP);
         m.put("duration", CqlParser.K_DURATION);
+        m.put("else", CqlParser.K_ELSE);
         m.put("end", CqlParser.K_END);
         m.put("entries", CqlParser.K_ENTRIES);
         m.put("execute", CqlParser.K_EXECUTE);
@@ -392,6 +397,7 @@ tokens {
         m.put("varint", CqlParser.K_VARINT);
         m.put("vector", CqlParser.K_VECTOR);
         m.put("view", CqlParser.K_VIEW);
+        m.put("when", CqlParser.K_WHEN);
         m.put("where", CqlParser.K_WHERE);
         m.put("with", CqlParser.K_WITH);
         m.put("writetime", CqlParser.K_WRITETIME);
