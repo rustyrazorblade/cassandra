@@ -97,6 +97,7 @@ tokens {
     K_CONTAINS,
     K_BETWEEN,
     K_GROUP,
+    K_HAVING,
     K_CLUSTER,
     K_INTERNALS,
     K_ONLY,
@@ -287,6 +288,7 @@ tokens {
         m.put("grant", CqlParser.K_GRANT);
         m.put("group", CqlParser.K_GROUP);
         m.put("hashed", CqlParser.K_HASHED);
+        m.put("having", CqlParser.K_HAVING);
         m.put("identity", CqlParser.K_IDENTITY);
         m.put("if", CqlParser.K_IF);
         m.put("in", CqlParser.K_IN);
