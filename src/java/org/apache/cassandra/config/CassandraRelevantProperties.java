@@ -236,6 +236,8 @@ public enum CassandraRelevantProperties
      * legitimate query never trips it. A value of 0 or less disables the cap.
      */
     CQL_PARSE_TIME_BUDGET_MS("cassandra.cql.parse_time_budget_ms", "5000"),
+    /** Feature flag for uncorrelated IN-subqueries on the partition key. OFF by default. Research POC. */
+    CQL_SUBQUERY_ENABLED("cassandra.cql.subquery.enabled", "false"),
     CRYPTO_PROVIDER_CLASS_NAME("cassandra.crypto_provider_class_name"),
     /** Experimental. */
     CURSOR_COMPACTION_ENABLED("cassandra.cursor_compaction_enabled", "false"),
