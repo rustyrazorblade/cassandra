@@ -238,6 +238,8 @@ public enum CassandraRelevantProperties
     CQL_PARSE_TIME_BUDGET_MS("cassandra.cql.parse_time_budget_ms", "5000"),
     /** Feature flag for uncorrelated IN-subqueries on the partition key. ON by default. Research POC. */
     CQL_SUBQUERY_ENABLED("cassandra.cql.subquery.enabled", "true"),
+    /** Feature flag for the ROW_NUMBER window function in the SELECT projection list. OFF by default. Research POC. */
+    CQL_WINDOW_FUNCTION_ENABLED("cassandra.cql.window_function.enabled", "false"),
     CRYPTO_PROVIDER_CLASS_NAME("cassandra.crypto_provider_class_name"),
     /** Experimental. */
     CURSOR_COMPACTION_ENABLED("cassandra.cursor_compaction_enabled", "false"),

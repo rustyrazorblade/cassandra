@@ -85,6 +85,8 @@ tokens {
     K_COMPACT,
     K_STORAGE,
     K_ORDER,
+    K_OVER,
+    K_ROW_NUMBER,
     K_BY,
     K_ASC,
     K_DESC,
@@ -341,6 +343,7 @@ tokens {
         m.put("options", CqlParser.K_OPTIONS);
         m.put("or", CqlParser.K_OR);
         m.put("order", CqlParser.K_ORDER);
+        m.put("over", CqlParser.K_OVER);
         m.put("partition", CqlParser.K_PARTITION);
         m.put("password", CqlParser.K_PASSWORD);
         m.put("per", CqlParser.K_PER);
@@ -353,6 +356,7 @@ tokens {
         m.put("revoke", CqlParser.K_REVOKE);
         m.put("role", CqlParser.K_ROLE);
         m.put("roles", CqlParser.K_ROLES);
+        m.put("row_number", CqlParser.K_ROW_NUMBER);
         m.put("schema", CqlParser.K_SCHEMA);
         m.put("security", CqlParser.K_SECURITY);
         m.put("select", CqlParser.K_SELECT);
