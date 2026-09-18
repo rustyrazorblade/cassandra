@@ -187,7 +187,8 @@ public class SelectSubqueryTest extends CQLTester
     @Test
     public void testFlagOffRejects() throws Throwable
     {
-        CQL_SUBQUERY_ENABLED.reset();
+        // The feature is on by default, so set the gate off explicitly to test rejection.
+        CQL_SUBQUERY_ENABLED.setBoolean(false);
 
         String inner = createInner("int", 1);
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
@@ -199,7 +200,8 @@ public class SelectSubqueryTest extends CQLTester
     @Test
     public void testPlainInStillWorksWithFlagOff() throws Throwable
     {
-        CQL_SUBQUERY_ENABLED.reset();
+        // The feature is on by default, so set the gate off explicitly to test the off path.
+        CQL_SUBQUERY_ENABLED.setBoolean(false);
 
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
         execute("INSERT INTO %s (pk, v) VALUES (1, 'a')");
