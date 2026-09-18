@@ -392,6 +392,14 @@ public final class ArenaScratchPool
         /**
          * Release the blocks back to the pool.  Zeroes each block first so no residual data can leak
          * to the next tenant.  MUST be called on every path (success and exception).
+         *
+         * <p>The zeroing runs OFF the pool lock.  A block stays owned by this lease until the locked
+         * section below sets its free bit; {@link #acquireBlocks} only hands out set (free) bits, so
+         * no other lease can observe a block while this thread zeroes it.  Zeroing before the free bit
+         * is set preserves the invariant that a lease never reads a prior tenant's bytes, yet keeps
+         * the lock hold time down to the bit-set loop rather than a full-capacity memset.  This stops
+         * every release from serializing behind a wipe, which is the main throughput limit under
+         * concurrent-query contention.
          */
         @Override
         public void close()
@@ -399,16 +407,20 @@ public final class ArenaScratchPool
             if (released)
                 return;
 
+            // Guard against a double close before any work; a lease is closed by its single owner.
+            released = true;
+
+            // Zero every block while it is still privately owned (its free bit is clear), off the lock.
+            for (int block : blockIndices)
+                backingSegment.asSlice((long) block * BLOCK_SIZE, BLOCK_SIZE).fill((byte) 0);
+
             lock.lock();
             try
             {
+                // Only now, after zeroing, publish the blocks as free.
                 for (int block : blockIndices)
-                {
-                    backingSegment.asSlice((long) block * BLOCK_SIZE, BLOCK_SIZE).fill((byte) 0);
                     freeBlocks.set(block);
-                }
                 leasedBytes -= capacityBytes;
-                released = true;
                 // Freed capacity may admit a waiter (or the reserved aged query).
                 capacityChanged.signalAll();
             }

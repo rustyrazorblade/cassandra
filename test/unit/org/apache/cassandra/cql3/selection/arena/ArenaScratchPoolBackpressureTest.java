@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.cql3.selection.arena;
 
+import java.lang.foreign.MemorySegment;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -201,5 +202,38 @@ public class ArenaScratchPoolBackpressureTest
 
         assertEquals("pool must be fully free at the end", total, pool.getStats().freeBytes);
         assertEquals(0, pool.getStats().waiterCount);
+    }
+
+    /**
+     * Security invariant: a lease never reads a prior tenant's bytes.  Release zeroes each block off
+     * the pool lock, but only before its free bit is published, so reuse always sees zeros.  Fill the
+     * whole pool with a non-zero pattern, release it, re-lease the same blocks, and assert every byte
+     * reads back zero.
+     */
+    @Test
+    public void releaseZeroesBlocksBeforeReuse() throws Exception
+    {
+        ArenaScratchPool pool = ArenaScratchPool.getInstance();
+        long total = pool.getStats().totalBytes;
+
+        // Lease the whole pool and write a non-zero pattern across every block.
+        try (ArenaScratchPool.Lease first = pool.lease(total, deadlineIn(60_000)))
+        {
+            long blockSize = first.blockSize();
+            for (long off = 0; off < total; off += blockSize)
+                first.slice(off, blockSize).fill((byte) 0xAB);
+        } // close() must zero every block before returning it to the pool
+
+        // Re-lease the whole pool; it reuses the same blocks.  Every block must read back all zeros.
+        try (ArenaScratchPool.Lease second = pool.lease(total, deadlineIn(60_000)))
+        {
+            long blockSize = second.blockSize();
+            MemorySegment zeros = MemorySegment.ofArray(new byte[(int) blockSize]);
+            for (long off = 0; off < total; off += blockSize)
+                assertEquals("residual bytes in reused block at offset " + off,
+                             -1, second.slice(off, blockSize).mismatch(zeros));
+        }
+
+        assertEquals("pool must be fully free at the end", total, pool.getStats().freeBytes);
     }
 }
