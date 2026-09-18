@@ -1451,6 +1451,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
                                    StatementSource.INTERNAL,
                                    SelectOptions.EMPTY,
                                    null,
+                                   null,
                                    null);
     }
 }

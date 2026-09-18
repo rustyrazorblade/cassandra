@@ -112,7 +112,9 @@ public final class AstBuilder
         boolean isDistinct = ctx.selectClause() != null && ctx.selectClause().K_DISTINCT() != null;
 
         List<SelectAst.SelectItemAst> items = buildSelectItems(ctx.selectClause());
-        FromRelation from = buildFrom(ctx.columnFamilyName());
+        // The JOIN grammar rule references columnFamilyName twice (the FROM table and the joined
+        // table), so ANTLR4 generates a list accessor.  The FROM table is the first occurrence.
+        FromRelation from = buildFrom(ctx.columnFamilyName(0));
 
         SelectAst.WhereAst where = null;
         if (ctx.wclause != null)
