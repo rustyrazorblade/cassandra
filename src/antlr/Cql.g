@@ -188,6 +188,7 @@ tokens {
     K_LANGUAGE,
     K_OR,
     K_REPLACE,
+    K_JOIN,
     K_JSON,
     K_JSONB,
     K_DEFAULT,
@@ -310,6 +311,7 @@ tokens {
         m.put("internals", CqlParser.K_INTERNALS);
         m.put("into", CqlParser.K_INTO);
         m.put("is", CqlParser.K_IS);
+        m.put("join", CqlParser.K_JOIN);
         m.put("json", CqlParser.K_JSON);
         m.put("jsonb", CqlParser.K_JSONB);
         m.put("key", CqlParser.K_KEY);
