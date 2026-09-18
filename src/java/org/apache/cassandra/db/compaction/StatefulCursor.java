@@ -192,6 +192,24 @@ class StatefulCursor extends SSTableCursorReader
         return super.rewindRowCells(unfiltered, isStatic);
     }
 
+    /**
+     * A stable position of this cursor in the compactor's cursor array, assigned once at
+     * construction. The cell sorts permute the array within a row, so a per-row version of the
+     * merged data cannot use the sorted position; legacy 2i maintenance uses this to place each
+     * source's captured cell in the correct version slot. See CursorCompactor.maintainIndexesForRow.
+     */
+    private int mergeSlot = -1;
+
+    public void mergeSlot(int slot)
+    {
+        this.mergeSlot = slot;
+    }
+
+    public int mergeSlot()
+    {
+        return mergeSlot;
+    }
+
     @Override
     public String toString()
     {
