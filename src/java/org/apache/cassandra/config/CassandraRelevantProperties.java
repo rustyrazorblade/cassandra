@@ -107,8 +107,8 @@ public enum CassandraRelevantProperties
     CASSANDRA_CLI_LAYOUT("cassandra.cli.layout", "airline"),
     /** The classpath storage configuration file. */
     CASSANDRA_CONFIG("cassandra.config", "cassandra.yaml"),
-    /** Enable arena-based aggregation for ORDER BY/DISTINCT on arbitrary columns (default false) */
-    CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED("cassandra.cql.arena_aggregation.enabled", "false"),
+    /** Enable arena-based aggregation for ORDER BY/DISTINCT on arbitrary columns (ON by default) */
+    CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED("cassandra.cql.arena_aggregation.enabled", "true"),
     /**
      * Maximum bytes for the arena aggregation pool - total global bound.  When unset, the pool
      * computes a grounded default of min(maxMemory()/10, 256 MiB) floored at 64 MiB
