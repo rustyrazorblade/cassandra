@@ -1729,6 +1729,38 @@ public class DatabaseDescriptor
             logInfo("truncate_request_timeout", conf.truncate_request_timeout, LOWEST_ACCEPTED_TIMEOUT);
             conf.truncate_request_timeout = LOWEST_ACCEPTED_TIMEOUT;
         }
+
+        conf.aggregation_scratch_aging_threshold =
+            clampAggregationScratchAgingThreshold(conf.aggregation_scratch_aging_threshold, conf.read_request_timeout);
+    }
+
+    /**
+     * Keep the aging threshold in a usable range: floored at the lowest accepted timeout so 0 cannot
+     * disable opportunistic bypass, and capped strictly below read_request_timeout so a large query
+     * ages in before it has already timed out.
+     */
+    private static DurationSpec.LongMillisecondsBound clampAggregationScratchAgingThreshold(
+        DurationSpec.LongMillisecondsBound value, DurationSpec.LongMillisecondsBound readTimeout)
+    {
+        long ms = value.toMilliseconds();
+        long floorMs = LOWEST_ACCEPTED_TIMEOUT.toMilliseconds();
+        long readMs = readTimeout.toMilliseconds();
+        // Cap strictly below the read timeout; leave at least the floor of headroom.
+        long ceilMs = Math.max(floorMs, readMs - floorMs);
+
+        if (ms < floorMs)
+        {
+            logger.info("aggregation_scratch_aging_threshold {}ms is below the floor {}ms; using {}ms",
+                        ms, floorMs, floorMs);
+            ms = floorMs;
+        }
+        else if (ms >= readMs)
+        {
+            logger.warn("aggregation_scratch_aging_threshold {}ms is not below read_request_timeout {}ms; clamping to {}ms",
+                        ms, readMs, ceilMs);
+            ms = ceilMs;
+        }
+        return new DurationSpec.LongMillisecondsBound(ms);
     }
 
     private static void logInfo(String property, DurationSpec.LongMillisecondsBound actualValue, DurationSpec.LongMillisecondsBound lowestAcceptedValue)
@@ -2702,6 +2734,18 @@ public class DatabaseDescriptor
     public static void setReadRpcTimeout(long timeOutInMillis)
     {
         conf.read_request_timeout = new DurationSpec.LongMillisecondsBound(timeOutInMillis);
+    }
+
+    public static long getAggregationScratchAgingThreshold(TimeUnit unit)
+    {
+        return conf.aggregation_scratch_aging_threshold.to(unit);
+    }
+
+    public static void setAggregationScratchAgingThreshold(long thresholdInMillis)
+    {
+        conf.aggregation_scratch_aging_threshold =
+            clampAggregationScratchAgingThreshold(new DurationSpec.LongMillisecondsBound(thresholdInMillis),
+                                                  conf.read_request_timeout);
     }
 
     public static long getRangeRpcTimeout(TimeUnit unit)

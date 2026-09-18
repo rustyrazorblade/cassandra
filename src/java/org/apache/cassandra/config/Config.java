@@ -153,6 +153,13 @@ public class Config
     @Replaces(oldName = "read_request_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
     public volatile DurationSpec.LongMillisecondsBound read_request_timeout = new DurationSpec.LongMillisecondsBound("5000ms");
 
+    // Anti-starvation aging threshold for the arena aggregation scratch pool.  A large query that
+    // cannot get a contiguous run may be bypassed by smaller queries only until it has waited this
+    // long; past this point the pool reserves freed capacity for it and admits no new query until it
+    // runs.  Measured from the large query's first admission failure.  Must stay below
+    // read_request_timeout (a query cannot age in after it has already timed out).
+    public volatile DurationSpec.LongMillisecondsBound aggregation_scratch_aging_threshold = new DurationSpec.LongMillisecondsBound("500ms");
+
     @Replaces(oldName = "range_request_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
     public volatile DurationSpec.LongMillisecondsBound range_request_timeout = new DurationSpec.LongMillisecondsBound("10000ms");
 

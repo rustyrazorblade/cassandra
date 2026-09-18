@@ -50,6 +50,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
@@ -527,7 +528,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     {
         try (PartitionIterator data = query.execute(options.getConsistency(), state, requestTime))
         {
-            return processResults(data, options, selectors, nowInSec, userLimit, aggregationSpec, unmask, state);
+            return processResults(data, options, selectors, nowInSec, userLimit, aggregationSpec, unmask, state, requestTime);
         }
     }
 
@@ -642,7 +643,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         ResultMessage.Rows msg;
         try (PartitionIterator page = pager.fetchPage(pageSize, requestTime))
         {
-            msg = processResults(page, options, selectors, nowInSec, userLimit, aggregationSpec, unmask, state.getClientState());
+            msg = processResults(page, options, selectors, nowInSec, userLimit, aggregationSpec, unmask, state.getClientState(), requestTime);
         }
 
         // Please note that the isExhausted state of the pager only gets updated when we've closed the page, so this
@@ -666,9 +667,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                                               int userLimit,
                                               AggregationSpecification aggregationSpec,
                                               boolean unmask,
-                                              ClientState state) throws RequestValidationException
+                                              ClientState state,
+                                              Dispatcher.RequestTime requestTime) throws RequestValidationException
     {
-        ResultSet rset = process(partitions, options, selectors, nowInSec, userLimit, aggregationSpec, unmask, state);
+        ResultSet rset = process(partitions, options, selectors, nowInSec, userLimit, aggregationSpec, unmask, state, requestTime);
         return new ResultMessage.Rows(rset);
     }
 
@@ -706,7 +708,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             {
                 try (PartitionIterator data = query.executeInternal(executionController))
                 {
-                    return processResults(data, options, selectors, nowInSec, userLimit, null, unmask, state.getClientState());
+                    return processResults(data, options, selectors, nowInSec, userLimit, null, unmask, state.getClientState(), requestTime);
                 }
             }
 
@@ -783,7 +785,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     {
         QueryOptions options = QueryOptions.DEFAULT;
         Selectors selectors = selection.newSelectors(options);
-        return process(partitions, options, selectors, nowInSec, getLimit(options), getAggregationSpec(options), unmask, state);
+        return process(partitions, options, selectors, nowInSec, getLimit(options), getAggregationSpec(options), unmask, state,
+                       Dispatcher.RequestTime.forImmediateExecution());
     }
 
     @Override
@@ -1113,7 +1116,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                               int userLimit,
                               AggregationSpecification aggregationSpec,
                               boolean unmask,
-                              ClientState state) throws InvalidRequestException
+                              ClientState state,
+                              Dispatcher.RequestTime requestTime) throws InvalidRequestException
     {
         // Arena operator branch (D1)
         org.apache.cassandra.cql3.selection.arena.ArenaOperatorPlan arenaPlan =
@@ -1121,7 +1125,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
         if (arenaPlan.isArenaOwned() && partitions.hasNext())
         {
-            // Arena owns this query - single partition, no processPartition call
+            // Arena owns this query - single partition, no processPartition call.
+            // The admission gate waits at most until the query's remaining read timeout.
+            long deadlineNanos = requestTime.computeDeadline(DatabaseDescriptor.getReadRpcTimeout(TimeUnit.NANOSECONDS));
             try (RowIterator partition = partitions.next())
             {
                 return org.apache.cassandra.cql3.selection.arena.ArenaAggregationOperator.execute(
@@ -1132,7 +1138,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                     userLimit,
                     getResultMetadata(),
                     table,
-                    nowInSec);
+                    nowInSec,
+                    deadlineNanos);
             }
         }
 

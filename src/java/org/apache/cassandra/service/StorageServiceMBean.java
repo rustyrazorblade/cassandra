@@ -776,6 +776,10 @@ public interface StorageServiceMBean extends NotificationEmitter
     public void setReadRpcTimeout(long value);
     public long getReadRpcTimeout();
 
+    /** Anti-starvation aging threshold (ms) for the arena aggregation scratch pool. Hot-settable. */
+    public void setAggregationScratchAgingThreshold(long value);
+    public long getAggregationScratchAgingThreshold();
+
     public void setRangeRpcTimeout(long value);
     public long getRangeRpcTimeout();
 

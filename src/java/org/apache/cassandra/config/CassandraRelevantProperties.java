@@ -109,7 +109,11 @@ public enum CassandraRelevantProperties
     CASSANDRA_CONFIG("cassandra.config", "cassandra.yaml"),
     /** Enable arena-based aggregation for ORDER BY/DISTINCT on arbitrary columns (default false) */
     CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED("cassandra.cql.arena_aggregation.enabled", "false"),
-    /** Maximum bytes for arena aggregation pool - total global bound (default 256MB) */
+    /**
+     * Maximum bytes for the arena aggregation pool - total global bound.  When unset, the pool
+     * computes a grounded default of min(maxMemory()/10, 256 MiB) floored at 64 MiB
+     * (see ArenaScratchPool.groundedMaxBytes).  An explicit value here overrides that verbatim.
+     */
     CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES("cassandra.cql.arena_aggregation.max_bytes", "268435456"),
     /** Maximum bytes per query for arena aggregation (default 64MB) */
     CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES("cassandra.cql.arena_aggregation.max_query_bytes", "67108864"),

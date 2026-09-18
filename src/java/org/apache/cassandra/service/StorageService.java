@@ -1209,6 +1209,17 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         return DatabaseDescriptor.getReadRpcTimeout(MILLISECONDS);
     }
 
+    public void setAggregationScratchAgingThreshold(long value)
+    {
+        DatabaseDescriptor.setAggregationScratchAgingThreshold(value);
+        logger.info("set aggregation scratch aging threshold to {} ms", value);
+    }
+
+    public long getAggregationScratchAgingThreshold()
+    {
+        return DatabaseDescriptor.getAggregationScratchAgingThreshold(MILLISECONDS);
+    }
+
     public void setRangeRpcTimeout(long value)
     {
         DatabaseDescriptor.setRangeRpcTimeout(value);

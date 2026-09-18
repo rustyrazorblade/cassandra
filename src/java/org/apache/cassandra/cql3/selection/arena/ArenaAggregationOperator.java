@@ -35,6 +35,7 @@ import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -58,7 +59,7 @@ public final class ArenaAggregationOperator implements AutoCloseable
     private final int maxRows;
     private final int columnCount;
 
-    private ArenaAggregationOperator(ArenaOperatorPlan plan, int columnCount) throws ArenaCapacityException
+    private ArenaAggregationOperator(ArenaOperatorPlan plan, int columnCount, long deadlineNanos) throws ArenaCapacityException
     {
         this.plan = plan;
         this.columnCount = columnCount;
@@ -67,7 +68,7 @@ public final class ArenaAggregationOperator implements AutoCloseable
         long maxQueryBytes = CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.getLong();
 
         ArenaScratchPool pool = ArenaScratchPool.getInstance();
-        this.lease = pool.lease(maxQueryBytes);
+        this.lease = pool.lease(maxQueryBytes, deadlineNanos);
         this.buffer = new ArenaRowBuffer(lease, columnCount, maxRows);
         this.comparator = new ArenaRowComparator(buffer,
                                                   plan.getKeyColumnIndices(),
@@ -85,11 +86,12 @@ public final class ArenaAggregationOperator implements AutoCloseable
                                     int userLimit,
                                     ResultSet.ResultMetadata resultMetadata,
                                     TableMetadata table,
-                                    long nowInSec) throws InvalidRequestException
+                                    long nowInSec,
+                                    long deadlineNanos) throws InvalidRequestException
     {
         int columnCount = selection.getResultMetadata().names.size();
 
-        try (ArenaAggregationOperator operator = new ArenaAggregationOperator(plan, columnCount))
+        try (ArenaAggregationOperator operator = new ArenaAggregationOperator(plan, columnCount, deadlineNanos))
         {
             operator.bufferPartition(partition, selection, options, table, nowInSec);
             operator.sortRows();
@@ -105,6 +107,11 @@ public final class ArenaAggregationOperator implements AutoCloseable
             // naming the knob to raise.
             logger.warn("Arena capacity exceeded: {}", e.getMessage());
             throw new InvalidRequestException(e.getMessage());
+        }
+        catch (OverloadedException e)
+        {
+            // Transient backpressure, not a defect: let it propagate so the driver backs off.
+            throw e;
         }
         catch (RuntimeException e)
         {
