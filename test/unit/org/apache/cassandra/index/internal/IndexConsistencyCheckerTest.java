@@ -18,11 +18,17 @@
  */
 package org.apache.cassandra.index.internal;
 
+import java.util.Collection;
+
+import com.google.common.collect.ImmutableList;
+
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -78,5 +84,67 @@ public class IndexConsistencyCheckerTest extends CQLTester
         Util.flush(index.indexCfs);
 
         assertTrue("verify must be clean after repair", checker.verify().isConsistent());
+    }
+
+    /**
+     * A lost index SSTable leaves the index short of entries the base still implies.
+     * The checker must detect that gap and repair() must rebuild the missing entries.
+     *
+     * The test writes the index across several SSTables, then drops the SSTables from
+     * the first flush.  This is the same "simulate losing the file" move that
+     * KeyCacheTest uses (CASSANDRA-10219): markObsolete removes them from the live set.
+     */
+    @Test
+    public void repairsAfterIndexSSTableLoss() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, city text, name text)");
+        String indexName = createIndex("CREATE INDEX ON %s (city)");
+
+        ColumnFamilyStore baseCfs = getCurrentColumnFamilyStore();
+        CassandraIndex index = (CassandraIndex) baseCfs.indexManager.getIndexByName(indexName);
+
+        // First batch, then flush both tables.  Keep this flush's index SSTables so we
+        // can drop them later.
+        insertBatch(1, 100);
+        Util.flush(baseCfs);
+        Util.flush(index.indexCfs);
+        Collection<SSTableReader> firstIndexTables = ImmutableList.copyOf(index.indexCfs.getLiveSSTables());
+
+        // Two more batches, each flushed on its own, so the index has several SSTables.
+        insertBatch(101, 200);
+        Util.flush(baseCfs);
+        Util.flush(index.indexCfs);
+
+        insertBatch(201, 300);
+        Util.flush(baseCfs);
+        Util.flush(index.indexCfs);
+
+        assertTrue("index has more than one SSTable", index.indexCfs.getLiveSSTables().size() > 1);
+
+        IndexConsistencyChecker checker = new IndexConsistencyChecker(index, IndexConsistencyChecker.DEFAULT_BUCKETS);
+        assertTrue("index must match the base after a normal build", checker.verify().isConsistent());
+
+        // Drop the first flush's index SSTables to simulate losing those files.  The base
+        // still holds those rows, so the index is now missing their entries.
+        index.indexCfs.markObsolete(firstIndexTables, OperationType.UNKNOWN);
+
+        IndexConsistencyChecker.Result drift = checker.verify();
+        assertFalse("verify must detect the missing entries", drift.isConsistent());
+        assertTrue("at least one token-range bucket must diverge", drift.divergentBuckets.length > 0);
+
+        // Repair clears the index and rebuilds it from the base, which restores the
+        // missing entries.
+        checker.repair();
+        Util.flush(index.indexCfs);
+
+        assertTrue("verify must be clean after repair", checker.verify().isConsistent());
+    }
+
+    private void insertBatch(int firstId, int lastId) throws Throwable
+    {
+        // Spread the rows over a few cities so the entries land in several token buckets.
+        String[] cities = { "reno", "tahoe", "truckee", "sparks" };
+        for (int id = firstId; id <= lastId; id++)
+            execute("INSERT INTO %s (id, city, name) VALUES (?, ?, ?)", id, cities[id % cities.length], "n" + id);
     }
 }

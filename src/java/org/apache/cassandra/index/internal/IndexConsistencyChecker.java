@@ -23,6 +23,7 @@ package org.apache.cassandra.index.internal;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -88,6 +89,16 @@ public class IndexConsistencyChecker
     private final Splitter splitter;
     private final Range<Token> fullRange;
     private final int numBuckets;
+    // Upper-bound token of each bucket, ascending, computed once.  A row's bucket is the
+    // first bound not less than its token, found by binary search.  This replaces a
+    // per-row Splitter.positionInRange call, which does BigInteger math on every row.
+    // Null when the splitter cannot divide the ring into numBuckets parts; then we fall
+    // back to positionInRange.
+    private final Token[] bucketUpperBounds;
+    // One scratch buffer, reused for every row's canonical bytes.  The digest hashes each row's
+    // bytes at once and keeps no reference, so a single buffer is safe.  verify() runs the two
+    // digest passes one after the other on the same thread, so they share it without conflict.
+    private final DataOutputBuffer scratch = new DataOutputBuffer(128);
 
     public IndexConsistencyChecker(CassandraIndex index, int numBuckets)
     {
@@ -101,6 +112,19 @@ public class IndexConsistencyChecker
         Token min = basePartitioner.getMinimumToken();
         this.fullRange = new Range<>(min, min);
         this.numBuckets = numBuckets;
+        this.bucketUpperBounds = precomputeBucketBounds();
+    }
+
+    private Token[] precomputeBucketBounds()
+    {
+        List<Splitter.WeightedRange> ranges =
+            Collections.singletonList(new Splitter.WeightedRange(1.0, fullRange));
+        List<Token> bounds = splitter.splitOwnedRanges(numBuckets, ranges, false);
+        // A ring too small to split into numBuckets parts returns a single token.  Fall
+        // back to positionInRange in that case.
+        if (bounds.size() != numBuckets)
+            return null;
+        return bounds.toArray(new Token[0]);
     }
 
     /** Result of a verify: the two digests and the buckets that differ. */
@@ -172,7 +196,7 @@ public class IndexConsistencyChecker
                         Cell<?> cell = row.getCell(indexedColumn);
                         if (cell == null || !cell.isLive(nowInSec))
                             continue;
-                        digest.fold(bucket, canonicalBytes(cell.buffer(), baseKey.getKey(), row.clustering()));
+                        foldBaseRow(digest, bucket, cell.buffer(), baseKey.getKey(), row.clustering());
                     }
                 }
             }
@@ -215,7 +239,7 @@ public class IndexConsistencyChecker
                         // Index clustering is [base partition key, base clustering...].
                         ByteBuffer baseKey = clustering.bufferAt(0);
                         int bucket = bucketFor(basePartitioner.getToken(baseKey));
-                        digest.fold(bucket, canonicalBytesFromIndexClustering(indexedValue, clustering));
+                        foldIndexRow(digest, bucket, indexedValue, clustering);
                     }
                 }
             }
@@ -241,6 +265,15 @@ public class IndexConsistencyChecker
 
     private int bucketFor(Token token)
     {
+        if (bucketUpperBounds != null)
+        {
+            // Find the first bound not less than the token.  binarySearch returns the match
+            // index, or -(insertion point) - 1 when there is no exact match.  Either way the
+            // bucket is the insertion point, clamped to the last bucket.
+            int pos = Arrays.binarySearch(bucketUpperBounds, token);
+            int bucket = pos >= 0 ? pos : -pos - 1;
+            return bucket >= numBuckets ? numBuckets - 1 : bucket;
+        }
         double pos = splitter.positionInRange(token, fullRange);
         if (pos < 0)
             return 0;
@@ -248,36 +281,43 @@ public class IndexConsistencyChecker
         return bucket >= numBuckets ? numBuckets - 1 : bucket;
     }
 
-    // Canonical bytes from a base row: indexed value, base partition key, then the base clustering.
-    private ByteBuffer canonicalBytes(ByteBuffer indexedValue, ByteBuffer baseKey, ClusteringPrefix<?> baseClustering)
+    // Fold a base row: the canonical tuple is indexed value, base partition key, then the base
+    // clustering.  The bytes go into the reused scratch buffer, which the digest hashes at once.
+    private void foldBaseRow(IndexConsistencyDigest digest, int bucket, ByteBuffer indexedValue,
+                             ByteBuffer baseKey, ClusteringPrefix<?> baseClustering)
     {
-        List<ByteBuffer> clustering = new ArrayList<>(baseClustering.size());
-        for (int i = 0; i < baseClustering.size(); i++)
-            clustering.add(baseClustering.bufferAt(i));
-        return canonicalBytes(indexedValue, baseKey, clustering);
+        try
+        {
+            scratch.clear();
+            writeSegment(scratch, indexedValue);
+            writeSegment(scratch, baseKey);
+            scratch.writeInt(baseClustering.size());
+            for (int i = 0; i < baseClustering.size(); i++)
+                writeSegment(scratch, baseClustering.bufferAt(i));
+            digest.fold(bucket, scratch.unsafeGetBufferAndFlip());
+        }
+        catch (IOException e)
+        {
+            throw new RuntimeException("failed to build canonical index-entry bytes", e);
+        }
     }
 
-    // Canonical bytes from an index entry: the clustering holds [base key, base clustering...].
-    private ByteBuffer canonicalBytesFromIndexClustering(ByteBuffer indexedValue, Clustering<?> indexClustering)
+    // Fold an index entry: the clustering holds [base key, base clustering...].  Drop the base
+    // key from the front, so the remaining count and components match the base row's clustering.
+    private void foldIndexRow(IndexConsistencyDigest digest, int bucket, ByteBuffer indexedValue,
+                              Clustering<?> indexClustering)
     {
         ByteBuffer baseKey = indexClustering.bufferAt(0);
-        List<ByteBuffer> clustering = new ArrayList<>(Math.max(0, indexClustering.size() - 1));
-        for (int i = 1; i < indexClustering.size(); i++)
-            clustering.add(indexClustering.bufferAt(i));
-        return canonicalBytes(indexedValue, baseKey, clustering);
-    }
-
-    // Both sides call this, so identical logical entries produce identical bytes.
-    private ByteBuffer canonicalBytes(ByteBuffer indexedValue, ByteBuffer baseKey, List<ByteBuffer> baseClustering)
-    {
-        try (DataOutputBuffer out = new DataOutputBuffer())
+        int baseClusteringSize = Math.max(0, indexClustering.size() - 1);
+        try
         {
-            writeSegment(out, indexedValue);
-            writeSegment(out, baseKey);
-            out.writeInt(baseClustering.size());
-            for (ByteBuffer component : baseClustering)
-                writeSegment(out, component);
-            return out.asNewBuffer();
+            scratch.clear();
+            writeSegment(scratch, indexedValue);
+            writeSegment(scratch, baseKey);
+            scratch.writeInt(baseClusteringSize);
+            for (int i = 1; i < indexClustering.size(); i++)
+                writeSegment(scratch, indexClustering.bufferAt(i));
+            digest.fold(bucket, scratch.unsafeGetBufferAndFlip());
         }
         catch (IOException e)
         {

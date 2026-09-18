@@ -58,6 +58,9 @@ public class IndexConsistencyDigest
     // Two parallel arrays hold the 128-bit accumulator for each bucket.
     private final long[] hi;
     private final long[] lo;
+    // Reused hash output.  fold() runs serially and copies the two words out at once, so a single
+    // array is safe and avoids a per-row allocation.
+    private final long[] hashScratch = new long[2];
 
     public IndexConsistencyDigest(int numBuckets)
     {
@@ -80,9 +83,9 @@ public class IndexConsistencyDigest
      */
     public void fold(int bucket, ByteBuffer canonicalBytes)
     {
-        long[] h = hash128(canonicalBytes);
-        hi[bucket] ^= h[0];
-        lo[bucket] ^= h[1];
+        MurmurHash.hash3_x64_128(canonicalBytes, canonicalBytes.position(), canonicalBytes.remaining(), 0, hashScratch);
+        hi[bucket] ^= hashScratch[0];
+        lo[bucket] ^= hashScratch[1];
     }
 
     /** Combine another digest of the same width into this one, bucket by bucket. */
@@ -128,12 +131,5 @@ public class IndexConsistencyDigest
     public long bucketLo(int bucket)
     {
         return lo[bucket];
-    }
-
-    private static long[] hash128(ByteBuffer bb)
-    {
-        long[] result = new long[2];
-        MurmurHash.hash3_x64_128(bb, bb.position(), bb.remaining(), 0, result);
-        return result;
     }
 }
