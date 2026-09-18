@@ -84,6 +84,12 @@ public class JsonbNative
     private final MethodHandle arrayLengthHandle;
     private final MethodHandle objectKeysHandle;
 
+    /**
+     * Per-thread reusable native scratch. The FFM arena is created once per thread and
+     * reused across every call, instead of a fresh {@link Arena} per call. See {@link Scratch}.
+     */
+    private final ThreadLocal<Scratch> scratch = ThreadLocal.withInitial(Scratch::new);
+
     private JsonbNative() throws Exception
     {
         String libPath = CassandraRelevantProperties.CASSANDRA_JSONB_LIBRARY.getString();
@@ -266,21 +272,19 @@ public class JsonbNative
         byte[] textBytes = text.getBytes(StandardCharsets.UTF_8);
         validateInputLength(textBytes.length);
 
+        Scratch s = scratch.get();
         MemorySegment resultPtr = null;
         long resultLength = 0;
 
-        try (Arena arena = Arena.ofConfined())
+        try
         {
-            // Copy input into arena
-            MemorySegment in = arena.allocate(textBytes.length);
+            // Copy input into the reusable per-thread scratch
+            s.ensure(textBytes.length, 0);
+            MemorySegment in = s.inA;
             MemorySegment.copy(textBytes, 0, in, ValueLayout.JAVA_BYTE, 0, textBytes.length);
 
-            // Allocate out-parameters
-            MemorySegment outPtr = arena.allocate(ValueLayout.ADDRESS);
-            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_LONG);
-
             // Call native function
-            int status = (int) fromTextHandle.invokeExact(in, (long) textBytes.length, outPtr, outLen);
+            int status = (int) fromTextHandle.invokeExact(in, (long) textBytes.length, s.outPtr, s.outLen);
 
             if (status != STATUS_OK)
             {
@@ -292,8 +296,8 @@ public class JsonbNative
             }
 
             // Extract result and capture for cleanup
-            resultPtr = outPtr.get(ValueLayout.ADDRESS, 0);
-            resultLength = outLen.get(ValueLayout.JAVA_LONG, 0);
+            resultPtr = s.outPtr.get(ValueLayout.ADDRESS, 0);
+            resultLength = s.outLen.get(ValueLayout.JAVA_LONG, 0);
 
             if (resultPtr.address() == 0 || resultLength == 0)
             {
@@ -357,21 +361,19 @@ public class JsonbNative
             buffer.duplicate().get(bytes);
         }
 
+        Scratch s = scratch.get();
         MemorySegment resultPtr = null;
         long resultLength = 0;
 
-        try (Arena arena = Arena.ofConfined())
+        try
         {
-            // Copy input into arena
-            MemorySegment in = arena.allocate(bytes.length);
+            // Copy input into the reusable per-thread scratch
+            s.ensure(bytes.length, 0);
+            MemorySegment in = s.inA;
             MemorySegment.copy(bytes, 0, in, ValueLayout.JAVA_BYTE, 0, bytes.length);
 
-            // Allocate out-parameters
-            MemorySegment outPtr = arena.allocate(ValueLayout.ADDRESS);
-            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_LONG);
-
             // Call native function
-            int status = (int) toTextHandle.invokeExact(in, (long) bytes.length, outPtr, outLen);
+            int status = (int) toTextHandle.invokeExact(in, (long) bytes.length, s.outPtr, s.outLen);
 
             if (status != STATUS_OK)
             {
@@ -379,8 +381,8 @@ public class JsonbNative
             }
 
             // Extract result and capture for cleanup
-            resultPtr = outPtr.get(ValueLayout.ADDRESS, 0);
-            resultLength = outLen.get(ValueLayout.JAVA_LONG, 0);
+            resultPtr = s.outPtr.get(ValueLayout.ADDRESS, 0);
+            resultLength = s.outLen.get(ValueLayout.JAVA_LONG, 0);
 
             if (resultPtr.address() == 0 || resultLength == 0)
             {
@@ -444,10 +446,12 @@ public class JsonbNative
             buffer.duplicate().get(bytes);
         }
 
-        try (Arena arena = Arena.ofConfined())
+        Scratch s = scratch.get();
+        try
         {
-            // Copy input into arena
-            MemorySegment in = arena.allocate(bytes.length);
+            // Copy input into the reusable per-thread scratch
+            s.ensure(bytes.length, 0);
+            MemorySegment in = s.inA;
             MemorySegment.copy(bytes, 0, in, ValueLayout.JAVA_BYTE, 0, bytes.length);
 
             // Call native function
@@ -483,21 +487,20 @@ public class JsonbNative
         byte[] bytes = extractBytes(buffer);
         byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
 
+        Scratch s = scratch.get();
         MemorySegment resultPtr = null;
         long resultLength = 0;
 
-        try (Arena arena = Arena.ofConfined())
+        try
         {
-            MemorySegment in = arena.allocate(bytes.length);
+            s.ensure(bytes.length, keyBytes.length);
+            MemorySegment in = s.inA;
             MemorySegment.copy(bytes, 0, in, ValueLayout.JAVA_BYTE, 0, bytes.length);
 
-            MemorySegment keyIn = arena.allocate(keyBytes.length);
+            MemorySegment keyIn = s.inB;
             MemorySegment.copy(keyBytes, 0, keyIn, ValueLayout.JAVA_BYTE, 0, keyBytes.length);
 
-            MemorySegment outPtr = arena.allocate(ValueLayout.ADDRESS);
-            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_LONG);
-
-            int status = (int) getByKeyHandle.invokeExact(in, (long) bytes.length, keyIn, (long) keyBytes.length, outPtr, outLen);
+            int status = (int) getByKeyHandle.invokeExact(in, (long) bytes.length, keyIn, (long) keyBytes.length, s.outPtr, s.outLen);
 
             if (status == STATUS_NOT_FOUND)
             {
@@ -509,8 +512,8 @@ public class JsonbNative
                 throw new MarshalException("Failed to get key: " + getStatusMessage(status));
             }
 
-            resultPtr = outPtr.get(ValueLayout.ADDRESS, 0);
-            resultLength = outLen.get(ValueLayout.JAVA_LONG, 0);
+            resultPtr = s.outPtr.get(ValueLayout.ADDRESS, 0);
+            resultLength = s.outLen.get(ValueLayout.JAVA_LONG, 0);
 
             if (resultPtr.address() == 0 || resultLength == 0)
             {
@@ -561,18 +564,17 @@ public class JsonbNative
     {
         byte[] bytes = extractBytes(buffer);
 
+        Scratch s = scratch.get();
         MemorySegment resultPtr = null;
         long resultLength = 0;
 
-        try (Arena arena = Arena.ofConfined())
+        try
         {
-            MemorySegment in = arena.allocate(bytes.length);
+            s.ensure(bytes.length, 0);
+            MemorySegment in = s.inA;
             MemorySegment.copy(bytes, 0, in, ValueLayout.JAVA_BYTE, 0, bytes.length);
 
-            MemorySegment outPtr = arena.allocate(ValueLayout.ADDRESS);
-            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_LONG);
-
-            int status = (int) getByIndexHandle.invokeExact(in, (long) bytes.length, index, outPtr, outLen);
+            int status = (int) getByIndexHandle.invokeExact(in, (long) bytes.length, index, s.outPtr, s.outLen);
 
             if (status == STATUS_NOT_FOUND)
             {
@@ -584,8 +586,8 @@ public class JsonbNative
                 throw new MarshalException("Failed to get index: " + getStatusMessage(status));
             }
 
-            resultPtr = outPtr.get(ValueLayout.ADDRESS, 0);
-            resultLength = outLen.get(ValueLayout.JAVA_LONG, 0);
+            resultPtr = s.outPtr.get(ValueLayout.ADDRESS, 0);
+            resultLength = s.outLen.get(ValueLayout.JAVA_LONG, 0);
 
             if (resultPtr.address() == 0 || resultLength == 0)
             {
@@ -637,24 +639,24 @@ public class JsonbNative
         byte[] aBytes = extractBytes(a);
         byte[] bBytes = extractBytes(b);
 
-        try (Arena arena = Arena.ofConfined())
+        Scratch s = scratch.get();
+        try
         {
-            MemorySegment aIn = arena.allocate(aBytes.length);
+            s.ensure(aBytes.length, bBytes.length);
+            MemorySegment aIn = s.inA;
             MemorySegment.copy(aBytes, 0, aIn, ValueLayout.JAVA_BYTE, 0, aBytes.length);
 
-            MemorySegment bIn = arena.allocate(bBytes.length);
+            MemorySegment bIn = s.inB;
             MemorySegment.copy(bBytes, 0, bIn, ValueLayout.JAVA_BYTE, 0, bBytes.length);
 
-            MemorySegment outResult = arena.allocate(ValueLayout.JAVA_BYTE);
-
-            int status = (int) containsHandle.invokeExact(aIn, (long) aBytes.length, bIn, (long) bBytes.length, outResult);
+            int status = (int) containsHandle.invokeExact(aIn, (long) aBytes.length, bIn, (long) bBytes.length, s.outByte);
 
             if (status != STATUS_OK)
             {
                 throw new MarshalException("Failed to check contains: " + getStatusMessage(status));
             }
 
-            return outResult.get(ValueLayout.JAVA_BYTE, 0) != 0;
+            return s.outByte.get(ValueLayout.JAVA_BYTE, 0) != 0;
         }
         catch (MarshalException e)
         {
@@ -681,24 +683,24 @@ public class JsonbNative
         byte[] bytes = extractBytes(buffer);
         byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
 
-        try (Arena arena = Arena.ofConfined())
+        Scratch s = scratch.get();
+        try
         {
-            MemorySegment in = arena.allocate(bytes.length);
+            s.ensure(bytes.length, keyBytes.length);
+            MemorySegment in = s.inA;
             MemorySegment.copy(bytes, 0, in, ValueLayout.JAVA_BYTE, 0, bytes.length);
 
-            MemorySegment keyIn = arena.allocate(keyBytes.length);
+            MemorySegment keyIn = s.inB;
             MemorySegment.copy(keyBytes, 0, keyIn, ValueLayout.JAVA_BYTE, 0, keyBytes.length);
 
-            MemorySegment outResult = arena.allocate(ValueLayout.JAVA_BYTE);
-
-            int status = (int) existsKeyHandle.invokeExact(in, (long) bytes.length, keyIn, (long) keyBytes.length, outResult);
+            int status = (int) existsKeyHandle.invokeExact(in, (long) bytes.length, keyIn, (long) keyBytes.length, s.outByte);
 
             if (status != STATUS_OK)
             {
                 throw new MarshalException("Failed to check key existence: " + getStatusMessage(status));
             }
 
-            return outResult.get(ValueLayout.JAVA_BYTE, 0) != 0;
+            return s.outByte.get(ValueLayout.JAVA_BYTE, 0) != 0;
         }
         catch (MarshalException e)
         {
@@ -724,26 +726,25 @@ public class JsonbNative
     {
         byte[] bytes = extractBytes(buffer);
 
+        Scratch s = scratch.get();
         MemorySegment resultPtr = null;
         long resultLength = 0;
 
-        try (Arena arena = Arena.ofConfined())
+        try
         {
-            MemorySegment in = arena.allocate(bytes.length);
+            s.ensure(bytes.length, 0);
+            MemorySegment in = s.inA;
             MemorySegment.copy(bytes, 0, in, ValueLayout.JAVA_BYTE, 0, bytes.length);
 
-            MemorySegment outPtr = arena.allocate(ValueLayout.ADDRESS);
-            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_LONG);
-
-            int status = (int) typeOfHandle.invokeExact(in, (long) bytes.length, outPtr, outLen);
+            int status = (int) typeOfHandle.invokeExact(in, (long) bytes.length, s.outPtr, s.outLen);
 
             if (status != STATUS_OK)
             {
                 throw new MarshalException("Failed to get type: " + getStatusMessage(status));
             }
 
-            resultPtr = outPtr.get(ValueLayout.ADDRESS, 0);
-            resultLength = outLen.get(ValueLayout.JAVA_LONG, 0);
+            resultPtr = s.outPtr.get(ValueLayout.ADDRESS, 0);
+            resultLength = s.outLen.get(ValueLayout.JAVA_LONG, 0);
 
             if (resultPtr.address() == 0 || resultLength == 0)
             {
@@ -794,21 +795,21 @@ public class JsonbNative
     {
         byte[] bytes = extractBytes(buffer);
 
-        try (Arena arena = Arena.ofConfined())
+        Scratch s = scratch.get();
+        try
         {
-            MemorySegment in = arena.allocate(bytes.length);
+            s.ensure(bytes.length, 0);
+            MemorySegment in = s.inA;
             MemorySegment.copy(bytes, 0, in, ValueLayout.JAVA_BYTE, 0, bytes.length);
 
-            MemorySegment outLength = arena.allocate(ValueLayout.JAVA_LONG);
-
-            int status = (int) arrayLengthHandle.invokeExact(in, (long) bytes.length, outLength);
+            int status = (int) arrayLengthHandle.invokeExact(in, (long) bytes.length, s.outLen);
 
             if (status != STATUS_OK)
             {
                 throw new MarshalException("Failed to get array length: " + getStatusMessage(status));
             }
 
-            return outLength.get(ValueLayout.JAVA_LONG, 0);
+            return s.outLen.get(ValueLayout.JAVA_LONG, 0);
         }
         catch (MarshalException e)
         {
@@ -834,26 +835,25 @@ public class JsonbNative
     {
         byte[] bytes = extractBytes(buffer);
 
+        Scratch s = scratch.get();
         MemorySegment resultPtr = null;
         long resultLength = 0;
 
-        try (Arena arena = Arena.ofConfined())
+        try
         {
-            MemorySegment in = arena.allocate(bytes.length);
+            s.ensure(bytes.length, 0);
+            MemorySegment in = s.inA;
             MemorySegment.copy(bytes, 0, in, ValueLayout.JAVA_BYTE, 0, bytes.length);
 
-            MemorySegment outPtr = arena.allocate(ValueLayout.ADDRESS);
-            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_LONG);
-
-            int status = (int) objectKeysHandle.invokeExact(in, (long) bytes.length, outPtr, outLen);
+            int status = (int) objectKeysHandle.invokeExact(in, (long) bytes.length, s.outPtr, s.outLen);
 
             if (status != STATUS_OK)
             {
                 throw new MarshalException("Failed to get object keys: " + getStatusMessage(status));
             }
 
-            resultPtr = outPtr.get(ValueLayout.ADDRESS, 0);
-            resultLength = outLen.get(ValueLayout.JAVA_LONG, 0);
+            resultPtr = s.outPtr.get(ValueLayout.ADDRESS, 0);
+            resultLength = s.outLen.get(ValueLayout.JAVA_LONG, 0);
 
             if (resultPtr.address() == 0 || resultLength == 0)
             {
@@ -926,5 +926,80 @@ public class JsonbNative
             case STATUS_NOT_FOUND -> "key or path not found";
             default -> "unknown error code " + status;
         };
+    }
+
+    /**
+     * Per-thread reusable FFM scratch for native calls.
+     *
+     * <p>A confined {@link Arena} is created ONCE per thread and reused for every call, rather than
+     * opening and closing a fresh arena per call. It holds two reusable input segments ({@code inA}
+     * for the primary operand, {@code inB} for a secondary operand such as a key or the second
+     * argument of {@code contains}) plus a fixed set of tiny out-parameter slots that the native
+     * code writes into ({@code outPtr}/{@code outLen} for buffer-returning calls, {@code outByte}
+     * for boolean results). Confined arenas are single-thread; each thread holds its own via
+     * {@link ThreadLocal}, so no call shares scratch with another thread.
+     *
+     * <p>Inputs are copied into the reusable segments; results are copied to the Java heap before
+     * the call returns, so no reference to scratch memory escapes and reuse cannot corrupt a later
+     * call. The variable-size output buffer is allocated and owned by the native library and is
+     * freed by the caller with {@code jsonb_free}; it never comes from this arena.
+     *
+     * <p>When an input is larger than the current capacity, {@link #ensure} grows by closing and
+     * recreating the arena at the next power-of-two size. This frees the old segments rather than
+     * leaking them, and is amortized rare because inputs are bounded by {@code MAX_INPUT_BYTES}.
+     */
+    private static final class Scratch
+    {
+        private static final long INIT_A = 512;
+        private static final long INIT_B = 64;
+
+        private Arena arena;
+        private MemorySegment inA;     // primary input
+        private MemorySegment inB;     // secondary input (key / second contains operand)
+        private MemorySegment outPtr;  // ADDRESS out-parameter
+        private MemorySegment outLen;  // JAVA_LONG out-parameter (also array length)
+        private MemorySegment outByte; // JAVA_BYTE out-parameter (contains / exists)
+        private long capA;
+        private long capB;
+
+        Scratch()
+        {
+            arena = Arena.ofConfined();
+            allocate(INIT_A, INIT_B);
+        }
+
+        private void allocate(long a, long b)
+        {
+            inA = arena.allocate(a);
+            inB = arena.allocate(b);
+            outPtr = arena.allocate(ValueLayout.ADDRESS);
+            outLen = arena.allocate(ValueLayout.JAVA_LONG);
+            outByte = arena.allocate(ValueLayout.JAVA_BYTE);
+            capA = a;
+            capB = b;
+        }
+
+        /** Ensure both input segments hold at least the requested bytes, growing (rarely) if needed. */
+        void ensure(long needA, long needB)
+        {
+            if (needA <= capA && needB <= capB)
+                return;
+
+            long newA = needA <= capA ? capA : nextPow2(needA);
+            long newB = needB <= capB ? capB : nextPow2(needB);
+
+            // Close and recreate so the old segments are freed, not leaked.
+            arena.close();
+            arena = Arena.ofConfined();
+            allocate(newA, newB);
+        }
+
+        private static long nextPow2(long n)
+        {
+            long p = 1;
+            while (p < n)
+                p <<= 1;
+            return p;
+        }
     }
 }
