@@ -140,6 +140,50 @@ public class IndexConsistencyCheckerTest extends CQLTester
         assertTrue("verify must be clean after repair", checker.verify().isConsistent());
     }
 
+    /**
+     * A table with a clustering column, so the index entry's clustering holds the base
+     * partition key and the base clustering.  This exercises the multi-component canonical
+     * byte path on both sides: the base side writes its clustering, and the index side
+     * strips the leading base key and writes the rest.  The two must produce equal bytes,
+     * or a clean index would look divergent.
+     */
+    @Test
+    public void detectsAndRepairsWithClusteringColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, city text, name text, PRIMARY KEY (pk, ck))");
+        String indexName = createIndex("CREATE INDEX ON %s (city)");
+
+        String[] cities = { "reno", "tahoe", "truckee", "sparks" };
+        for (int pk = 0; pk < 20; pk++)
+            for (int ck = 0; ck < 5; ck++)
+                execute("INSERT INTO %s (pk, ck, city, name) VALUES (?, ?, ?, ?)",
+                        pk, ck, cities[(pk + ck) % cities.length], "n" + pk + "_" + ck);
+
+        ColumnFamilyStore baseCfs = getCurrentColumnFamilyStore();
+        CassandraIndex index = (CassandraIndex) baseCfs.indexManager.getIndexByName(indexName);
+
+        Util.flush(baseCfs);
+        Util.flush(index.indexCfs);
+
+        IndexConsistencyChecker checker = new IndexConsistencyChecker(index, IndexConsistencyChecker.DEFAULT_BUCKETS);
+        assertTrue("a clean index with a clustering column must match the base",
+                   checker.verify().isConsistent());
+
+        // Delete one row.  The legacy indexer treats it as a no-op, so the index keeps a
+        // stale entry for that (base key, clustering) pair.
+        execute("DELETE FROM %s WHERE pk = 3 AND ck = 2");
+        Util.flush(baseCfs);
+
+        IndexConsistencyChecker.Result drift = checker.verify();
+        assertFalse("verify must detect the stale clustered entry", drift.isConsistent());
+        assertTrue("at least one token-range bucket must diverge", drift.divergentBuckets.length > 0);
+
+        checker.repair();
+        Util.flush(index.indexCfs);
+
+        assertTrue("verify must be clean after repair", checker.verify().isConsistent());
+    }
+
     private void insertBatch(int firstId, int lastId) throws Throwable
     {
         // Spread the rows over a few cities so the entries land in several token buckets.
