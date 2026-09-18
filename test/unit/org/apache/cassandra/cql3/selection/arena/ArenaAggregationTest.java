@@ -260,19 +260,19 @@ public class ArenaAggregationTest extends CQLTester
 
     /**
      * Test I (byte cap): projected payload larger than the per-query lease breaches; the error names
-     * max_query_bytes.  max_query_bytes rounds up to a whole 1 MB block, so ~2 MB of text overflows
+     * max_query_bytes.  max_query_bytes rounds up to a whole 256 KiB block, so ~2 MB of text overflows
      * a 1-byte (one-block) lease while staying well under the default row cap.
      */
     @Test
     public void testCapacityBreachByteLimitNamesKnob() throws Throwable
     {
         CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
-        CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.setLong(1L); // rounds up to one 1 MB block
+        CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.setLong(1L); // rounds up to one 256 KiB block
 
         createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck))");
 
         String wide = repeat('x', 2000);
-        for (int i = 0; i < 1000; i++) // ~2 MB payload, exceeds the 1 MB lease
+        for (int i = 0; i < 1000; i++) // ~2 MB payload, exceeds the 256 KiB lease
             execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", i, wide);
 
         assertThatThrownBy(() -> execute("SELECT ck, v FROM %s WHERE pk = 1 ORDER BY v"))
@@ -304,13 +304,13 @@ public class ArenaAggregationTest extends CQLTester
     }
 
     // ------------------------------------------------------------------------------------------------
-    // Test K: large payload (> 64 KB) crosses the payload/directory boundary; order must still match.
+    // Test K: large payload (> 64 KB) spanning multiple blocks; order must still match.
     // ------------------------------------------------------------------------------------------------
 
     /**
      * A single-partition ORDER BY whose projected payload far exceeds 64 KB: 400 rows of ~258-byte
-     * text.  The payload region (growing up) and the directory region (growing down) must stay
-     * disjoint, so the sort order must still match a UTF8Type reference sort exactly.
+     * text.  The payload spans several off-heap blocks and the sort permutes an on-heap order index,
+     * so the sort order must still match a UTF8Type reference sort exactly.
      */
     @Test
     public void testArenaOrderByLargePayloadTextTypeAware() throws Throwable
@@ -344,15 +344,15 @@ public class ArenaAggregationTest extends CQLTester
 
     /**
      * Many arena ORDER BY queries run in parallel against the shared pool.  A small per-query cap
-     * makes every lease one block, so all of them coexist and the free list is exercised hard.  Each
-     * partition holds a disjoint value range, so a leaked or cross-contaminated row from another
+     * makes every lease a few blocks, so all of them coexist and the free list is exercised hard.
+     * Each partition holds a disjoint value range, so a leaked or cross-contaminated row from another
      * lease shows up as a wrong value or wrong count, not a coincidental match.
      */
     @Test
     public void testConcurrentQueryIsolation() throws Throwable
     {
         CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
-        CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.setLong(1048576L); // 1 MB per query -> one block each
+        CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.setLong(1048576L); // 1 MB per query -> four 256 KiB blocks each
 
         createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
 

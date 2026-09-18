@@ -36,40 +36,49 @@ import org.apache.cassandra.utils.MonotonicClock;
 
 /**
  * Program-lifetime scratch pool for arena aggregation.
- * Holds ONE shared backing segment and sub-allocates fixed 1 MB blocks via thread-safe lease/release.
+ * Holds ONE shared backing segment and sub-allocates fixed 256 KiB blocks via thread-safe lease/release.
  *
- * <p>Each lease reserves a single CONTIGUOUS run of blocks up front, sized to the per-query cap.
- * A contiguous run lets the lease address any offset in its space as {@code base + offset}, which
- * is always valid off-heap memory.  A fragmented run would make {@code base + offset} walk into
- * blocks owned by other leases and corrupt or leak their data, so the pool never hands out a
- * fragmented lease.
+ * <p>Each lease reserves ANY set of free blocks, sized to the per-query cap; the blocks need not be
+ * contiguous.  A lease presents its blocks as a single flat logical space: a logical offset {@code k}
+ * maps to {@code blockIndices[k >>> SHIFT]} at in-block offset {@code k & MASK}.  This is a composite
+ * (scatter-gather) view over fixed power-of-two blocks; FFM gives no join of segments, so the lease
+ * builds the addressing itself.  The one hazard is a read that straddles a block boundary, so
+ * {@link ArenaRowBuffer} places every row straddle-free and {@link Lease#slice} rejects a straddling
+ * request.
  *
- * <p>All leases are the same size, so the pool never fragments: it holds
- * {@code floor(totalBytes / runBytes)} interchangeable slots.  Blocks are zeroed on release, so a
+ * <p>Because the lease no longer needs a contiguous run, layout fragmentation of the free list can
+ * never block a lease that the total free bytes could satisfy.  This is the segmentation payoff: it
+ * removes fragmentation as a source of starvation for a large query.
+ *
+ * <p>All leases round to whole blocks, so the pool never fragments at the block level: it holds
+ * {@code floor(totalBytes / BLOCK_SIZE)} interchangeable blocks.  Blocks are zeroed on release, so a
  * lease never observes a prior tenant's bytes.
  *
  * <p>Enforces the atomic invariant: sum(live leased bytes) &lt;= totalBytes.
  *
  * <h2>Admission gate</h2>
- * The pool is bounded by BYTES, not by a thread count.  When no run is free, a caller WAITS on the
- * pool instead of failing immediately or spinning.  A caller that cannot be admitted by its
+ * The pool is bounded by BYTES, not by a thread count.  When too few blocks are free, a caller WAITS
+ * on the pool instead of failing immediately or spinning.  A caller that cannot be admitted by its
  * deadline (the query's remaining read timeout) is rejected with {@link OverloadedException} so
  * drivers back off.
  *
  * <h2>Anti-starvation aging</h2>
- * A large query needs a wide contiguous run; a stream of small queries can keep the free space
- * fragmented and starve it forever.  To bound that, each waiting query records the time of its
- * FIRST admission failure.  Small queries may bypass a waiting large query (better throughput) only
- * until the large query's wait passes the aging threshold
+ * A large query needs many blocks; a stream of small queries can keep the free block count below its
+ * need and starve it forever.  To bound that, each waiting query records the time of its FIRST
+ * admission failure.  Small queries may bypass a waiting large query (better throughput) only until
+ * the large query's wait passes the aging threshold
  * ({@link DatabaseDescriptor#getAggregationScratchAgingThreshold}).  Past the threshold the pool
  * reserves freed blocks for the oldest aged query and admits no new query until that one runs.  The
  * threshold is an ABSOLUTE duration measured from the first failure, not a fraction of the timeout
- * and not a bypass count.
+ * and not a bypass count.  Admission is by block COUNT; the contiguous-run requirement is gone, so
+ * aging is the only remaining ordering concern.
  */
 public final class ArenaScratchPool
 {
     private static final Logger logger = LoggerFactory.getLogger(ArenaScratchPool.class);
-    private static final int BLOCK_SIZE = 1024 * 1024; // 1 MB blocks
+    private static final int BLOCK_SIZE = 256 * 1024; // 256 KiB blocks
+    private static final int SHIFT = Integer.numberOfTrailingZeros(BLOCK_SIZE); // log2(BLOCK_SIZE)
+    private static final long MASK = BLOCK_SIZE - 1L;
 
     // Lazy initialization holder idiom (matches JsonbNative)
     private static class Holder
@@ -147,10 +156,10 @@ public final class ArenaScratchPool
     }
 
     /**
-     * Lease a contiguous run of scratch space for one query, waiting up to the given deadline for
-     * capacity.
+     * Lease scratch space for one query, waiting up to the given deadline for capacity.  The lease
+     * takes any free blocks; they need not be contiguous.
      *
-     * @param maxQueryBytes per-query cap; the run is rounded up to whole 1 MB blocks
+     * @param maxQueryBytes per-query cap; rounded up to whole 256 KiB blocks
      * @param deadlineNanos wait no later than this instant on the {@link MonotonicClock.Global#preciseTime}
      *                      timeline (typically the query's read-timeout deadline)
      * @return lease handle
@@ -179,23 +188,12 @@ public final class ArenaScratchPool
     }
 
     /**
-     * Find the start index of the first free run of {@code runBlocks} consecutive blocks.
-     * Caller must hold {@link #lock}.
-     *
-     * @return the start block index, or -1 if no such run is free
+     * The number of free blocks.  Caller must hold {@link #lock}.  A request of {@code runBlocks}
+     * can be admitted when this is at least {@code runBlocks}; the blocks need not be contiguous.
      */
-    private int findContiguousRun(int runBlocks)
+    private int freeBlockCount()
     {
-        int from = freeBlocks.nextSetBit(0);
-        while (from >= 0 && from + runBlocks <= blockCount)
-        {
-            // nextClearBit gives the first non-free block at or after 'from'.
-            int firstTaken = freeBlocks.nextClearBit(from);
-            if (firstTaken - from >= runBlocks)
-                return from;
-            from = freeBlocks.nextSetBit(firstTaken);
-        }
-        return -1;
+        return freeBlocks.cardinality();
     }
 
     /**
@@ -219,21 +217,33 @@ public final class ArenaScratchPool
     }
 
     /**
-     * Mark a run occupied.  Caller must hold {@link #lock}.
+     * Take {@code runBlocks} free blocks (any indices, not necessarily contiguous) and mark them
+     * occupied.  Caller must hold {@link #lock} and must have checked {@link #freeBlockCount} first.
+     *
+     * @return the taken block indices, in ascending order
      */
-    private void occupy(int start, int runBlocks, long capacityBytes)
+    private int[] takeBlocks(int runBlocks, long capacityBytes)
     {
-        freeBlocks.clear(start, start + runBlocks);
+        int[] indices = new int[runBlocks];
+        int b = freeBlocks.nextSetBit(0);
+        for (int i = 0; i < runBlocks; i++)
+        {
+            indices[i] = b;
+            freeBlocks.clear(b);
+            b = freeBlocks.nextSetBit(b + 1);
+        }
         leasedBytes += capacityBytes;
         if (leasedBytes > leasedBytesHighWater)
             leasedBytesHighWater = leasedBytes;
+        return indices;
     }
 
     /**
-     * Acquire a contiguous run, blocking until one is free (and admission is allowed) or the
-     * deadline passes.  Caller does NOT hold the lock.
+     * Acquire {@code runBlocks} free blocks, blocking until enough are free (and admission is
+     * allowed) or the deadline passes.  The blocks need not be contiguous.  Caller does NOT hold the
+     * lock.
      */
-    private int acquireRun(int runBlocks, long capacityBytes, long deadlineNanos)
+    private int[] acquireBlocks(int runBlocks, long capacityBytes, long deadlineNanos)
         throws ArenaCapacityException, OverloadedException
     {
         // A request larger than the whole pool can never be satisfied, no matter how long we wait.
@@ -249,13 +259,11 @@ public final class ArenaScratchPool
         lock.lock();
         try
         {
-            // Fast path: a run is free and no aged query has reserved capacity.
+            // Fast path: enough blocks are free and no aged query has reserved capacity.
             long now = MonotonicClock.Global.preciseTime.now();
-            int start = findContiguousRun(runBlocks);
-            if (start >= 0 && oldestAgedWaiter(now) == null)
+            if (freeBlockCount() >= runBlocks && oldestAgedWaiter(now) == null)
             {
-                occupy(start, runBlocks, capacityBytes);
-                return start;
+                return takeBlocks(runBlocks, capacityBytes);
             }
 
             // Cannot admit right now: join the waiter set and block, anchoring aging at this first failure.
@@ -266,14 +274,13 @@ public final class ArenaScratchPool
                 while (true)
                 {
                     now = MonotonicClock.Global.preciseTime.now();
-                    start = findContiguousRun(runBlocks);
                     Waiter aged = oldestAgedWaiter(now);
-                    if (start >= 0 && (aged == null || aged == me))
+                    if (freeBlockCount() >= runBlocks && (aged == null || aged == me))
                     {
-                        occupy(start, runBlocks, capacityBytes);
+                        int[] indices = takeBlocks(runBlocks, capacityBytes);
                         // Admitting me changes the reservation picture: wake the rest to re-evaluate.
                         capacityChanged.signalAll();
-                        return start;
+                        return indices;
                     }
 
                     long remaining = deadlineNanos - now;
@@ -316,12 +323,15 @@ public final class ArenaScratchPool
 
     /**
      * Lease handle for one query's arena scratch allocation.
-     * Owns a fixed contiguous run of blocks.  AutoCloseable so the run is always released.
+     * Owns a set of blocks (any indices, not necessarily contiguous) and presents them as one flat
+     * logical space.  A logical offset {@code k} maps to logical block {@code k >>> SHIFT} at in-block
+     * offset {@code k & MASK}; logical block {@code i} is physical block {@code blockIndices[i]}.
+     * AutoCloseable so the blocks are always released.
      */
     public final class Lease implements AutoCloseable
     {
         private final long capacityBytes;
-        private final int firstBlock;
+        private final int[] blockIndices;
         private final int runBlocks;
         private boolean released;
 
@@ -329,7 +339,7 @@ public final class ArenaScratchPool
         {
             this.runBlocks = (int) ((maxQueryBytes + BLOCK_SIZE - 1) / BLOCK_SIZE);
             this.capacityBytes = (long) runBlocks * BLOCK_SIZE;
-            this.firstBlock = acquireRun(runBlocks, capacityBytes, deadlineNanos);
+            this.blockIndices = acquireBlocks(runBlocks, capacityBytes, deadlineNanos);
             this.released = false;
         }
 
@@ -342,11 +352,22 @@ public final class ArenaScratchPool
         }
 
         /**
-         * Get a slice of this lease's contiguous space.
+         * The fixed block size of the pool, in bytes.  A caller uses this to place data straddle-free
+         * so every slice stays inside one block.
+         */
+        public int blockSize()
+        {
+            return BLOCK_SIZE;
+        }
+
+        /**
+         * Get a slice of this lease's logical space.  The slice must lie inside a single block; a
+         * request that would straddle a block boundary is rejected.  {@link ArenaRowBuffer} places
+         * rows straddle-free, so every legitimate read maps to one block.
          *
-         * @param offset offset within this lease, in bytes
+         * @param offset logical offset within this lease, in bytes
          * @param size length of the slice, in bytes
-         * @return memory segment slice backed by this lease's blocks
+         * @return memory segment slice backed by one of this lease's blocks
          */
         public MemorySegment slice(long offset, long size)
         {
@@ -357,12 +378,19 @@ public final class ArenaScratchPool
                 throw new IllegalArgumentException(
                     String.format("Slice [%d, %d) exceeds lease capacity %d", offset, offset + size, capacityBytes));
 
-            long absoluteOffset = (long) firstBlock * BLOCK_SIZE + offset;
+            int logicalBlock = (int) (offset >>> SHIFT);
+            long offsetInBlock = offset & MASK;
+            if (offsetInBlock + size > BLOCK_SIZE)
+                throw new IllegalArgumentException(
+                    String.format("Slice [%d, %d) straddles a block boundary (block size %d)",
+                                  offset, offset + size, BLOCK_SIZE));
+
+            long absoluteOffset = (long) blockIndices[logicalBlock] * BLOCK_SIZE + offsetInBlock;
             return backingSegment.asSlice(absoluteOffset, size);
         }
 
         /**
-         * Release the run back to the pool.  Zeroes the blocks first so no residual data can leak
+         * Release the blocks back to the pool.  Zeroes each block first so no residual data can leak
          * to the next tenant.  MUST be called on every path (success and exception).
          */
         @Override
@@ -374,8 +402,11 @@ public final class ArenaScratchPool
             lock.lock();
             try
             {
-                backingSegment.asSlice((long) firstBlock * BLOCK_SIZE, capacityBytes).fill((byte) 0);
-                freeBlocks.set(firstBlock, firstBlock + runBlocks);
+                for (int block : blockIndices)
+                {
+                    backingSegment.asSlice((long) block * BLOCK_SIZE, BLOCK_SIZE).fill((byte) 0);
+                    freeBlocks.set(block);
+                }
                 leasedBytes -= capacityBytes;
                 released = true;
                 // Freed capacity may admit a waiter (or the reserved aged query).

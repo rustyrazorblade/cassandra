@@ -227,6 +227,24 @@ public final class ArenaAggregationOperator implements AutoCloseable
         introSort(0, count - 1, depthLimit);
     }
 
+    /**
+     * Compare the rows at two sort positions.  The positions index the on-heap {@code order}
+     * permutation; the comparison reads the underlying rows' key columns off-heap.
+     */
+    private int cmp(int positionA, int positionB)
+    {
+        return comparator.compare(buffer.orderAt(positionA), buffer.orderAt(positionB));
+    }
+
+    /**
+     * Swap two sort positions.  This is an O(1) integer swap on the on-heap {@code order}
+     * permutation; the off-heap payload never moves.
+     */
+    private void swap(int positionA, int positionB)
+    {
+        buffer.swapOrder(positionA, positionB);
+    }
+
     private void introSort(int low, int high, int depthLimit)
     {
         while (high - low >= INSERTION_SORT_THRESHOLD)
@@ -260,9 +278,9 @@ public final class ArenaAggregationOperator implements AutoCloseable
     {
         for (int i = low + 1; i <= high; i++)
         {
-            for (int j = i; j > low && comparator.compare(j, j - 1) < 0; j--)
+            for (int j = i; j > low && cmp(j, j - 1) < 0; j--)
             {
-                buffer.swapSlots(j, j - 1);
+                swap(j, j - 1);
             }
         }
     }
@@ -277,28 +295,28 @@ public final class ArenaAggregationOperator implements AutoCloseable
         int mid = low + ((high - low) >>> 1);
 
         // Order low <= mid <= high, so the median lands at mid.
-        if (comparator.compare(mid, low) < 0)
-            buffer.swapSlots(mid, low);
-        if (comparator.compare(high, low) < 0)
-            buffer.swapSlots(high, low);
-        if (comparator.compare(high, mid) < 0)
-            buffer.swapSlots(high, mid);
+        if (cmp(mid, low) < 0)
+            swap(mid, low);
+        if (cmp(high, low) < 0)
+            swap(high, low);
+        if (cmp(high, mid) < 0)
+            swap(high, mid);
 
         // Move the median to the high position to use as the Lomuto pivot.
-        buffer.swapSlots(mid, high);
+        swap(mid, high);
         int pivot = high;
         int i = low - 1;
 
         for (int j = low; j < high; j++)
         {
-            if (comparator.compare(j, pivot) <= 0)
+            if (cmp(j, pivot) <= 0)
             {
                 i++;
-                buffer.swapSlots(i, j);
+                swap(i, j);
             }
         }
 
-        buffer.swapSlots(i + 1, high);
+        swap(i + 1, high);
         return i + 1;
     }
 
@@ -313,7 +331,7 @@ public final class ArenaAggregationOperator implements AutoCloseable
         // Repeatedly move the max to the end and shrink the heap.
         for (int end = n - 1; end > 0; end--)
         {
-            buffer.swapSlots(low, low + end);
+            swap(low, low + end);
             siftDown(low, 0, end);
         }
     }
@@ -326,11 +344,11 @@ public final class ArenaAggregationOperator implements AutoCloseable
             int child = 2 * root + 1;
             if (child >= size)
                 break;
-            if (child + 1 < size && comparator.compare(low + child, low + child + 1) < 0)
+            if (child + 1 < size && cmp(low + child, low + child + 1) < 0)
                 child++;
-            if (comparator.compare(low + root, low + child) < 0)
+            if (cmp(low + root, low + child) < 0)
             {
-                buffer.swapSlots(low + root, low + child);
+                swap(low + root, low + child);
                 root = child;
             }
             else
@@ -348,7 +366,8 @@ public final class ArenaAggregationOperator implements AutoCloseable
         List<List<byte[]>> rows = new ArrayList<>(limit);
         for (int i = 0; i < limit; i++)
         {
-            rows.add(buffer.extractRow(i));
+            // Extract in sorted order: position i maps to its row through the on-heap permutation.
+            rows.add(buffer.extractRow(buffer.orderAt(i)));
         }
 
         return new ResultSet(resultMetadata, rows);

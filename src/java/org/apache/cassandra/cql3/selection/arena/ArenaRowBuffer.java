@@ -23,29 +23,46 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Off-heap row buffer laid out inside one lease's fixed contiguous space.
+ * Off-heap row buffer over a lease's segmented (block-list) space.
  *
- * <p>The payload region grows UP from offset 0.  The directory region grows DOWN from the top of
- * the lease.  They occupy disjoint sub-regions of the same run and grow toward each other; when
- * they would meet, {@link #appendRow} throws {@link ArenaCapacityException}.  This keeps the two
- * regions from overlapping, which would otherwise let a payload write silently corrupt directory
- * slots (and vice versa).
+ * <p>The off-heap blocks hold PAYLOADS ONLY.  Each row is a self-describing record: for every
+ * column a 4-byte length prefix followed by that many data bytes.  A length prefix of {@code -1}
+ * marks a null column (no data bytes); {@code 0} marks a present but empty value.  A record carries
+ * no directory metadata, so the record is fully described by its own bytes.
  *
- * <p>Each row payload = projected columns concatenated with 4-byte length prefixes.
- * Each directory slot = payloadOffset(long), payloadLen(int), groupHash(int), null-flags(longs).
- * Directory slot {@code i} lives at {@code capacity - (i + 1) * slotSize}.
+ * <p>Rows are placed STRADDLE-FREE: if a record does not fit the tail of the current block, the
+ * whole record bumps to the start of the next block.  This wastes the small block tail but keeps
+ * every record, and therefore every column read, inside a single block.  A composite slice never
+ * has to stitch bytes across two blocks.  A single record larger than one block cannot be placed;
+ * that is a hard limit of straddle-free placement and is reported as a capacity breach.
+ *
+ * <p>The sort directory is ON-HEAP, not off-heap.  Three arrays, one entry per row, indexed by the
+ * row's append position:
+ * <ul>
+ *   <li>{@code rowStart} the record's logical offset in the lease;</li>
+ *   <li>{@code groupHashes} the row's group hash;</li>
+ *   <li>{@code order} the sort permutation.  {@code order[p]} is the row index at sort position
+ *       {@code p}.  Sorting swaps entries of {@code order} (O(1) integer swaps); it never moves the
+ *       off-heap payload.</li>
+ * </ul>
+ * The arrays grow by doubling, capped at {@code maxRows}, so a small result never allocates the
+ * whole cap and no per-row reallocation occurs.
  */
 final class ArenaRowBuffer
 {
     private static final int BYTES_PER_LENGTH_PREFIX = 4;
-    private static final int SLOT_FIXED_SIZE = 8 + 4 + 4; // payloadOffset(long) + payloadLen(int) + groupHash(int)
+    private static final int NULL_LEN = -1; // length prefix that marks a null column
 
     private final ArenaScratchPool.Lease lease;
     private final int columnCount;
-    private final int nullFlagLongs;
-    private final int slotSize;
     private final int maxRows;
     private final long capacity;
+    private final int blockSize;
+
+    // On-heap sort directory, grown by doubling up to maxRows.
+    private long[] rowStart;
+    private int[] groupHashes;
+    private int[] order;
 
     private long payloadUsed;
     private int rowCount;
@@ -54,25 +71,37 @@ final class ArenaRowBuffer
     {
         this.lease = lease;
         this.columnCount = columnCount;
-        this.nullFlagLongs = (columnCount + 63) / 64;
-        this.slotSize = SLOT_FIXED_SIZE + (nullFlagLongs * 8);
         this.maxRows = maxRows;
         this.capacity = lease.capacity();
+        this.blockSize = lease.blockSize();
+
+        int initial = Math.min(maxRows, 16);
+        this.rowStart = new long[initial];
+        this.groupHashes = new int[initial];
+        this.order = new int[initial];
 
         this.payloadUsed = 0;
         this.rowCount = 0;
     }
 
     /**
-     * The byte offset of directory slot {@code slot} within the lease.
+     * Grow the on-heap directory arrays so they hold at least {@code needed} entries.  Doubles, but
+     * never past {@code maxRows}.  {@code appendRow} enforces {@code rowCount < maxRows}, so
+     * {@code needed} is always &lt;= maxRows and the new capacity always covers it.
      */
-    private long slotOffset(int slot)
+    private void ensureDirectoryCapacity(int needed)
     {
-        return capacity - ((long) (slot + 1) * slotSize);
+        if (needed <= rowStart.length)
+            return;
+
+        int newCap = Math.min(maxRows, Math.max(needed, rowStart.length * 2));
+        rowStart = Arrays.copyOf(rowStart, newCap);
+        groupHashes = Arrays.copyOf(groupHashes, newCap);
+        order = Arrays.copyOf(order, newCap);
     }
 
     /**
-     * Append a row to the buffer.
+     * Append a row to the buffer, placing its record straddle-free.
      */
     void appendRow(List<byte[]> rowBytes, boolean[] nullFlags, int groupHash) throws ArenaCapacityException
     {
@@ -83,37 +112,53 @@ final class ArenaRowBuffer
                               rowCount + 1, maxRows));
         }
 
-        // Calculate payload size needed
-        long payloadSize = 0;
-        for (byte[] colBytes : rowBytes)
+        // A record = per column (4-byte length prefix + data bytes); null columns carry no data.
+        long recordSize = 0;
+        for (int i = 0; i < columnCount; i++)
         {
-            payloadSize += BYTES_PER_LENGTH_PREFIX;
-            payloadSize += (colBytes == null ? 0 : colBytes.length);
+            recordSize += BYTES_PER_LENGTH_PREFIX;
+            byte[] colBytes = rowBytes.get(i);
+            if (!nullFlags[i] && colBytes != null)
+                recordSize += colBytes.length;
         }
 
-        // Payload grows up from 0; the new directory slot occupies [dirLow, ...) at the top.
-        // If the payload would reach the directory, the lease is full.
-        long dirLow = slotOffset(rowCount);
-        if (payloadUsed + payloadSize > dirLow)
+        // Straddle-free placement needs every record to fit inside one block.  A record wider than a
+        // block cannot be placed; report it as a capacity breach rather than corrupt the layout.
+        if (recordSize > blockSize)
         {
             throw new ArenaCapacityException(
-                String.format("Query arena limit exceeded: row %d needs %d payload bytes but only %d remain " +
-                              "before the directory (adjust cassandra.cql.arena_aggregation.max_query_bytes)",
-                              rowCount + 1, payloadSize, dirLow - payloadUsed));
+                String.format("Arena row too large: row %d needs %d bytes but a single row must fit one %d-byte block " +
+                              "(segmented arena buffer places rows straddle-free)",
+                              rowCount + 1, recordSize, blockSize));
         }
 
-        // Write payload
-        long rowPayloadOffset = payloadUsed;
+        // If the record would cross the current block tail, bump it to the start of the next block.
+        long offsetInBlock = payloadUsed & (blockSize - 1L);
+        if (offsetInBlock + recordSize > blockSize)
+            payloadUsed += (blockSize - offsetInBlock);
+
+        if (payloadUsed + recordSize > capacity)
+        {
+            throw new ArenaCapacityException(
+                String.format("Query arena limit exceeded: row %d needs %d bytes but only %d remain in the lease " +
+                              "(adjust cassandra.cql.arena_aggregation.max_query_bytes)",
+                              rowCount + 1, recordSize, capacity - payloadUsed));
+        }
+
+        long recordStart = payloadUsed;
         long writePos = payloadUsed;
 
-        for (byte[] colBytes : rowBytes)
+        for (int i = 0; i < columnCount; i++)
         {
-            int len = (colBytes == null ? 0 : colBytes.length);
-            MemorySegment seg = lease.slice(writePos, BYTES_PER_LENGTH_PREFIX);
-            seg.set(ValueLayout.JAVA_INT_UNALIGNED, 0, len);
+            byte[] colBytes = rowBytes.get(i);
+            boolean isNull = nullFlags[i] || colBytes == null;
+            int len = isNull ? NULL_LEN : colBytes.length;
+
+            MemorySegment lenSeg = lease.slice(writePos, BYTES_PER_LENGTH_PREFIX);
+            lenSeg.set(ValueLayout.JAVA_INT_UNALIGNED, 0, len);
             writePos += BYTES_PER_LENGTH_PREFIX;
 
-            if (colBytes != null && len > 0)
+            if (!isNull && len > 0)
             {
                 MemorySegment dataSeg = lease.slice(writePos, len);
                 MemorySegment.copy(colBytes, 0, dataSeg, ValueLayout.JAVA_BYTE, 0, len);
@@ -121,100 +166,73 @@ final class ArenaRowBuffer
             }
         }
 
-        payloadUsed += payloadSize;
-
-        // Write directory slot
-        MemorySegment slotSeg = lease.slice(dirLow, slotSize);
-
-        slotSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, 0, rowPayloadOffset);
-        slotSeg.set(ValueLayout.JAVA_INT_UNALIGNED, 8, (int) payloadSize);
-        slotSeg.set(ValueLayout.JAVA_INT_UNALIGNED, 12, groupHash);
-
-        // Write null flags
-        for (int i = 0; i < nullFlagLongs; i++)
-        {
-            long flags = 0;
-            for (int bit = 0; bit < 64 && (i * 64 + bit) < columnCount; bit++)
-            {
-                if (nullFlags[i * 64 + bit])
-                {
-                    flags |= (1L << bit);
-                }
-            }
-            slotSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, 16 + (i * 8), flags);
-        }
-
+        ensureDirectoryCapacity(rowCount + 1);
+        rowStart[rowCount] = recordStart;
+        groupHashes[rowCount] = groupHash;
+        order[rowCount] = rowCount; // identity until the sort permutes it
+        payloadUsed = recordStart + recordSize;
         rowCount++;
     }
 
-    boolean isNull(int slot, int columnIndex)
+    /**
+     * The logical offset of column {@code columnIndex}'s length prefix within row {@code row}.
+     * Walks the self-describing record from its start.
+     */
+    private long columnPrefixOffset(int row, int columnIndex)
     {
-        int longIndex = columnIndex / 64;
-        int bitIndex = columnIndex % 64;
-        long offset = slotOffset(slot) + 16 + (longIndex * 8);
-        MemorySegment seg = lease.slice(offset, 8);
-        long flags = seg.get(ValueLayout.JAVA_LONG_UNALIGNED, 0);
-        return (flags & (1L << bitIndex)) != 0;
-    }
-
-    MemorySegment getColumnSlice(int slot, int columnIndex)
-    {
-        if (isNull(slot, columnIndex))
-        {
-            return MemorySegment.NULL;
-        }
-
-        MemorySegment slotSeg = lease.slice(slotOffset(slot), slotSize);
-        long rowPayloadOffset = slotSeg.get(ValueLayout.JAVA_LONG_UNALIGNED, 0);
-
-        // Walk through payload to find the column
-        long pos = rowPayloadOffset;
+        long pos = rowStart[row];
         for (int i = 0; i < columnIndex; i++)
         {
-            MemorySegment lenSeg = lease.slice(pos, BYTES_PER_LENGTH_PREFIX);
-            int len = lenSeg.get(ValueLayout.JAVA_INT_UNALIGNED, 0);
-            pos += BYTES_PER_LENGTH_PREFIX + len;
+            int len = readLen(pos);
+            pos += BYTES_PER_LENGTH_PREFIX + (len < 0 ? 0 : len);
         }
-
-        MemorySegment lenSeg = lease.slice(pos, BYTES_PER_LENGTH_PREFIX);
-        int len = lenSeg.get(ValueLayout.JAVA_INT_UNALIGNED, 0);
-        pos += BYTES_PER_LENGTH_PREFIX;
-
-        return lease.slice(pos, len);
+        return pos;
     }
 
-    List<byte[]> extractRow(int slot)
+    private int readLen(long pos)
     {
-        MemorySegment slotSeg = lease.slice(slotOffset(slot), slotSize);
-        long rowPayloadOffset = slotSeg.get(ValueLayout.JAVA_LONG_UNALIGNED, 0);
+        return lease.slice(pos, BYTES_PER_LENGTH_PREFIX).get(ValueLayout.JAVA_INT_UNALIGNED, 0);
+    }
 
+    boolean isNull(int row, int columnIndex)
+    {
+        return readLen(columnPrefixOffset(row, columnIndex)) < 0;
+    }
+
+    MemorySegment getColumnSlice(int row, int columnIndex)
+    {
+        long prefix = columnPrefixOffset(row, columnIndex);
+        int len = readLen(prefix);
+        if (len < 0)
+            return MemorySegment.NULL;
+
+        return lease.slice(prefix + BYTES_PER_LENGTH_PREFIX, len);
+    }
+
+    List<byte[]> extractRow(int row)
+    {
         byte[][] result = new byte[columnCount][];
-        long pos = rowPayloadOffset;
+        long pos = rowStart[row];
 
         for (int i = 0; i < columnCount; i++)
         {
-            if (isNull(slot, i))
+            int len = readLen(pos);
+            pos += BYTES_PER_LENGTH_PREFIX;
+
+            if (len < 0)
             {
-                result[i] = null;
-                pos += BYTES_PER_LENGTH_PREFIX; // Length is 0 for null
+                result[i] = null; // null column
+            }
+            else if (len == 0)
+            {
+                result[i] = new byte[0];
             }
             else
             {
-                MemorySegment lenSeg = lease.slice(pos, BYTES_PER_LENGTH_PREFIX);
-                int len = lenSeg.get(ValueLayout.JAVA_INT_UNALIGNED, 0);
-                pos += BYTES_PER_LENGTH_PREFIX;
-
-                if (len == 0)
-                {
-                    result[i] = new byte[0];
-                }
-                else
-                {
-                    result[i] = new byte[len];
-                    MemorySegment dataSeg = lease.slice(pos, len);
-                    MemorySegment.copy(dataSeg, ValueLayout.JAVA_BYTE, 0, result[i], 0, len);
-                    pos += len;
-                }
+                result[i] = new byte[len];
+                MemorySegment dataSeg = lease.slice(pos, len);
+                MemorySegment.copy(dataSeg, ValueLayout.JAVA_BYTE, 0, result[i], 0, len);
+                pos += len;
             }
         }
 
@@ -227,32 +245,37 @@ final class ArenaRowBuffer
         return rowCount;
     }
 
-    void swapSlots(int slotA, int slotB)
+    /**
+     * The row index at sort position {@code position}.  Before any sort this is the identity, so
+     * position and row index coincide.
+     */
+    int orderAt(int position)
     {
-        if (slotA == slotB)
-            return;
-
-        long offsetA = slotOffset(slotA);
-        long offsetB = slotOffset(slotB);
-
-        byte[] temp = new byte[slotSize];
-
-        MemorySegment segA = lease.slice(offsetA, slotSize);
-        MemorySegment segB = lease.slice(offsetB, slotSize);
-
-        // Copy A to temp
-        MemorySegment.copy(segA, ValueLayout.JAVA_BYTE, 0, temp, 0, slotSize);
-
-        // Copy B to A
-        MemorySegment.copy(segB, 0, segA, 0, slotSize);
-
-        // Copy temp to B
-        MemorySegment.copy(temp, 0, segB, ValueLayout.JAVA_BYTE, 0, slotSize);
+        return order[position];
     }
 
-    int getGroupHash(int slot)
+    /**
+     * Swap two sort positions.  This is an O(1) integer swap on the on-heap permutation; it never
+     * touches the off-heap payload.
+     */
+    void swapOrder(int positionA, int positionB)
     {
-        MemorySegment seg = lease.slice(slotOffset(slot) + 12, 4);
-        return seg.get(ValueLayout.JAVA_INT_UNALIGNED, 0);
+        int tmp = order[positionA];
+        order[positionA] = order[positionB];
+        order[positionB] = tmp;
+    }
+
+    int getGroupHash(int row)
+    {
+        return groupHashes[row];
+    }
+
+    /**
+     * The logical offset of a row's record within the lease.  Test-only, to assert straddle-free
+     * placement (a bumped row starts on a block boundary).
+     */
+    long rowLogicalOffset(int row)
+    {
+        return rowStart[row];
     }
 }

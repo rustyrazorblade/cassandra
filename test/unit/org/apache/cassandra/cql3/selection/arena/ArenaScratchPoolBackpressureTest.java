@@ -47,7 +47,7 @@ import static org.junit.Assert.fail;
  */
 public class ArenaScratchPoolBackpressureTest
 {
-    private static final long BLOCK = 1024 * 1024; // must match ArenaScratchPool.BLOCK_SIZE
+    private static final long BLOCK = 256 * 1024; // must match ArenaScratchPool.BLOCK_SIZE
 
     @BeforeClass
     public static void setUpClass()

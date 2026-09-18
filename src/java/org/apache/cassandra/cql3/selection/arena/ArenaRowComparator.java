@@ -24,8 +24,12 @@ import java.util.List;
 import org.apache.cassandra.db.marshal.AbstractType;
 
 /**
- * Compares two directory slots by key columns using type-aware comparison.
+ * Compares two rows by key columns using type-aware comparison.
  * Implements null-first ordering and handles REVERSED via argument swap.
+ *
+ * <p>The arguments are ROW indices into {@link ArenaRowBuffer}, not sort positions.  The sort
+ * dereferences the on-heap {@code order} permutation before calling compare, so this class reads
+ * the key columns of the two rows directly through the per-block slice path.
  */
 final class ArenaRowComparator
 {
@@ -46,13 +50,13 @@ final class ArenaRowComparator
     }
 
     /**
-     * Compare two directory slots.
+     * Compare two rows by their key columns.
      *
-     * @param slotA first slot index
-     * @param slotB second slot index
+     * @param rowA first row index
+     * @param rowB second row index
      * @return comparison result following standard Comparator contract
      */
-    int compare(int slotA, int slotB)
+    int compare(int rowA, int rowB)
     {
         for (int i = 0; i < keyColumnIndices.size(); i++)
         {
@@ -60,8 +64,8 @@ final class ArenaRowComparator
             AbstractType<?> type = keyColumnTypes.get(i);
             boolean reversed = keyColumnReversed.get(i);
 
-            boolean aNull = buffer.isNull(slotA, columnIndex);
-            boolean bNull = buffer.isNull(slotB, columnIndex);
+            boolean aNull = buffer.isNull(rowA, columnIndex);
+            boolean bNull = buffer.isNull(rowB, columnIndex);
 
             // Null-first: null < non-null
             if (aNull && bNull)
@@ -72,8 +76,8 @@ final class ArenaRowComparator
                 return 1;
 
             // Both non-null, extract byte slices and compare
-            MemorySegment aSegment = buffer.getColumnSlice(slotA, columnIndex);
-            MemorySegment bSegment = buffer.getColumnSlice(slotB, columnIndex);
+            MemorySegment aSegment = buffer.getColumnSlice(rowA, columnIndex);
+            MemorySegment bSegment = buffer.getColumnSlice(rowB, columnIndex);
 
             // Wrap as ByteBuffer for AbstractType.compare
             ByteBuffer aBuf = aSegment.asByteBuffer();
