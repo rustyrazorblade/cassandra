@@ -109,8 +109,8 @@ public class JsonbType extends AbstractType<ByteBuffer>
     @Override
     public CQL3Type asCQL3Type()
     {
-        // Custom type registration (no grammar change)
-        return new CQL3Type.Custom(this);
+        // First-class native type: schema and DESCRIBE round-trip as the short name "jsonb".
+        return CQL3Type.Native.JSONB;
     }
 
     @Override

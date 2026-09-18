@@ -60,4 +60,31 @@ public class JsonbDDLTest extends CQLTester
                             keyspace(), tableName));
         // If we got here without exception, the test passed
     }
+
+    @Test
+    public void testJsonbShortNameColumnAllowed() throws Throwable
+    {
+        // The short native name "jsonb" works like any built-in type; no class path needed.
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, data jsonb)");
+    }
+
+    @Test
+    public void testJsonbSchemaRoundTripsAsShortName() throws Throwable
+    {
+        // DESCRIBE and schema store the short name, not the marshal class path.
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, data jsonb)");
+        assertRows(execute("SELECT type FROM system_schema.columns" +
+                           " WHERE keyspace_name = ? AND table_name = ? AND column_name = 'data'",
+                           keyspace(), currentTable()),
+                   row("jsonb"));
+    }
+
+    @Test
+    public void testJsonbUsableAsIdentifier() throws Throwable
+    {
+        // "jsonb" is unreserved, so it still works as a column name like other type keywords.
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, jsonb int)");
+        execute("INSERT INTO %s (pk, jsonb) VALUES (1, 2)");
+        assertRows(execute("SELECT jsonb FROM %s WHERE pk = 1"), row(2));
+    }
 }

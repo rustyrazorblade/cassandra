@@ -183,6 +183,7 @@ tokens {
     K_OR,
     K_REPLACE,
     K_JSON,
+    K_JSONB,
     K_DEFAULT,
     K_UNSET,
     K_LIKE,
@@ -301,6 +302,7 @@ tokens {
         m.put("into", CqlParser.K_INTO);
         m.put("is", CqlParser.K_IS);
         m.put("json", CqlParser.K_JSON);
+        m.put("jsonb", CqlParser.K_JSONB);
         m.put("key", CqlParser.K_KEY);
         m.put("keys", CqlParser.K_KEYS);
         m.put("keyspace", CqlParser.K_KEYSPACE);
