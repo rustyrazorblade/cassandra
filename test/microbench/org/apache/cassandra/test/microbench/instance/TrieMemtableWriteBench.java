@@ -87,6 +87,12 @@ public class TrieMemtableWriteBench extends CQLTester
     @Param({ "1", "5" })
     int columns = 1;
 
+    // Clustering rows put into each partition update.  This is the amortization axis.
+    // Fixed per-put costs (key encode, updater alloc, lock) stay constant as this rises,
+    // so per-row throughput shows how much batching rows into one put can gain.
+    @Param({ "1", "10", "100" })
+    int rowsPerPartition = 1;
+
     // Memtable implementation under test.
     @Param({ "trie", "skiplist" })
     String memtableClass = "trie";
@@ -159,9 +165,13 @@ public class TrieMemtableWriteBench extends CQLTester
 
     private PartitionUpdate buildUpdate(long key)
     {
-        UpdateBuilder b = UpdateBuilder.create(metadata, key).newRow(key);
-        for (int c = 0; c < columns; ++c)
-            b.add("v" + c, key + c);
+        UpdateBuilder b = UpdateBuilder.create(metadata, key);
+        for (int r = 0; r < rowsPerPartition; ++r)
+        {
+            b.newRow((long) r);
+            for (int c = 0; c < columns; ++c)
+                b.add("v" + c, key + c + r);
+        }
         return b.build();
     }
 
