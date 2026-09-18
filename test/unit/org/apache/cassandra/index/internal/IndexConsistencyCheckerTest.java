@@ -1,0 +1,82 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.cassandra.index.internal;
+
+import org.junit.Test;
+
+import org.apache.cassandra.Util;
+import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.db.ColumnFamilyStore;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+/**
+ * End-to-end test for {@link IndexConsistencyChecker} on a legacy table-based
+ * secondary index.
+ *
+ * The test proves the two behaviors the design needs:
+ *
+ *  - verify() detects the delete no-op drift.  A base delete leaves a stale index
+ *    entry, because the legacy indexer treats a delete as a no-op.
+ *  - repair() clears the drift and verify() is clean again.
+ *
+ * This test lives in the index.internal package so it can reach the protected
+ * baseCfs and indexCfs fields on CassandraIndex.
+ */
+public class IndexConsistencyCheckerTest extends CQLTester
+{
+    @Test
+    public void detectsAndRepairsDeleteNoOpDrift() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, city text, name text)");
+        String indexName = createIndex("CREATE INDEX ON %s (city)");
+
+        execute("INSERT INTO %s (id, city, name) VALUES (1, 'reno', 'a')");
+        execute("INSERT INTO %s (id, city, name) VALUES (2, 'reno', 'b')");
+        execute("INSERT INTO %s (id, city, name) VALUES (3, 'tahoe', 'c')");
+        execute("INSERT INTO %s (id, city, name) VALUES (4, 'reno', 'd')");
+
+        ColumnFamilyStore baseCfs = getCurrentColumnFamilyStore();
+        CassandraIndex index = (CassandraIndex) baseCfs.indexManager.getIndexByName(indexName);
+
+        // Put both tables on disk so the checker reads real SSTables.
+        Util.flush(baseCfs);
+        Util.flush(index.indexCfs);
+
+        IndexConsistencyChecker checker = new IndexConsistencyChecker(index, IndexConsistencyChecker.DEFAULT_BUCKETS);
+        assertTrue("index must match the base after a normal build", checker.verify().isConsistent());
+
+        // A base delete is a no-op in the legacy indexer, so it leaves a stale index entry.
+        execute("DELETE FROM %s WHERE id = 1");
+        Util.flush(baseCfs);
+
+        IndexConsistencyChecker.Result drift = checker.verify();
+        assertFalse("verify must detect the stale entry", drift.isConsistent());
+        assertEquals("exactly one token-range bucket holds the stale entry",
+                     1, drift.divergentBuckets.length);
+
+        // Repair rebuilds the index from the base, which drops the stale entry.
+        checker.repair();
+        Util.flush(index.indexCfs);
+
+        assertTrue("verify must be clean after repair", checker.verify().isConsistent());
+    }
+}
