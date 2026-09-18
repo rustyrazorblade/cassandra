@@ -719,14 +719,17 @@ public class CursorCompactor extends CompactionInfo.Holder
 
         this.indexColumns = metadata.regularAndStaticColumns();
         this.indexedColumns = legacyIndexedColumns(controller);
-        // Only a real compaction maintains 2i. A validation/cleanup compaction uses the other
-        // constructor. handles(COMPACTION) is false when no registered index removes on compaction.
-        this.maintainLegacyIndexes = (type == OperationType.COMPACTION || type == OperationType.MAJOR_COMPACTION
-                                      || type == OperationType.TOMBSTONE_COMPACTION || type == OperationType.ANTICOMPACTION)
+        // Only COMPACTION and MAJOR_COMPACTION maintain 2i, exactly as the oracle
+        // CompactionIterator.rowProcessingNeeded does. ANTICOMPACTION (the repair path),
+        // TOMBSTONE_COMPACTION and the validation/cleanup constructor do not, so the cursor path
+        // must not either. handles(COMPACTION) is false when no registered index removes on compaction.
+        this.maintainLegacyIndexes = (type == OperationType.COMPACTION || type == OperationType.MAJOR_COMPACTION)
                                      && !indexedColumns.isEmpty()
                                      && controller.cfs.indexManager.handles(IndexTransaction.Type.COMPACTION);
         if (maintainLegacyIndexes)
         {
+            LOGGER.debug("Cursor compaction will maintain legacy 2i for {}.{}: indexed columns={}",
+                         metadata.keyspace, metadata.name, indexedColumns);
             this.indexMergedBuilder = BTreeRow.sortedBuilder();
             this.indexVersionBuilders = new Row.Builder[sstableCursors.length];
             for (int i = 0; i < indexVersionBuilders.length; i++)
@@ -1656,6 +1659,12 @@ public class CursorCompactor extends CompactionInfo.Holder
     private void captureIndexedColumn(ColumnMetadata column, int cellMergeLimit, DeletionTime rowActiveDeletion,
                                       Clustering<?> clustering) throws IOException
     {
+        // This runs only for a simple indexed column (the caller checks !column.isComplex()). A simple
+        // column has no deletion-only position, so every group member produced a real cell. That is why
+        // this code needs no cellProduced() guard, unlike probeGroupHasDeadCell, which must skip a
+        // complex column's deletion-only positions where the cell fields are stale.
+        assert sstableCursors[0].cellCursor().cellProduced()
+             : "captureIndexedColumn reached a position with no produced cell: " + sstableCursors[0];
         ReusableCellLivenessInfo winner = sstableCursors[0].cellCursor().cellLiveness();
         for (int i = 1; i < cellMergeLimit; i++)
         {

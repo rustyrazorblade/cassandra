@@ -246,14 +246,105 @@ public class CursorSupportMatrixTest extends CQLTester
         assertSupported("CREATE TABLE %s (pk bigint, ck bigint, c counter, s counter static, PRIMARY KEY (pk, ck))");
     }
 
-    /** An indexed table keeps the iterator path. */
+    /** A legacy index on a simple regular column takes the cursor path; the cursor pipeline
+     *  maintains it. */
     @Test
-    public void secondaryIndexUnsupported()
+    public void simpleRegularColumnIndexSupported()
     {
         createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck))");
         createIndex("CREATE INDEX ON %s (v)");
-        assertTrue("expected index to disqualify cursor compaction",
+        assertFalse("a simple regular-column legacy index must not disqualify cursor compaction",
+                    CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
+    }
+
+    /** A legacy index on a simple static column takes the cursor path. */
+    @Test
+    public void simpleStaticColumnIndexSupported()
+    {
+        createTable("CREATE TABLE %s (pk bigint, s text static, ck bigint, v text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s (s)");
+        assertFalse("a simple static-column legacy index must not disqualify cursor compaction",
+                    CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
+    }
+
+    /** A legacy index on a clustering (primary-key) column takes the cursor path. */
+    @Test
+    public void clusteringColumnIndexSupported()
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s (ck)");
+        assertFalse("a clustering-column legacy index must not disqualify cursor compaction",
+                    CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
+    }
+
+    /** A KEYS index on one component of a composite partition key takes the cursor path. */
+    @Test
+    public void partitionKeyComponentIndexSupported()
+    {
+        createTable("CREATE TABLE %s (pk1 bigint, pk2 bigint, v text, PRIMARY KEY ((pk1, pk2)))");
+        createIndex("CREATE INDEX ON %s (pk1)");
+        assertFalse("a partition-key-component legacy index must not disqualify cursor compaction",
+                    CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
+    }
+
+    /** A CUSTOM SAI index keeps the iterator path: the cursor writer produces no materialized row
+     *  stream for the flush observers. */
+    @Test
+    public void saiCustomIndexUnsupported()
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
+        assertTrue("a CUSTOM SAI index must keep the iterator path",
                    CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
+    }
+
+    /** A CUSTOM SASI index also keeps the iterator path. */
+    @Test
+    public void sasiCustomIndexUnsupported()
+    {
+        boolean sasiWas = DatabaseDescriptor.getSASIIndexesEnabled();
+        DatabaseDescriptor.setSASIIndexesEnabled(true);
+        try
+        {
+            createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck))");
+            createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'org.apache.cassandra.index.sasi.SASIIndex'");
+            assertTrue("a CUSTOM SASI index must keep the iterator path",
+                       CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
+        }
+        finally
+        {
+            DatabaseDescriptor.setSASIIndexesEnabled(sasiWas);
+        }
+    }
+
+    /** A legacy index on a complex (non-frozen collection) column keeps the iterator path: the
+     *  cursor path does not yet maintain complex-column index entries. */
+    @Test
+    public void complexColumnLegacyIndexUnsupported()
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, m map<text, bigint>, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s (values(m))");
+        assertTrue("a legacy index on a complex column must keep the iterator path",
+                   CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
+    }
+
+    /** A strict-liveness table with an index keeps the iterator path: the cursor merge loop skips
+     *  rows whose only liveness is a dead primary-key column, so it never sees the indexed values.
+     *  The combination is unreachable through CQL (views cannot carry secondary indexes), so this
+     *  spies a real indexed table's metadata and forces strict liveness on. */
+    @Test
+    public void strictLivenessIndexedTableUnsupported()
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s (v)");
+        TableMetadata real = getCurrentColumnFamilyStore().metadata();
+        assertFalse("guard: the plain indexed table must be supported before we force strict liveness",
+                    CursorCompactor.unsupportedMetadata(real));
+
+        TableMetadata strict = Mockito.spy(real);
+        Mockito.doReturn(true).when(strict).enforceStrictLiveness();
+        assertTrue("a strict-liveness indexed table must keep the iterator path",
+                   CursorCompactor.unsupportedMetadata(strict));
     }
 
     /** Cursor compaction is refused while any key ignores gc grace. */

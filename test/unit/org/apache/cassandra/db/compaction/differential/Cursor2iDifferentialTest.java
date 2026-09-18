@@ -20,6 +20,7 @@ package org.apache.cassandra.db.compaction.differential;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -36,10 +37,14 @@ import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.CompactionPipelineCounts;
+import org.apache.cassandra.db.compaction.CompactionTask;
+import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -50,6 +55,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.fail;
 
 /**
  * Proves that legacy secondary-index maintenance on the cursor compaction path matches the iterator
@@ -166,6 +172,466 @@ public class Cursor2iDifferentialTest extends CQLTester
         assertPathsAgree();
     }
 
+    /**
+     * A range tombstone spanning several clustering rows shadows some indexed rows but not others.
+     * The tombstone lands in a second sstable, so the merge must reconcile it against indexed cells
+     * from the first sstable (the cross-sstable variant).
+     */
+    @Test
+    public void rangeTombstoneSpanningRows() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c)) WITH gc_grace_seconds = 0");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 10)");
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 2, 20)");
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 3, 30)");
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 4, 40)");
+            flush();
+
+            // range delete c in [2, 4): shadows v=20 and v=30, leaves v=10 and v=40
+            execute("DELETE FROM %s WHERE k = 1 AND c >= 2 AND c < 4");
+            flush();
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT c FROM %s WHERE v = 10");
+            recordSelect(cursor, "SELECT c FROM %s WHERE v = 20");
+            recordSelect(cursor, "SELECT c FROM %s WHERE v = 30");
+            recordSelect(cursor, "SELECT c FROM %s WHERE v = 40");
+        }
+        assertPathsAgree();
+    }
+
+    /**
+     * Partition-level deletions.  A partition delete newer than its indexed cells removes them.  A
+     * partition delete older than a later re-inserted cell leaves that cell (and its index entry)
+     * alive.
+     */
+    @Test
+    public void partitionDeletionNewerAndOlderWithReinsert() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c)) WITH gc_grace_seconds = 0");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 10) USING TIMESTAMP 1000");
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 2, 11) USING TIMESTAMP 1000");
+            execute("INSERT INTO %s (k, c, v) VALUES (2, 1, 20) USING TIMESTAMP 1000");
+            flush();
+
+            // partition 1: delete newer than the inserts -> v=10 and v=11 removed
+            execute("DELETE FROM %s USING TIMESTAMP 2000 WHERE k = 1");
+            // partition 2: delete newer than v=20 (removes it) but older than the re-insert (survives)
+            execute("DELETE FROM %s USING TIMESTAMP 2000 WHERE k = 2");
+            execute("INSERT INTO %s (k, c, v) VALUES (2, 2, 22) USING TIMESTAMP 3000");
+            flush();
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 10");
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 11");
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 20");
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 22");
+        }
+        assertPathsAgree();
+    }
+
+    /**
+     * A TTL that expires before the major compaction.  The expired indexed cell becomes a tombstone
+     * and, with gc_grace_seconds = 0, is purged.  Its index entry must be gone on both paths, while
+     * a non-expiring indexed cell survives.
+     */
+    @Test
+    public void ttlExpiryRemovesIndexEntry() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH gc_grace_seconds = 0");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            execute("INSERT INTO %s (k, v) VALUES (1, 10) USING TTL 1"); // expires before compaction
+            execute("INSERT INTO %s (k, v) VALUES (2, 20)");             // no TTL: survives
+            flush();
+
+            execute("INSERT INTO %s (k, v) VALUES (3, 30)"); // second sstable so the major has overlap
+            flush();
+
+            Thread.sleep(1500); // let the TTL lapse so the cell is expired at compaction time
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 10");
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 20");
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 30");
+        }
+        assertPathsAgree();
+    }
+
+    /**
+     * Two indexes on one table.  One indexed column's cell is deleted while the other survives.
+     * Both index CFSs must match the iterator path, so one index's maintenance cannot hide the
+     * other's.
+     */
+    @Test
+    public void multipleIndexesOnOneTable() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, b int) WITH gc_grace_seconds = 0");
+            createIndex("CREATE INDEX ON %s(a)");
+            createIndex("CREATE INDEX ON %s(b)");
+
+            execute("INSERT INTO %s (k, a, b) VALUES (1, 10, 100)");
+            execute("INSERT INTO %s (k, a, b) VALUES (2, 20, 200)");
+            flush();
+
+            execute("DELETE a FROM %s WHERE k = 1"); // a=10 removed; b=100 survives
+            flush();
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, allIndexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT k FROM %s WHERE a = 10");
+            recordSelect(cursor, "SELECT k FROM %s WHERE b = 100");
+            recordSelect(cursor, "SELECT k FROM %s WHERE a = 20");
+        }
+        assertPathsAgree();
+    }
+
+    /**
+     * The indexed-cell winner comes from a different sstable than the other columns.  A later UPDATE
+     * in a second sstable wins the indexed column while the first sstable still holds the rest of the
+     * row.  The index must reflect the winning value, not the shadowed one.
+     */
+    @Test
+    public void crossSstableIndexedCellWinner() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int) WITH gc_grace_seconds = 0");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            execute("INSERT INTO %s (k, v, w) VALUES (1, 10, 1) USING TIMESTAMP 1000");
+            flush();
+
+            execute("UPDATE %s USING TIMESTAMP 2000 SET v = 99 WHERE k = 1"); // newer v winner
+            flush();
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 10");
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 99");
+        }
+        assertPathsAgree();
+    }
+
+    /**
+     * An index on a clustering column.  Such tables take the cursor path with
+     * maintainLegacyIndexes = false, because primary-key columns are not in the captured set.  This
+     * locks in the no-op posture: a row deletion and a whole-partition deletion must leave the cursor
+     * and iterator index CFSs identical.
+     */
+    @Test
+    public void clusteringColumnIndexAgrees() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c)) WITH gc_grace_seconds = 0");
+            createIndex("CREATE INDEX ON %s(c)");
+
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 10)");
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 2, 20)");
+            execute("INSERT INTO %s (k, c, v) VALUES (2, 1, 30)");
+            flush();
+
+            execute("DELETE FROM %s WHERE k = 1 AND c = 1"); // row deletion
+            execute("DELETE FROM %s WHERE k = 2");            // whole-partition deletion
+            flush();
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT k FROM %s WHERE c = 1");
+            recordSelect(cursor, "SELECT k FROM %s WHERE c = 2");
+        }
+        assertPathsAgree();
+    }
+
+    /**
+     * A KEYS index on one component of a composite partition key.  Primary-key columns are not in
+     * the captured set, so maintenance is a no-op on both paths.  A row deletion and a whole-partition
+     * deletion must leave the cursor and iterator index CFSs identical.
+     */
+    @Test
+    public void partitionKeyComponentIndexAgrees() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (pk1 int, pk2 int, v int, PRIMARY KEY ((pk1, pk2))) WITH gc_grace_seconds = 0");
+            createIndex("CREATE INDEX ON %s(pk1)");
+
+            execute("INSERT INTO %s (pk1, pk2, v) VALUES (1, 1, 10)");
+            execute("INSERT INTO %s (pk1, pk2, v) VALUES (1, 2, 20)");
+            execute("INSERT INTO %s (pk1, pk2, v) VALUES (2, 1, 30)");
+            flush();
+
+            execute("DELETE FROM %s WHERE pk1 = 1 AND pk2 = 1"); // whole-partition delete
+            flush();
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT pk2 FROM %s WHERE pk1 = 1");
+            recordSelect(cursor, "SELECT pk2 FROM %s WHERE pk1 = 2");
+        }
+        assertPathsAgree();
+    }
+
+    /** A regular index and a static index on the same table.  One column's cell dies while the other
+     *  survives; both index CFSs must match the iterator path. */
+    @Test
+    public void regularAndStaticIndexTogether() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int, c int, s int static, v int, PRIMARY KEY (k, c)) WITH gc_grace_seconds = 0");
+            createIndex("CREATE INDEX ON %s(v)");
+            createIndex("CREATE INDEX ON %s(s)");
+
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 10)");
+            execute("INSERT INTO %s (k, s) VALUES (1, 7)");
+            execute("INSERT INTO %s (k, c, v) VALUES (2, 1, 20)");
+            execute("INSERT INTO %s (k, s) VALUES (2, 8)");
+            flush();
+
+            execute("DELETE v FROM %s WHERE k = 1 AND c = 1"); // v=10 removed
+            execute("DELETE s FROM %s WHERE k = 2");            // s=8 removed
+            flush();
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, allIndexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 10");
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 20");
+            recordSelect(cursor, "SELECT k FROM %s WHERE s = 7");
+            recordSelect(cursor, "SELECT k FROM %s WHERE s = 8");
+        }
+        assertPathsAgree();
+    }
+
+    /** Two indexed values for one row at equal timestamp.  The reconciliation winner is decided by
+     *  value, and the surviving index entry must reflect that winner on both paths. */
+    @Test
+    public void sameTimestampTieResolvedByValue() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH gc_grace_seconds = 0");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            execute("INSERT INTO %s (k, v) VALUES (1, 10) USING TIMESTAMP 1000");
+            flush();
+            execute("INSERT INTO %s (k, v) VALUES (1, 20) USING TIMESTAMP 1000"); // same ts, value breaks the tie
+            flush();
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 10");
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 20");
+        }
+        assertPathsAgree();
+    }
+
+    /** A row inserted without the indexed column has a null indexed value, so no index entry exists
+     *  for it on either path. */
+    @Test
+    public void nullIndexedValueCreatesNoEntry() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int) WITH gc_grace_seconds = 0");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            execute("INSERT INTO %s (k, w) VALUES (1, 100)");        // v null: no entry
+            execute("INSERT INTO %s (k, v, w) VALUES (2, 20, 200)");
+            flush();
+
+            execute("INSERT INTO %s (k, w) VALUES (3, 300)");        // v null: no entry
+            flush();
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 20");
+        }
+        assertPathsAgree();
+    }
+
+    /** gc_grace_seconds is large, so the delete tombstone is not purgeable at compaction time.  The
+     *  cursor path must agree with the iterator on the retained-versus-removed decision. */
+    @Test
+    public void gcGraceRetainsTombstoneWithinGrace() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH gc_grace_seconds = 86400");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            execute("INSERT INTO %s (k, v) VALUES (1, 10)");
+            execute("INSERT INTO %s (k, v) VALUES (2, 20)");
+            flush();
+
+            execute("DELETE v FROM %s WHERE k = 1"); // within grace: tombstone survives the compaction
+            flush();
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 10");
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 20");
+        }
+        assertPathsAgree();
+    }
+
+    /** A purgeable tombstone on a non-indexed column sits in the same row as a live indexed cell.
+     *  The tombstone is purged, the indexed cell and its entry survive, and both paths agree. */
+    @Test
+    public void purgeableTombstoneWithLiveIndexedCell() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int) WITH gc_grace_seconds = 0");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            execute("INSERT INTO %s (k, v, w) VALUES (1, 10, 100)");
+            flush();
+
+            execute("DELETE w FROM %s WHERE k = 1"); // tombstone on w only; v stays live
+            flush();
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 10");
+        }
+        assertPathsAgree();
+    }
+
+    /** Three sstables each carry a version of the same indexed row.  Only the highest-timestamp value
+     *  survives; the two older entries are removed.  Both paths must agree. */
+    @Test
+    public void threeSstablesSameIndexedRow() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH gc_grace_seconds = 0");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            execute("INSERT INTO %s (k, v) VALUES (1, 10) USING TIMESTAMP 1000");
+            flush();
+            execute("INSERT INTO %s (k, v) VALUES (1, 20) USING TIMESTAMP 2000");
+            flush();
+            execute("INSERT INTO %s (k, v) VALUES (1, 30) USING TIMESTAMP 3000");
+            flush();
+
+            compactAssertingPath(cursor);
+
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 10");
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 20");
+            recordSelect(cursor, "SELECT k FROM %s WHERE v = 30");
+        }
+        assertPathsAgree();
+    }
+
+    /** Cassandra rejects a secondary index on a counter column, so the cursor path never has to
+     *  maintain one.  Assert the rejection to lock the contract in. */
+    @Test
+    public void counterColumnCannotBeIndexed() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, c counter)");
+        try
+        {
+            createIndex("CREATE INDEX ON %s(c)");
+            fail("expected a secondary index on a counter column to be rejected");
+        }
+        catch (Throwable expected)
+        {
+            String message = String.valueOf(expected.getMessage()) + String.valueOf(expected.getCause());
+            assertEquals("counter index rejection should mention counters: " + message,
+                         true, message.toLowerCase().contains("counter"));
+        }
+    }
+
+    /**
+     * COMPACTION and MAJOR_COMPACTION maintain legacy 2i, so a shadowed indexed entry is cleaned.
+     * The cursor path must both clean it and match the iterator path.
+     */
+    @Test
+    public void opTypeCompactionAndMajorMaintain() throws Throwable
+    {
+        assertOpTypeContract(OperationType.COMPACTION, true);
+        assertOpTypeContract(OperationType.MAJOR_COMPACTION, true);
+    }
+
+    /**
+     * TOMBSTONE_COMPACTION and ANTICOMPACTION do not maintain legacy 2i, exactly as the oracle
+     * CompactionIterator.rowProcessingNeeded.  The shadowed entry is left behind, and the cursor path
+     * must match the iterator path (both leave it).  ANTICOMPACTION never routes through the cursor
+     * pipeline in production, so this drives it through a CompactionTask purely to exercise the gate.
+     */
+    @Test
+    public void opTypeTombstoneAndAntiDoNotMaintain() throws Throwable
+    {
+        assertOpTypeContract(OperationType.TOMBSTONE_COMPACTION, false);
+        assertOpTypeContract(OperationType.ANTICOMPACTION, false);
+    }
+
+    /**
+     * Compacts a two-sstable table (one indexed cell shadowed by a delete) under {@code opType} on
+     * both the iterator and cursor paths.  Asserts the two index CFSs match, and that the shadowed
+     * entry was cleaned if and only if {@code expectCleaned}.
+     */
+    private void assertOpTypeContract(OperationType opType, boolean expectCleaned) throws Throwable
+    {
+        String v10Hex = "0000000a"; // the index-CFS partition key for v = 10
+        List<String> perPath = new ArrayList<>();
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            // A large gc_grace keeps the row tombstone non-purgeable, so the merge always sees a dead row
+            // and the removal fires deterministically.  With gc_grace = 0 the row could purge before the
+            // merge, and whether onRowMerge fires would depend on the wall-clock second.
+            createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c)) WITH gc_grace_seconds = 864000");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 10)");
+            execute("INSERT INTO %s (k, c, v) VALUES (2, 1, 20)");
+            flush();
+
+            execute("DELETE FROM %s WHERE k = 1 AND c = 1"); // whole row for v = 10 removed
+            flush();
+
+            compactWithOpType(cursor, opType);
+            perPath.add(liveIndexEntries(getCurrentColumnFamilyStore()).toString());
+        }
+        assertEquals("cursor and iterator index state must agree for " + opType, perPath.get(0), perPath.get(1));
+
+        boolean cleaned = !perPath.get(0).contains(v10Hex);
+        if (expectCleaned)
+            assertEquals(opType + " must clean the shadowed index entry", true, cleaned);
+        else
+            assertEquals(opType + " must leave the shadowed index entry", false, cleaned);
+    }
+
     // ---- differential bookkeeping -------------------------------------------------------------
 
     private final List<String> iteratorObservations = new ArrayList<>();
@@ -203,6 +669,26 @@ public class Cursor2iDifferentialTest extends CQLTester
     }
 
     /**
+     * Compacts all live sstables of the current table under a chosen {@link OperationType}, then
+     * asserts the requested pipeline ran.  The op type flows straight to the compactor, so it
+     * exercises the {@code maintainLegacyIndexes} gate for that exact type.
+     */
+    private void compactWithOpType(boolean cursor, OperationType opType) throws Throwable
+    {
+        DatabaseDescriptor.setCursorCompactionEnabled(cursor);
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Set<SSTableReader> originals = new HashSet<>(cfs.getLiveSSTables());
+        CompactionPipelineCounts before = CompactionPipelineCounts.mark();
+        try (LifecycleTransaction txn = cfs.getTracker().tryModify(originals, opType))
+        {
+            CompactionTask task = new CompactionTask(cfs, txn, FBUtilities.nowInSeconds());
+            task.setCompactionType(opType);
+            task.execute(CompactionManager.instance.active);
+        }
+        CompactionPipelineCounts.assertPipelineRan(cursor, before);
+    }
+
+    /**
      * The live index-CFS entries of the current table's single legacy index, as sorted
      * {@code "<indexedValueHex>|<clustering>"} strings.  Reads through the index CFS so that
      * tombstoned (removed) entries do not appear.
@@ -210,6 +696,46 @@ public class Cursor2iDifferentialTest extends CQLTester
     private List<String> indexEntries(ColumnFamilyStore baseCfs)
     {
         Index index = baseCfs.indexManager.listIndexes().iterator().next();
+        return indexEntries(index);
+    }
+
+    /**
+     * The live entries of every legacy index on the base table, each prefixed with its index name.
+     * Used by the multi-index scenario so one index's maintenance cannot mask another's.
+     */
+    private List<String> allIndexEntries(ColumnFamilyStore baseCfs)
+    {
+        List<String> all = new ArrayList<>();
+        String tablePrefix = baseCfs.name; // strip the volatile per-iteration table name from the index name
+        for (Index index : baseCfs.indexManager.listIndexes())
+        {
+            String name = index.getIndexMetadata().name;
+            String label = name.startsWith(tablePrefix) ? name.substring(tablePrefix.length()) : name;
+            for (String entry : indexEntries(index))
+                all.add(label + ':' + entry);
+        }
+        Collections.sort(all);
+        return all;
+    }
+
+    /**
+     * The single legacy index's entries that are still LOGICALLY LIVE, i.e. not shadowed by a removal
+     * tombstone.  The plain {@link #indexEntries(ColumnFamilyStore)} reader reports every physical row,
+     * including entries a maintaining compaction has tombstoned; this reader excludes those, so it shows
+     * exactly the entries a maintaining op type removed.
+     */
+    private List<String> liveIndexEntries(ColumnFamilyStore baseCfs)
+    {
+        return indexEntries(baseCfs.indexManager.listIndexes().iterator().next(), true);
+    }
+
+    private List<String> indexEntries(Index index)
+    {
+        return indexEntries(index, false);
+    }
+
+    private List<String> indexEntries(Index index, boolean liveOnly)
+    {
         ColumnFamilyStore indexCfs = index.getBackingTable().orElseThrow(() -> new AssertionError("no backing index table"));
         indexCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
 
@@ -249,6 +775,8 @@ public class Cursor2iDifferentialTest extends CQLTester
                     if (unfiltered.isRow())
                     {
                         Row row = (Row) unfiltered;
+                        if (liveOnly && !row.hasLiveData(FBUtilities.nowInSeconds(), false))
+                            continue;
                         entries.add(value + '|' + row.clustering().toString(indexCfs.metadata()));
                     }
                 }
