@@ -148,6 +148,51 @@ public abstract class CursorReadDifferentialTester extends CQLTester
         }
     }
 
+    /** True when at least one live sstable for the command passes the per-sstable names-read gate. */
+    private static boolean anyNamesLegSupported(ColumnFamilyStore cfs, SinglePartitionReadCommand command)
+    {
+        for (SSTableReader sstable : liveSSTablesFor(cfs, command))
+            if (CursorReads.isNamesReadSupported(command, cfs, sstable))
+                return true;
+        return false;
+    }
+
+    /**
+     * Names-read differential: like {@link #assertCursorReadMatchesIterator}, but for a
+     * {@link org.apache.cassandra.db.filter.ClusteringIndexNamesFilter} command, which is served by
+     * the timestamp-order path and gated per sstable by {@link CursorReads#isNamesReadSupported}
+     * rather than {@link CursorReads#isReadSupported}.  Guards against a silent iterator-vs-iterator
+     * comparison: the names gate must accept at least one live sstable, and the cursor run must
+     * actually serve an sstable leg.
+     */
+    protected void assertCursorNamesReadMatchesIterator(ColumnFamilyStore cfs, Supplier<SinglePartitionReadCommand> command)
+    {
+        DatabaseDescriptor.setCursorReadsEnabled(false);
+        List<String> iteratorRecords = canonicalRecords(command.get());
+        byte[] iteratorBytes = responseBytes(command.get());
+
+        DatabaseDescriptor.setCursorReadsEnabled(true);
+        try
+        {
+            assertTrue("names scenario is not supported by the cursor names-read gate; this harness " +
+                       "run would silently compare iterator vs iterator",
+                       anyNamesLegSupported(cfs, command.get()));
+
+            long servedBefore = CursorReads.sstableLegsServed();
+            List<String> cursorRecords = canonicalRecords(command.get());
+            byte[] cursorBytes = responseBytes(command.get());
+            assertTrue("cursor path did not serve any sstable leg for the names read (silent fallback?)",
+                       CursorReads.sstableLegsServed() - servedBefore > 0);
+
+            compareRecords(iteratorRecords, cursorRecords);
+            assertResponseBytesEqual(iteratorBytes, cursorBytes);
+        }
+        finally
+        {
+            DatabaseDescriptor.setCursorReadsEnabled(false);
+        }
+    }
+
     /**
      * For shapes the cursor read gate does not support: with the flag ON, the gate must reject the
      * command, the cursor must never run, and the results must be identical to the flag-OFF run

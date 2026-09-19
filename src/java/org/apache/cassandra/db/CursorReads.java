@@ -444,6 +444,138 @@ public final class CursorReads
     }
 
     /**
+     * Whether ONE sstable's contribution to a {@link ClusteringIndexNamesFilter} single-partition
+     * read can be served by the cursor path.  A names read is NOT served by {@link #isReadSupported}
+     * (that gate takes a single forward slice); it lands on
+     * {@code SinglePartitionReadCommand.queryMemtableAndSSTablesInTimestampOrder}, which reads each
+     * sstable independently and merges the results itself.  So this gate is evaluated per sstable,
+     * inside that loop, and a mix of cursor-served and iterator-served legs in the same read is safe:
+     * each leg's output is byte-identical either way.
+     *
+     * <p>The cursor names read materializes over the single covering slice {@code [firstName ..
+     * lastName]} and emits the point slices, so it reuses the whole single-slice materialization and
+     * BTI seek path unchanged; only the emit filter is the point-slice set.  The same table/sstable
+     * constraints as {@link #isReadSupported} apply, plus forward order (the cursor is forward-only).
+     */
+    public static boolean isNamesReadSupported(SinglePartitionReadCommand command,
+                                               ColumnFamilyStore cfs,
+                                               SSTableReader sstable)
+    {
+        if (!DatabaseDescriptor.cursorReadsEnabled())
+            return false;
+
+        TableMetadata metadata = cfs.metadata();
+        if (CursorCompactor.unsupportedMetadata(metadata))
+            return false;
+        if (metadata.isCounter() || metadata.isView())
+            return false;
+        if (cfs.isRowCacheEnabled())
+            return false;
+
+        ClusteringIndexFilter filter = command.clusteringIndexFilter();
+        if (!(filter instanceof ClusteringIndexNamesFilter))
+            return false;
+        if (filter.isReversed())
+            return false;
+
+        if (!sstable.descriptor.version.isLatestVersion())
+            return false;
+        if (CursorCompactor.unsupportedHeaderColumns(metadata, sstable))
+            return false;
+        return true;
+    }
+
+    /**
+     * Cursor-served single-sstable read for a {@link ClusteringIndexNamesFilter}, byte-identical to
+     * {@code StorageHook.makeRowIterator} over the same point slices.  Must only be called for a
+     * sstable that passed {@link #isNamesReadSupported}.
+     *
+     * <p>The iterator path serves a names filter as a set of point slices ({@code [c,c]} per requested
+     * clustering) through the ordinary slice reader.  This mirrors that: it materializes over the one
+     * covering slice spanning the first to the last requested clustering (a single contiguous forward
+     * slice, so the existing single-slice seek/end-stop machinery applies unchanged), then emits the
+     * point slices so the produced stream — requested rows plus the range-tombstone boundary markers
+     * around any covered clustering — matches the point-slice reader exactly.
+     *
+     * @param pointSlices the filter's {@code getSlices(metadata)}: forward, sorted, non-overlapping
+     *                    point slices; must be non-empty
+     */
+    public static UnfilteredRowIterator sstableNamesIterator(SSTableReader sstable,
+                                                             TableMetadata metadata,
+                                                             DecoratedKey key,
+                                                             Slices pointSlices,
+                                                             ColumnFilter columnFilter,
+                                                             SSTableReadsListener listener)
+    {
+        PendingLeg leg = openLeg(sstable, metadata, key, coveringSlice(metadata, pointSlices), columnFilter,
+                                 listener, new ValueTransfer());
+        if (leg == null)
+            return absentPartitionIterator(metadata, key, sstable);
+        return completeNamesLeg(leg, pointSlices);
+    }
+
+    /**
+     * The one slice from the start of the first point slice to the end of the last.  The point
+     * slices are forward and non-overlapping (a names filter's getSlices), so this slice spans them
+     * all.  {@code pointSlices} must be non-empty.
+     */
+    private static Slices coveringSlice(TableMetadata metadata, Slices pointSlices)
+    {
+        Slice covering = Slice.make(pointSlices.get(0).start(), pointSlices.get(pointSlices.size() - 1).end());
+        return Slices.with(metadata.comparator, covering);
+    }
+
+    /**
+     * Completes a names leg opened over {@link #coveringSlice}.  BTI, indexed partition: seek per
+     * row-index block so allocation and I/O scale with the matches, not the covering span.
+     * Otherwise materialize over the one covering slice (leg.legSlices) and emit filtered to the
+     * point slices.
+     */
+    private static UnfilteredRowIterator completeNamesLeg(PendingLeg leg, Slices pointSlices)
+    {
+        if (leg.namesSeekingApplicable())
+            return completeNamesSeekingLeg(leg, pointSlices);
+        return completeSingleLegEmitting(leg, pointSlices);
+    }
+
+    /**
+     * Completes a per-block names read: materializes each group (see
+     * {@link PendingLeg#completeNamesSeeking}), wraps each in its own {@link SlicedMaterializedIterator}
+     * over that group's point slices, then concatenates the groups.  Each group synthesizes its own
+     * range-tombstone boundary markers from its block seed, exactly as the iterator path serves each
+     * point slice independently, so the concatenation is byte-identical to the covering-walk output.
+     */
+    private static UnfilteredRowIterator completeNamesSeekingLeg(PendingLeg leg, Slices pointSlices)
+    {
+        List<GroupMaterialization> groups;
+        try
+        {
+            groups = leg.completeNamesSeeking(pointSlices);
+        }
+        catch (RuntimeException | Error e)
+        {
+            leg.close();
+            throw e;
+        }
+        catch (IOException e)
+        {
+            leg.close();
+            throw new RuntimeException("cursor read failed for " + leg.sstable, e);
+        }
+        DeletionTime partitionDeletion = leg.partitionLevelDeletion();
+        Row staticRow = leg.staticRow();
+        leg.close();
+
+        List<SlicedMaterializedIterator> iterators = new ArrayList<>(groups.size());
+        for (GroupMaterialization group : groups)
+            iterators.add(new SlicedMaterializedIterator(leg.metadata, leg.key, leg.sstable, leg.sstable.stats(),
+                                                         leg.columnFilter, group.pointSlices, group.partition,
+                                                         true)); // single leg: this iterator validates its rows
+        return new ConcatenatedNamesIterator(leg.metadata, leg.key, leg.sstable.stats(), leg.columnFilter,
+                                             partitionDeletion, staticRow, iterators);
+    }
+
+    /**
      * Cursor-served replacement for {@code sstable.rowIterator(...)}.  Must only be called for
      * commands that passed {@link #isReadSupported}.  This is the single-leg composition of
      * {@link #openLeg} and {@link #completeSingleLeg}; multi-leg reads route through
@@ -539,15 +671,15 @@ public final class CursorReads
      * Intersecting-leg row source for the timestamp-order NAMES driver
      * ({@code SinglePartitionReadCommand.queryMemtableAndCursorsInTimestampOrder}).  It is the cursor
      * twin of the oracle's {@code makeRowIterator}: the reduced point slices are materialized through
-     * a cursor leg that folds the leg's REAL {@code sstable.stats()} (via {@link #completeSingleLeg}),
+     * a cursor leg that folds the leg's REAL {@code sstable.stats()} (via {@link #completeNamesLeg}),
      * so the merged header matches the oracle for an opened intersecting leg.
      *
      * <p>When the sstable does not contain the partition ({@link #openLeg} returns null) this returns
      * a plain empty iterator, matching the oracle's {@code makeRowIterator} whose lazy init finds no
      * partition; the driver's own {@code isEmpty()} guard then skips it without merging.
      *
-     * <p>The leg is ALWAYS materialized forward (ascending clustering order) via
-     * {@link #completeSingleLeg}, even for a reversed read.  The reason is the driver's completeness
+     * <p>The leg is ALWAYS materialized forward (ascending clustering order), even for a reversed
+     * read.  The reason is the driver's completeness
      * accounting: {@code reduceFilter} counts covered clusterings in timestamp order, which is
      * forward-only and independent of clustering direction, so the driver accumulates every leg
      * forward and reverses only at its final emit.  (The reverse block descent in
@@ -567,10 +699,20 @@ public final class CursorReads
                                                          SSTableReadsListener listener,
                                                          ValueTransfer transfer)
     {
-        PendingLeg leg = openLeg(sstable, metadata, key, slices, columnFilter, listener, transfer);
+        // A static-only names read has no point slices, so there is no covering slice to read.
+        if (slices.isEmpty())
+        {
+            PendingLeg leg = openLeg(sstable, metadata, key, slices, columnFilter, listener, transfer);
+            if (leg == null)
+                return EmptyIterators.unfilteredRow(metadata, key, false);
+            return completeSingleLeg(leg);
+        }
+        // Read over the covering slice with per-block seeking and the gap-row skip, emitting only
+        // the point slices (see sstableNamesIterator).
+        PendingLeg leg = openLeg(sstable, metadata, key, coveringSlice(metadata, slices), columnFilter, listener, transfer);
         if (leg == null)
             return EmptyIterators.unfilteredRow(metadata, key, false);
-        return completeSingleLeg(leg);
+        return completeNamesLeg(leg, slices);
     }
 
     /**
@@ -754,10 +896,26 @@ public final class CursorReads
      */
     public static UnfilteredRowIterator completeSingleLeg(PendingLeg leg)
     {
+        // A slice read emits over the same slices it materialized.
+        return completeSingleLegEmitting(leg, leg.legSlices);
+    }
+
+    /**
+     * Single-leg completion where the EMIT slices may differ from the leg's materialization slices.
+     * A slice read passes {@code leg.legSlices} for both; a names read materializes over one covering
+     * slice but emits the point slices (see {@link #sstableNamesIterator}).
+     */
+    private static UnfilteredRowIterator completeSingleLegEmitting(PendingLeg leg, Slices emitSlices)
+    {
+        // A names read materializes over one covering slice but emits only the point slices, so the
+        // rows in the gaps between the requested names must not be materialized or retained.  Pass the
+        // emit slices as the retain filter in that case; an ordinary slice read (emit == leg.legSlices)
+        // passes null and keeps the full walk.
+        Slices retainFilter = emitSlices == leg.legSlices ? null : emitSlices;
         MaterializedPartition materialized;
         try
         {
-            materialized = leg.completeSingle();
+            materialized = leg.completeSingle(retainFilter);
         }
         catch (RuntimeException | Error e)
         {
@@ -771,7 +929,7 @@ public final class CursorReads
         }
         leg.close();
         return new SlicedMaterializedIterator(leg.metadata, leg.key, leg.sstable, leg.sstable.stats(),
-                                              leg.columnFilter, leg.legSlices, materialized,
+                                              leg.columnFilter, emitSlices, materialized,
                                               true); // single leg: this iterator is the leg's validation surface
     }
 
@@ -2434,6 +2592,24 @@ public final class CursorReads
     }
 
     /**
+     * One group of a per-block names read (see {@link PendingLeg#completeNamesSeeking}): the point
+     * slices that share a BTI row-index floor block, plus the partition materialized over just that
+     * block's span.  {@link #completeNamesSeekingLeg} wraps each group in its own
+     * {@link SlicedMaterializedIterator} and concatenates them.
+     */
+    static final class GroupMaterialization
+    {
+        final MaterializedPartition partition;
+        final Slices pointSlices;
+
+        GroupMaterialization(MaterializedPartition partition, Slices pointSlices)
+        {
+            this.partition = partition;
+            this.pointSlices = pointSlices;
+        }
+    }
+
+    /**
      * Per-query cell-value transfer scratch, shared by every cursor-served leg of one
      * single-partition read: the 4KB bounce buffer for variable-length value chunking and the
      * one-copy {@link CellValueCapture}.  Sharing is safe because both are working storage scoped
@@ -2611,10 +2787,9 @@ public final class CursorReads
          */
         MaterializedPartition readRows(int state, boolean readRows,
                                        BtiCursorSeekSupport.SeekPoint seekPoint,
-                                       ClusteringBound<?> endBound) throws IOException
+                                       ClusteringBound<?> endBound,
+                                       Slices retainFilter) throws IOException
         {
-            List<Unfiltered> unfiltereds = new ArrayList<>();
-
             DeletionTime openMarkerAtStart = null;
             if (readRows && seekPoint != null && isState(state, ROW_START | TOMBSTONE_START))
             {
@@ -2629,8 +2804,69 @@ public final class CursorReads
                     SSTABLE_LEG_ROW_INDEX_SEEKS.incrementAndGet();
                 }
             }
+            return materializeLoop(state, readRows, endBound, retainFilter, openMarkerAtStart);
+        }
 
+        /**
+         * A names read served per BTI row-index block (see {@link PendingLeg#completeNamesSeeking}):
+         * one bounded sub-walk for the point slices that share a floor block.  It seeks straight to
+         * the block, or, only for the first group when the block sits at or before the first
+         * unfiltered, reads on from the open state (a seek there would land in the partition header).
+         * Then it materializes just up to the group's last slice end.  The seed is the block's
+         * row-index open-deletion, exactly as {@link #readRows} seeds it.
+         */
+        MaterializedPartition materializeSeekingGroup(long blockPosition, boolean doSeek, int noSeekState,
+                                                      DeletionTime seed, ClusteringBound<?> endBound,
+                                                      Slices retainFilter) throws IOException
+        {
+            int state;
+            DeletionTime openMarkerAtStart;
+            if (doSeek)
+            {
+                state = cursor.seekUnfiltered(blockPosition);
+                SSTABLE_LEG_ROW_INDEX_SEEKS.incrementAndGet();
+                openMarkerAtStart = seed == null ? null : copyOf(seed);
+            }
+            else
+            {
+                // the range tombstone open at the partition start is none, so the seed is null
+                state = noSeekState;
+                openMarkerAtStart = null;
+            }
+            return materializeLoop(state, true, endBound, retainFilter, openMarkerAtStart);
+        }
+
+        /**
+         * The shared row-materialization loop for {@link #readRows} and
+         * {@link #materializeSeekingGroup}.  Walks the cursor from {@code state}, applies the end-stop
+         * and the names retain filter, and returns the partition seeded with {@code openMarkerAtStart}.
+         */
+        private MaterializedPartition materializeLoop(int state, boolean readRows,
+                                                      ClusteringBound<?> endBound, Slices retainFilter,
+                                                      DeletionTime openMarkerAtStart) throws IOException
+        {
+            List<Unfiltered> unfiltereds = new ArrayList<>();
             long materializedCount = 0;
+
+            // Names read: pre-encode the requested point names and the group's slice-end stop once, so
+            // each disk row is placed by an allocation-free wire-clustering compare (the merge path's
+            // idiom, see CursorReadMerger) instead of decoding a clustering for every gap row.  A
+            // clustering is decoded ONLY for a row that matches a requested name.  The point slices are
+            // forward, sorted and non-overlapping (a names filter's getSlices), and the disk rows are
+            // forward, so one ascending pointer merges them.  An ordinary slice read (retainFilter ==
+            // null) keeps decoding every row, which it must, since it emits them all.
+            ClusteringDescriptor[] names = null;
+            ClusteringDescriptor namesEndStop = null;
+            int nameIdx = 0;
+            if (retainFilter != null)
+            {
+                names = new ClusteringDescriptor[retainFilter.size()];
+                for (int s = 0; s < names.length; s++)
+                    names[s] = pointNameDescriptor(retainFilter.get(s).start());
+                if (endBound != null)
+                    namesEndStop = boundDescriptor(endBound);
+            }
+
             readLoop:
             while (readRows && !isState(state, PARTITION_END | DONE))
             {
@@ -2639,6 +2875,43 @@ public final class CursorReads
                     case ROW_START:
                     {
                         state = cursor.readRowHeader(uDesc);
+                        if (names != null)
+                        {
+                            // end-stop: at or past the group's slice end, nothing further can be
+                            // emitted, so stop before decoding or materializing this row
+                            if (namesEndStop != null && ClusteringComparator.compare(uDesc, namesEndStop) >= 0)
+                                break readLoop;
+                            // advance the name pointer past every requested name this row has already
+                            // gone by; an absent name (no on-disk row equals it) is skipped here
+                            while (nameIdx < names.length && ClusteringComparator.compare(uDesc, names[nameIdx]) > 0)
+                                nameIdx++;
+                            if (nameIdx == names.length)
+                                break readLoop;
+                            int nameCmp = ClusteringComparator.compare(uDesc, names[nameIdx]);
+                            if (nameCmp < 0)
+                            {
+                                // gap row inside the covering span: never emitted, so skip its body on
+                                // disk rather than decode and discard it.  readRowHeader leaves the
+                                // cursor in a cell state when the row has present columns, or already at
+                                // the next unfiltered (UNFILTERED_END) when it has none; the latter
+                                // needs no skip.
+                                if (isState(state, CELL_HEADER_START | CELL_VALUE_START | CELL_END))
+                                    state = cursor.skipRowCells(uDesc.dataStart(), uDesc.size(), false);
+                                break;
+                            }
+                            // nameCmp == 0: this row is a requested name.  Decode its clustering once
+                            // and materialize it, then advance past the consumed name.
+                            Clustering<?> matched = (Clustering<?>) toClusteringPrefix();
+                            rowBuilder.newRow(matched);
+                            state = materializeRowContents(state);
+                            materializedCount++;
+                            Row matchedRow = rowBuilder.build();
+                            // mirrors ForwardReader.computeNext's next.isEmpty() skip
+                            if (!matchedRow.isEmpty())
+                                unfiltereds.add(matchedRow);
+                            nameIdx++;
+                            break;
+                        }
                         Clustering<?> clustering = (Clustering<?>) toClusteringPrefix();
                         // end-stop: at or past the slice end, nothing further can be emitted, so
                         // stop before materializing this row's cells
@@ -2848,6 +3121,62 @@ public final class CursorReads
             return bound == 0
                    ? ByteArrayAccessor.factory.bound(uDesc.clusteringKind())
                    : ByteArrayAccessor.factory.boundOrBoundary(uDesc.clusteringKind(), readClusteringValues(bound));
+        }
+
+        /**
+         * Encodes a requested point name (a point slice's start bound) as a query-side
+         * {@link ClusteringDescriptor} for the names read's two-pointer compare.  The kind is
+         * {@link ClusteringPrefix.Kind#CLUSTERING} so that
+         * {@link ClusteringComparator#compare(ClusteringDescriptor, ClusteringDescriptor)} against a
+         * disk row descriptor (also a CLUSTERING kind) returns 0 only for exact value equality; a
+         * point slice's start and end share the same values, so the start alone identifies the name.
+         */
+        private ClusteringDescriptor pointNameDescriptor(ClusteringBound<?> pointStart) throws IOException
+        {
+            return queryClusteringDescriptor(pointStart, ClusteringPrefix.Kind.CLUSTERING);
+        }
+
+        /**
+         * Encodes the group's slice-end bound as a query-side {@link ClusteringDescriptor} for the
+         * end-stop compare.  The bound keeps its own kind, so the comparator reproduces the current
+         * {@code metadata.comparator.compare(clustering, endBound) >= 0} end-stop exactly: an
+         * inclusive end sorts after an equal-valued row (row emitted), an exclusive end before it.
+         */
+        private ClusteringDescriptor boundDescriptor(ClusteringBound<?> endBound) throws IOException
+        {
+            return queryClusteringDescriptor(endBound, endBound.kind());
+        }
+
+        /**
+         * Serializes a query-side bound's values into the same wire form the data file stores
+         * ({@code serializeValuesWithoutSize}, the form {@code readUnfilteredClustering} loads into
+         * every row descriptor), then wraps them in a comparison-only descriptor under the given
+         * kind.  This is the read analog of {@code CursorReadMerger.sliceBoundDescriptor}.
+         */
+        private ClusteringDescriptor queryClusteringDescriptor(ClusteringBound<?> bound, ClusteringPrefix.Kind kind) throws IOException
+        {
+            AbstractType<?>[] types = uDesc.clusteringTypes();
+            try (DataOutputBuffer out = new DataOutputBuffer(64))
+            {
+                ClusteringPrefix.serializer.serializeValuesWithoutSize(bound, out, MessagingService.current_version,
+                                                                       Arrays.asList(types));
+                return new QueryClusteringDescriptor(types, kind, bound.size(), out.getData(), out.getLength());
+            }
+        }
+
+        /** A {@link ClusteringDescriptor} loaded from a query-side bound instead of from the data
+         *  file — comparison-only (never handed to any cursor), the read analog of
+         *  {@code CursorReadMerger.SliceBoundDescriptor}. */
+        private static final class QueryClusteringDescriptor extends ClusteringDescriptor
+        {
+            QueryClusteringDescriptor(AbstractType<?>[] types, ClusteringPrefix.Kind kind, int columnsBound,
+                                      byte[] serializedValues, int length)
+            {
+                super(types);
+                clusteringKind(kind);
+                clusteringColumnsBound = columnsBound;
+                overwrite(serializedValues, length);
+            }
         }
 
         /** Zero-component bound/boundary sentinel: the factory builds these from its per-kind
@@ -3441,8 +3770,14 @@ public final class CursorReads
             return null;
         }
 
-        /** Single-leg completion; see {@link CursorReads#completeSingleLeg}. */
-        MaterializedPartition completeSingle() throws IOException
+        /**
+         * Single-leg completion; see {@link CursorReads#completeSingleLeg}.
+         *
+         * @param retainFilter when non-null (a names read), only rows this filter selects are
+         *                     materialized; the gap rows between the requested names are skipped on
+         *                     disk, not built.  Null (an ordinary slice read) keeps every row.
+         */
+        MaterializedPartition completeSingle(Slices retainFilter) throws IOException
         {
             // A lone surviving cursor leg may still be deferred (elimination left one intersecting
             // sstable, no memtable): open it now.  A single-leg read always reads its one sstable,
@@ -3466,7 +3801,70 @@ public final class CursorReads
                     seekPoint = BtiCursorSeekSupport.floorBlock((BtiTableReader) sstable, btiEntry,
                                                                 metadata.comparator, slice.start());
             }
-            return materializer.readRows(openState, !legSlices.isEmpty(), seekPoint, endBound);
+            return materializer.readRows(openState, !legSlices.isEmpty(), seekPoint, endBound, retainFilter);
+        }
+
+        /**
+         * True when a names read can seek per row-index block instead of walking the whole covering
+         * span: BTI, an indexed partition (a row index exists), and the cursor still open.  A
+         * non-indexed partition (no row index) or a non-BTI sstable keeps the single covering walk.
+         */
+        boolean namesSeekingApplicable()
+        {
+            return cursor != null && btiEntry != null && btiEntry.isIndexed();
+        }
+
+        /**
+         * Serves a names read as one bounded sub-walk per BTI row-index block.  Point slices that
+         * share a floor block form a group; each group seeks to its block and materializes only up
+         * to its last slice end.  This replaces the single covering-span walk (which allocates a
+         * clustering for every row between the first and last requested name) with one block-bounded
+         * walk per group, so allocation and I/O scale with the matches, not the span between them.
+         *
+         * @param pointSlices the filter's point slices: forward, sorted, non-overlapping, non-empty
+         */
+        List<GroupMaterialization> completeNamesSeeking(Slices pointSlices) throws IOException
+        {
+            int n = pointSlices.size();
+            // separatorFloor is monotonic in the slice start, and the point slices ascend, so the
+            // floor blocks are non-decreasing; slices that share a block are therefore adjacent.
+            BtiCursorSeekSupport.SeekPoint[] blocks = new BtiCursorSeekSupport.SeekPoint[n];
+            for (int s = 0; s < n; s++)
+                blocks[s] = BtiCursorSeekSupport.floorBlock((BtiTableReader) sstable, btiEntry,
+                                                            metadata.comparator, pointSlices.get(s).start());
+
+            // The first unfiltered's start, captured before any read.  Only the first group can have
+            // a floor block at or before it; seeking there would land in the partition header, so
+            // that group reads on from the open state instead.
+            long firstUnfilteredStart = materializer.unfilteredStart();
+
+            List<GroupMaterialization> groups = new ArrayList<>();
+            int i = 0;
+            while (i < n)
+            {
+                long blockPos = blocks[i].dataPosition;
+                int j = i + 1;
+                while (j < n && blocks[j].dataPosition == blockPos)
+                    j++;
+
+                Slice last = pointSlices.get(j - 1);
+                ClusteringBound<?> endBound = last.end().isTop() ? null : last.end();
+
+                Slices.Builder builder = new Slices.Builder(metadata.comparator, j - i);
+                for (int s = i; s < j; s++)
+                    builder.add(pointSlices.get(s));
+                Slices groupSlices = builder.build();
+
+                // The first group reads on (no seek) only when its block sits at or before the first
+                // unfiltered.  Every later group's block is strictly greater and lands on a real
+                // unfiltered start, so it always seeks.
+                boolean doSeek = i != 0 || blockPos > firstUnfilteredStart;
+                MaterializedPartition mp = materializer.materializeSeekingGroup(blockPos, doSeek, openState,
+                                                                               blocks[i].openMarker, endBound, groupSlices);
+                groups.add(new GroupMaterialization(mp, groupSlices));
+                i = j;
+            }
+            return groups;
         }
 
         /**
@@ -5484,6 +5882,113 @@ public final class CursorReads
             {
                 leg.close();
             }
+        }
+    }
+
+    /**
+     * Concatenates the per-block groups of a seeking names read (see {@link #completeNamesSeekingLeg})
+     * into one partition iterator.  The groups' point slices ascend and do not overlap, so emitting
+     * each group's {@link SlicedMaterializedIterator} in order yields the requested rows in clustering
+     * order.  The static row, partition deletion and stats are the leg's, shared by every group.
+     */
+    private static final class ConcatenatedNamesIterator implements UnfilteredRowIterator
+    {
+        private final TableMetadata metadata;
+        private final DecoratedKey key;
+        private final EncodingStats stats;
+        private final ColumnFilter columnFilter;
+        private final DeletionTime partitionDeletion;
+        private final Row staticRow;
+        private final List<SlicedMaterializedIterator> groups;
+
+        private int idx;
+        private Unfiltered next;
+
+        ConcatenatedNamesIterator(TableMetadata metadata, DecoratedKey key, EncodingStats stats,
+                                  ColumnFilter columnFilter, DeletionTime partitionDeletion, Row staticRow,
+                                  List<SlicedMaterializedIterator> groups)
+        {
+            this.metadata = metadata;
+            this.key = key;
+            this.stats = stats;
+            this.columnFilter = columnFilter;
+            this.partitionDeletion = partitionDeletion;
+            this.staticRow = staticRow;
+            this.groups = groups;
+        }
+
+        @Override
+        public TableMetadata metadata()
+        {
+            return metadata;
+        }
+
+        @Override
+        public boolean isReverseOrder()
+        {
+            return false;
+        }
+
+        @Override
+        public RegularAndStaticColumns columns()
+        {
+            return columnFilter.fetchedColumns();
+        }
+
+        @Override
+        public DecoratedKey partitionKey()
+        {
+            return key;
+        }
+
+        @Override
+        public DeletionTime partitionLevelDeletion()
+        {
+            return partitionDeletion;
+        }
+
+        @Override
+        public Row staticRow()
+        {
+            return staticRow;
+        }
+
+        @Override
+        public EncodingStats stats()
+        {
+            return stats;
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            while (next == null)
+            {
+                if (idx >= groups.size())
+                    return false;
+                SlicedMaterializedIterator group = groups.get(idx);
+                if (group.hasNext())
+                    next = group.next();
+                else
+                    idx++;
+            }
+            return true;
+        }
+
+        @Override
+        public Unfiltered next()
+        {
+            if (!hasNext())
+                throw new NoSuchElementException();
+            Unfiltered toReturn = next;
+            next = null;
+            return toReturn;
+        }
+
+        @Override
+        public void close()
+        {
+            // fully materialized; the cursor was closed at creation
         }
     }
 }

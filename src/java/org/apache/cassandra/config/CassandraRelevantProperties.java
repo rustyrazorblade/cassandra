@@ -669,6 +669,16 @@ public enum CassandraRelevantProperties
     TEST_CURSOR2I_BURN_CK("cassandra.test.cursor2i.burn.ck", "10"),
     TEST_CURSOR2I_BURN_D1_ROWS("cassandra.test.cursor2i.burn.d1.rows", "1000000"),
     TEST_CURSOR2I_BURN_D2_ROWS("cassandra.test.cursor2i.burn.d2.rows", "8000000"),
+    // The 1,000,000-row / 100,000-match read A/B: partitions x ck = rows, rows / stride = matches.
+    TEST_CURSOR2I_BURN_MATCH_CK("cassandra.test.cursor2i.burn.match.ck", "25000"),
+    TEST_CURSOR2I_BURN_MATCH_PARTITIONS("cassandra.test.cursor2i.burn.match.partitions", "40"),
+    TEST_CURSOR2I_BURN_MATCH_STRIDE("cassandra.test.cursor2i.burn.match.stride", "10"),
+    // async-profiler binary, output directory, output format, and window length for the read-path
+    // profiling window; seconds = 0 skips profiling.
+    TEST_CURSOR2I_BURN_PROFILE_ASPROF("cassandra.test.cursor2i.burn.profile.asprof", "asprof"),
+    TEST_CURSOR2I_BURN_PROFILE_DIR("cassandra.test.cursor2i.burn.profile.dir", "build/test/flamegraphs"),
+    TEST_CURSOR2I_BURN_PROFILE_FORMAT("cassandra.test.cursor2i.burn.profile.format", "html"),
+    TEST_CURSOR2I_BURN_PROFILE_SECONDS("cassandra.test.cursor2i.burn.profile.seconds", "0"),
     TEST_CURSOR2I_BURN_ROUNDS("cassandra.test.cursor2i.burn.rounds", "20"),
     TEST_CURSOR2I_BURN_SELECT_SAMPLE("cassandra.test.cursor2i.burn.select_sample", "32"),
     TEST_CURSOR2I_BURN_VALUES("cassandra.test.cursor2i.burn.values", "1000"),

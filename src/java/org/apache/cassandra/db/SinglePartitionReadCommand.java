@@ -1612,10 +1612,22 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                                                   ClusteringIndexNamesFilter clusteringIndexFilter,
                                                   SSTableReadsListener listener)
     {
+        Slices slices = clusteringIndexFilter.getSlices(cfs.metadata());
+        // Experimental cursor read path (flag-gated off by default): serve this sstable's slice of a
+        // names read through the cursor when the gate accepts it.  Each sstable is read and merged
+        // independently in the timestamp-order loop, so per-sstable routing is safe: a cursor-served
+        // leg and an iterator-served leg produce byte-identical output.
+        if (!slices.isEmpty() && CursorReads.isNamesReadSupported(this, cfs, sstable))
+            return CursorReads.sstableNamesIterator(sstable,
+                                                    cfs.metadata(),
+                                                    partitionKey(),
+                                                    slices,
+                                                    columnFilter(),
+                                                    listener);
         return StorageHook.instance.makeRowIterator(cfs,
                                                     sstable,
                                                     partitionKey(),
-                                                    clusteringIndexFilter.getSlices(cfs.metadata()),
+                                                    slices,
                                                     columnFilter(),
                                                     clusteringIndexFilter.isReversed(),
                                                     listener);

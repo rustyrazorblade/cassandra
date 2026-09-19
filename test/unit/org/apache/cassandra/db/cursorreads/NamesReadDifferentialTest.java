@@ -1,0 +1,279 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.db.cursorreads;
+
+import java.util.function.Supplier;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+
+import org.apache.cassandra.Util;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
+import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.btree.BTreeSet;
+
+/**
+ * Differential scenarios for cursor-served names reads (a {@link ClusteringIndexNamesFilter} base
+ * fetch, the shape the legacy 2i read path issues in {@code CompositesSearcher.queryDataFromIndex}).
+ *
+ * A names read is served by {@code SinglePartitionReadCommand.queryMemtableAndSSTablesInTimestampOrder},
+ * newest source first, so each intersecting sstable is read on its own.  The cursor names read
+ * (CursorReads.sstableNamesIterator) materializes over the single covering slice from the first to
+ * the last requested clustering, then emits the point slices, so the produced stream — the requested
+ * rows plus the range-tombstone boundary markers around any covered clustering — must be
+ * byte-identical to the iterator path's point-slice reader.
+ *
+ * This class runs under the default (BIG) format; {@link BtiNamesReadDifferentialTest} re-runs the
+ * corpus under BTI, where the covering-slice seek engages.  Every scenario compares the flag-off
+ * iterator run against the flag-on cursor run at the canonical-record and ReadResponse-bytes levels,
+ * with the silent-fallback guard (see {@link #assertCursorNamesReadMatchesIterator}).
+ */
+public class NamesReadDifferentialTest extends CursorReadDifferentialTester
+{
+    private SSTableFormat<?, ?> originalFormat;
+
+    /** Pins the on-disk format the scenario controls, so the corpus runs the same way under any ambient config. */
+    @Before
+    public void pinSelectedFormat()
+    {
+        originalFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setSelectedSSTableFormat(formatName());
+    }
+
+    @After
+    public void restoreSelectedFormat()
+    {
+        DatabaseDescriptor.setSelectedSSTableFormat(originalFormat);
+    }
+
+    /** The sstable format this class pins. The BTI subclass overrides it. */
+    protected String formatName()
+    {
+        return "big";
+    }
+
+    /**
+     * Builds a {@link ClusteringIndexNamesFilter} single-partition read for the given clusterings,
+     * fetching all columns (statics included).  The clusterings are the requested names; the covering
+     * slice the cursor path materializes over spans the first to the last of them.
+     */
+    protected SinglePartitionReadCommand namesCommand(ColumnFamilyStore cfs, long pk, long nowInSec, long... cks)
+    {
+        TableMetadata metadata = cfs.metadata();
+        BTreeSet.Builder<Clustering<?>> names = BTreeSet.builder(metadata.comparator);
+        for (long ck : cks)
+            names.add(Util.clustering(metadata.comparator, ck));
+        ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(names.build(), false);
+        DecoratedKey key = cfs.getPartitioner().decorateKey(ByteBufferUtil.bytes(pk));
+        return SinglePartitionReadCommand.create(metadata, nowInSec, ColumnFilter.all(metadata),
+                                                 RowFilter.none(), DataLimits.NONE, key, filter);
+    }
+
+    private void createTwoIntTable()
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v1 bigint, v2 text, PRIMARY KEY (pk, ck))");
+    }
+
+    @Test
+    public void multipleNamesAllPresentOneSstable() throws Throwable
+    {
+        createTwoIntTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (long ck = 0; ck < 200; ck++)
+            execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?)", 1L, ck, ck, "value-" + ck);
+        flush();
+
+        long now = FBUtilities.nowInSeconds();
+        // scattered names, in order
+        Supplier<SinglePartitionReadCommand> cmd = () -> namesCommand(cfs, 1L, now, 5L, 42L, 43L, 150L, 199L);
+        assertCursorNamesReadMatchesIterator(cfs, cmd);
+    }
+
+    @Test
+    public void namesWithAbsentClusterings() throws Throwable
+    {
+        createTwoIntTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        // only even cks exist; the read asks for odd ones too (absent but inside the covering slice)
+        for (long ck = 0; ck < 200; ck += 2)
+            execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?)", 1L, ck, ck, "value-" + ck);
+        flush();
+
+        long now = FBUtilities.nowInSeconds();
+        Supplier<SinglePartitionReadCommand> cmd = () -> namesCommand(cfs, 1L, now, 3L, 4L, 5L, 100L, 101L);
+        assertCursorNamesReadMatchesIterator(cfs, cmd);
+    }
+
+    @Test
+    public void namesCoveredByRangeTombstone() throws Throwable
+    {
+        createTwoIntTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (long ck = 0; ck < 200; ck++)
+            execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?)", 1L, ck, ck, "value-" + ck);
+        // a range tombstone covering some of the requested clusterings: the point-slice reader must
+        // emit boundary markers around each covered name
+        execute("DELETE FROM %s WHERE pk = ? AND ck >= ? AND ck < ?", 1L, 40L, 60L);
+        flush();
+
+        long now = FBUtilities.nowInSeconds();
+        // 45 and 50 sit inside the deleted range; 30 and 70 sit outside it
+        Supplier<SinglePartitionReadCommand> cmd = () -> namesCommand(cfs, 1L, now, 30L, 45L, 50L, 70L);
+        assertCursorNamesReadMatchesIterator(cfs, cmd);
+    }
+
+    @Test
+    public void namesWithPartitionDeletion() throws Throwable
+    {
+        createTwoIntTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (long ck = 0; ck < 100; ck++)
+            execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?)", 1L, ck, ck, "value-" + ck);
+        execute("DELETE FROM %s WHERE pk = ?", 1L);
+        // rows written after the partition delete survive it
+        for (long ck = 20; ck < 40; ck++)
+            execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?)", 1L, ck, ck + 1000, "live-" + ck);
+        flush();
+
+        long now = FBUtilities.nowInSeconds();
+        Supplier<SinglePartitionReadCommand> cmd = () -> namesCommand(cfs, 1L, now, 5L, 25L, 35L, 50L);
+        assertCursorNamesReadMatchesIterator(cfs, cmd);
+    }
+
+    @Test
+    public void multipleSstablesTimestampOrder() throws Throwable
+    {
+        createTwoIntTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        // oldest sstable: base values
+        for (long ck = 0; ck < 100; ck++)
+            execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?)", 1L, ck, ck, "old-" + ck);
+        flush();
+        // newer sstable: overwrites v2 for a subset
+        for (long ck = 0; ck < 100; ck += 3)
+            execute("UPDATE %s SET v2 = ? WHERE pk = ? AND ck = ?", "new-" + ck, 1L, ck);
+        flush();
+        // memtable: overwrites v1 for another subset (stays unflushed, read on the iterator path)
+        for (long ck = 0; ck < 100; ck += 5)
+            execute("UPDATE %s SET v1 = ? WHERE pk = ? AND ck = ?", ck + 5000, 1L, ck);
+
+        long now = FBUtilities.nowInSeconds();
+        // names touching all three sources and cells only one source updated
+        Supplier<SinglePartitionReadCommand> cmd = () -> namesCommand(cfs, 1L, now, 0L, 3L, 5L, 15L, 99L);
+        assertCursorNamesReadMatchesIterator(cfs, cmd);
+    }
+
+    @Test
+    public void staticColumnFetchedWithNames() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, s1 text static, v1 bigint, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        execute("UPDATE %s SET s1 = ? WHERE pk = ?", "static-value", 1L);
+        for (long ck = 0; ck < 100; ck++)
+            execute("INSERT INTO %s (pk, ck, v1) VALUES (?, ?, ?)", 1L, ck, ck);
+        flush();
+
+        long now = FBUtilities.nowInSeconds();
+        // names present alongside the static row
+        assertCursorNamesReadMatchesIterator(cfs, () -> namesCommand(cfs, 1L, now, 10L, 20L, 30L));
+        // all-absent names: only the static row must come back
+        assertCursorNamesReadMatchesIterator(cfs, () -> namesCommand(cfs, 1L, now, 500L, 501L));
+    }
+
+    @Test
+    public void ttlAndRowDeletionAmongNames() throws Throwable
+    {
+        createTwoIntTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (long ck = 0; ck < 100; ck++)
+            execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?)", 1L, ck, ck, "value-" + ck);
+        // a long TTL (never expires within the test) still changes the on-disk cell encoding
+        execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?) USING TTL 1000000", 1L, 40L, 40L, "ttl-40");
+        // a row-level delete for one requested clustering
+        execute("DELETE FROM %s WHERE pk = ? AND ck = ?", 1L, 50L);
+        flush();
+
+        long now = FBUtilities.nowInSeconds();
+        Supplier<SinglePartitionReadCommand> cmd = () -> namesCommand(cfs, 1L, now, 30L, 40L, 50L, 60L);
+        assertCursorNamesReadMatchesIterator(cfs, cmd);
+    }
+
+    @Test
+    public void singleName() throws Throwable
+    {
+        createTwoIntTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (long ck = 0; ck < 100; ck++)
+            execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?)", 1L, ck, ck, "value-" + ck);
+        flush();
+
+        long now = FBUtilities.nowInSeconds();
+        // a degenerate covering slice [c,c]: exercises the single-point covering-slice path
+        assertCursorNamesReadMatchesIterator(cfs, () -> namesCommand(cfs, 1L, now, 42L));
+    }
+
+    /**
+     * Writes one partition large enough to be row-indexed (6000 rows over the 4KiB
+     * {@code column_index_size}, so many blocks), with a range tombstone spanning several blocks.
+     * Under BTI this drives the per-block seeking names read ({@code CursorReads.completeNamesSeeking});
+     * the range tombstone forces the per-group block seed to carry the open deletion correctly.
+     */
+    protected void writeLargeIndexedPartition(ColumnFamilyStore cfs) throws Throwable
+    {
+        for (long ck = 0; ck < 6000; ck++)
+            execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?)", 1L, ck, ck, "value-" + ck);
+        // a range tombstone spanning many blocks; names 1500 and 2500 land inside it
+        execute("DELETE FROM %s WHERE pk = ? AND ck >= ? AND ck < ?", 1L, 1000L, 3000L);
+        flush();
+    }
+
+    @Test
+    public void largePartitionScatteredNamesSpanningBlocks() throws Throwable
+    {
+        createTwoIntTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        writeLargeIndexedPartition(cfs);
+
+        long now = FBUtilities.nowInSeconds();
+        // names scattered across many row-index blocks: 5 and 500 before the tombstone, 1500 and 2500
+        // inside it, 3500 and 5999 after it
+        assertCursorNamesReadMatchesIterator(cfs, () -> namesCommand(cfs, 1L, now, 5L, 500L, 1500L, 2500L, 3500L, 5999L));
+    }
+}

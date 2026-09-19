@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db.compaction.differential;
 
+import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -40,6 +41,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.CursorReads;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
@@ -67,6 +69,7 @@ import org.apache.cassandra.utils.Hex;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Burn tests for legacy secondary-index maintenance on the cursor compaction path, at a scale a unit
@@ -117,6 +120,16 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
     private static final int ROUNDS = CassandraRelevantProperties.TEST_CURSOR2I_BURN_ROUNDS.getInt();
     // how many distinct indexed values the SELECT samples probe
     private static final int SELECT_SAMPLE = CassandraRelevantProperties.TEST_CURSOR2I_BURN_SELECT_SAMPLE.getInt();
+
+    // The 1,000,000-row / 100,000-match read A/B shape (partitions x ck = rows; rows / stride = matches).
+    private static final int MATCH_PARTITIONS = CassandraRelevantProperties.TEST_CURSOR2I_BURN_MATCH_PARTITIONS.getInt();
+    private static final int MATCH_CK = CassandraRelevantProperties.TEST_CURSOR2I_BURN_MATCH_CK.getInt();
+    private static final int MATCH_STRIDE = CassandraRelevantProperties.TEST_CURSOR2I_BURN_MATCH_STRIDE.getInt();
+    // Seconds to hold a read-only async-profiler window open after the A/B; 0 skips profiling.
+    private static final int PROFILE_SECONDS = CassandraRelevantProperties.TEST_CURSOR2I_BURN_PROFILE_SECONDS.getInt();
+    // Rows per single-partition UNLOGGED BATCH when loading the scattered workload; kept small so the
+    // batch stays under the batch-size fail threshold.
+    private static final int SCATTERED_WRITE_BATCH_ROWS = 200;
 
     // one clustering value written at this timestamp in adjacent rounds produces cross-sstable ties
     private static final long TIE_TIMESTAMP = 5000L;
@@ -215,6 +228,442 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
         assertIndexBackedSelectsMatchBaseScan(cfs, nowSec);
         logger.info("D2 soundness burn OK: no crash, cursor pipeline ran, index-backed SELECTs match the base scan " +
                     "for {} sampled values", SELECT_SAMPLE);
+    }
+
+    // ---- Deliverable 3: read-path 2i base fetch through the cursor names read (CASSANDRA-20428) ---
+
+    /**
+     * Read-path A/B at burn scale: the 2i base-table fetch ({@code CompositesSearcher.queryDataFromIndex})
+     * issues a {@link org.apache.cassandra.db.filter.ClusteringIndexNamesFilter} read, which now routes
+     * through the cursor names read.  This runs the sampled index-backed {@code SELECT ... WHERE v = ?}
+     * workload with cursor reads OFF (iterator names) and ON (cursor names) and asserts the results are
+     * identical, and that the cursor path actually served sstable legs (no silent fallback).
+     *
+     * The workload is not compacted, so each partition spans many flushed sstables — the timestamp-order
+     * names read reads them one at a time, which is exactly the path this patch changes.
+     */
+    @Test
+    public void readPathBurnMillionRows() throws Throwable
+    {
+        long rows = D1_ROWS;
+        logger.info("read-path burn: rows={} distinctValues={} clusteringsPerPartition={} rounds={} " +
+                    "(2i base fetch: iterator names vs cursor names read)",
+                    rows, DISTINCT_VALUES, CLUSTERINGS_PER_PARTITION, ROUNDS);
+
+        createIndexedTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        writeWorkload(cfs, rows, new Random(SEED));
+        logger.info("read-path burn: {} live sstables after workload", cfs.getLiveSSTables().size());
+
+        boolean readsWere = DatabaseDescriptor.cursorReadsEnabled();
+        try
+        {
+            DatabaseDescriptor.setCursorReadsEnabled(false);
+            String iteratorSelectDigest = sampledSelectDigest(cfs);
+
+            DatabaseDescriptor.setCursorReadsEnabled(true);
+            long legsBefore = CursorReads.sstableLegsServed();
+            String cursorSelectDigest = sampledSelectDigest(cfs);
+            long legsServed = CursorReads.sstableLegsServed() - legsBefore;
+
+            assertEquals("index-backed SELECT results diverged between iterator and cursor read paths (seed " + SEED + ')',
+                         iteratorSelectDigest, cursorSelectDigest);
+            assertTrue("cursor read path served no sstable leg for the 2i base fetch (silent fallback?)",
+                       legsServed > 0);
+            logger.info("read-path burn OK: iterator == cursor names read; cursor served {} sstable legs", legsServed);
+        }
+        finally
+        {
+            DatabaseDescriptor.setCursorReadsEnabled(readsWere);
+        }
+    }
+
+    /**
+     * Read-path allocation A/B (the read-side ROI metric): measures bytes allocated running the
+     * index-backed {@code SELECT ... WHERE v = ?} workload with cursor reads OFF (iterator names) and
+     * ON (cursor names).  Allocation is summed across all live threads (the read stage allocates off
+     * the test thread) with {@code ThreadMXBean.getThreadAllocatedBytes}, so it is deterministic and
+     * insensitive to CPU contention — it does not need the machine-global JMH lock.
+     *
+     * The result-set materialization is identical on both paths, so it cancels in the delta; what
+     * remains is the base-table fetch difference (iterator names read vs cursor names read).
+     */
+    @Test
+    public void readPathAllocationAB() throws Throwable
+    {
+        long rows = D1_ROWS;
+        int warmup = 3;
+        int measured = 10;
+        logger.info("read-path alloc A/B: rows={} warmup={} measured={} sweeps (each sweep = {} sampled SELECTs)",
+                    rows, warmup, measured, Math.min(SELECT_SAMPLE, DISTINCT_VALUES));
+
+        createIndexedTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        writeWorkload(cfs, rows, new Random(SEED));
+        logger.info("read-path alloc A/B: {} live sstables after workload", cfs.getLiveSSTables().size());
+
+        boolean readsWere = DatabaseDescriptor.cursorReadsEnabled();
+        try
+        {
+            // warm both paths so JIT state is not charged to the measured window
+            for (boolean cursor : new boolean[]{ false, true })
+            {
+                DatabaseDescriptor.setCursorReadsEnabled(cursor);
+                for (int i = 0; i < warmup; i++)
+                    drainSampledSelects(cfs);
+            }
+
+            long rowsPerSweep = drainSampledSelects(cfs); // also confirms the workload returns rows
+            long iteratorBytes = measureSweepAllocation(cfs, false, measured);
+            long cursorBytes = measureSweepAllocation(cfs, true, measured);
+
+            long delta = cursorBytes - iteratorBytes;
+            double pct = iteratorBytes == 0 ? 0.0 : (100.0 * delta / iteratorBytes);
+            logger.info("READ-PATH ALLOC A/B RESULT (rows={}, sstables={}, rowsPerSweep={}):", rows,
+                        cfs.getLiveSSTables().size(), rowsPerSweep);
+            logger.info("  iterator names read: {} B/sweep ({} B/row)", iteratorBytes,
+                        rowsPerSweep == 0 ? 0 : iteratorBytes / rowsPerSweep);
+            logger.info("  cursor   names read: {} B/sweep ({} B/row)", cursorBytes,
+                        rowsPerSweep == 0 ? 0 : cursorBytes / rowsPerSweep);
+            logger.info("  delta (cursor - iterator): {} B/sweep ({}{}%)", delta, delta >= 0 ? "+" : "",
+                        String.format("%.2f", pct));
+        }
+        finally
+        {
+            DatabaseDescriptor.setCursorReadsEnabled(readsWere);
+        }
+    }
+
+    /**
+     * Scattered-names allocation A/B (the covering-slice ROI metric): the high-cardinality
+     * {@link #readPathAllocationAB} gathers about one matching clustering per partition, so its
+     * covering slice equals its point slice and the gap-row skip never fires.  This builds the
+     * OPPOSITE shape: a low-cardinality index where {@code WHERE v = ?} gathers many matching
+     * clusterings in one partition, with non-matching rows in the gaps between them.  That is where
+     * the covering slice spans far more rows than the point slices emit, so the cursor names read's
+     * gap-row skip must bring its allocation to at or below the iterator names read.
+     */
+    @Test
+    public void readPathAllocationABScattered() throws Throwable
+    {
+        int partitions = 200;
+        int clusteringsPerPartition = 500;
+        int matchStride = 5; // every 5th clustering matches; the other 4 are gap rows
+        long target = 7L;
+        int warmup = 3;
+        int measured = 10;
+
+        createIndexedTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        long written = writeScatteredWorkload(cfs, partitions, clusteringsPerPartition, matchStride, target);
+        logger.info("scattered alloc A/B: wrote {} rows, {} live sstables, matchStride={} (gap rows per match = {})",
+                    written, cfs.getLiveSSTables().size(), matchStride, matchStride - 1);
+
+        boolean readsWere = DatabaseDescriptor.cursorReadsEnabled();
+        try
+        {
+            for (boolean cursor : new boolean[]{ false, true })
+            {
+                DatabaseDescriptor.setCursorReadsEnabled(cursor);
+                for (int i = 0; i < warmup; i++)
+                    drainScattered(cfs, target);
+            }
+
+            long rowsPerSweep = drainScattered(cfs, target);
+            assertTrue("scattered scenario returned no rows", rowsPerSweep > 0);
+            long iteratorBytes = measureScatteredAllocation(cfs, false, target, measured);
+            long cursorBytes = measureScatteredAllocation(cfs, true, target, measured);
+
+            long delta = cursorBytes - iteratorBytes;
+            double pct = iteratorBytes == 0 ? 0.0 : (100.0 * delta / iteratorBytes);
+            logger.info("SCATTERED-NAMES ALLOC A/B RESULT (partitions={}, ck/partition={}, matchStride={}, rowsPerSweep={}):",
+                        partitions, clusteringsPerPartition, matchStride, rowsPerSweep);
+            logger.info("  iterator names read: {} B/sweep ({} B/row)", iteratorBytes,
+                        rowsPerSweep == 0 ? 0 : iteratorBytes / rowsPerSweep);
+            logger.info("  cursor   names read: {} B/sweep ({} B/row)", cursorBytes,
+                        rowsPerSweep == 0 ? 0 : cursorBytes / rowsPerSweep);
+            logger.info("  delta (cursor - iterator): {} B/sweep ({}{}%)", delta, delta >= 0 ? "+" : "",
+                        String.format("%.2f", pct));
+        }
+        finally
+        {
+            DatabaseDescriptor.setCursorReadsEnabled(readsWere);
+        }
+    }
+
+    /**
+     * At-scale allocation A/B: the covering-slice O(n) case.  Few matches per partition, a huge span
+     * between them, so {@code WHERE v = target} gathers a handful of point slices whose covering slice
+     * [firstName..lastName] spans thousands of rows.  The iterator names read seeks to each name (O(k));
+     * the cursor covering-slice walk must not allocate O(n) over the whole span.  This is the shape that
+     * matters at scale, not the single-row-per-partition fixed overhead.
+     */
+    @Test
+    public void readPathAllocationABLargeSpan() throws Throwable
+    {
+        int partitions = 40;
+        int clusteringsPerPartition = 5000;
+        int matchStride = 2500; // 2 matches per partition, ~2499 gap rows between them
+        long target = 7L;
+        int warmup = 3;
+        int measured = 10;
+
+        createIndexedTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        long written = writeScatteredWorkload(cfs, partitions, clusteringsPerPartition, matchStride, target);
+        logger.info("large-span alloc A/B: wrote {} rows, {} live sstables, matchStride={} (gap rows per match = {})",
+                    written, cfs.getLiveSSTables().size(), matchStride, matchStride - 1);
+
+        boolean readsWere = DatabaseDescriptor.cursorReadsEnabled();
+        try
+        {
+            for (boolean cursor : new boolean[]{ false, true })
+            {
+                DatabaseDescriptor.setCursorReadsEnabled(cursor);
+                for (int i = 0; i < warmup; i++)
+                    drainScattered(cfs, target);
+            }
+
+            long rowsPerSweep = drainScattered(cfs, target);
+            assertTrue("large-span scenario returned no rows", rowsPerSweep > 0);
+            long iteratorBytes = measureScatteredAllocation(cfs, false, target, measured);
+            long cursorBytes = measureScatteredAllocation(cfs, true, target, measured);
+
+            long delta = cursorBytes - iteratorBytes;
+            double pct = iteratorBytes == 0 ? 0.0 : (100.0 * delta / iteratorBytes);
+            logger.info("LARGE-SPAN ALLOC A/B RESULT (partitions={}, ck/partition={}, matchStride={}, rowsPerSweep={}):",
+                        partitions, clusteringsPerPartition, matchStride, rowsPerSweep);
+            logger.info("  iterator names read: {} B/sweep ({} B/row)", iteratorBytes,
+                        rowsPerSweep == 0 ? 0 : iteratorBytes / rowsPerSweep);
+            logger.info("  cursor   names read: {} B/sweep ({} B/row)", cursorBytes,
+                        rowsPerSweep == 0 ? 0 : cursorBytes / rowsPerSweep);
+            logger.info("  delta (cursor - iterator): {} B/sweep ({}{}%)", delta, delta >= 0 ? "+" : "",
+                        String.format("%.2f", pct));
+        }
+        finally
+        {
+            DatabaseDescriptor.setCursorReadsEnabled(readsWere);
+        }
+    }
+
+    /**
+     * The headline read A/B: 1,000,000 rows, of which 100,000 match the index query.  This is the shape
+     * the user asks for — a large table where the index-backed {@code WHERE v = target} returns a big
+     * result set (a 10% match rate).  The matches are dense (one every {@code MATCH_STRIDE} clusterings),
+     * so each row-index block holds several matches; the per-block seeking names read groups them and
+     * walks each block once, which is where the cursor path must not regress against the iterator.
+     *
+     * <p>The A/B always runs and is deterministic (thread-allocation counters, no JMH lock).  If
+     * {@code cassandra.test.cursor2i.burn.profile.seconds > 0}, the same cursor read is then held hot for
+     * that many seconds while async-profiler samples it, so the flamegraph reflects only the read path.
+     */
+    @Test
+    public void readPathAllocationABMillionRows100kMatches() throws Throwable
+    {
+        int partitions = MATCH_PARTITIONS;
+        int clusteringsPerPartition = MATCH_CK;
+        int matchStride = MATCH_STRIDE;
+        long target = 7L;
+        int warmup = 3;
+        int measured = 10;
+
+        createIndexedTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        long written = writeScatteredWorkload(cfs, partitions, clusteringsPerPartition, matchStride, target);
+        long expectedMatches = written / matchStride;
+        logger.info("1M/100k read A/B: wrote {} rows, {} live sstables, matchStride={} (expected matches = {})",
+                    written, cfs.getLiveSSTables().size(), matchStride, expectedMatches);
+
+        boolean readsWere = DatabaseDescriptor.cursorReadsEnabled();
+        try
+        {
+            for (boolean cursor : new boolean[]{ false, true })
+            {
+                DatabaseDescriptor.setCursorReadsEnabled(cursor);
+                for (int i = 0; i < warmup; i++)
+                    drainScattered(cfs, target);
+            }
+
+            long rowsPerSweep = drainScattered(cfs, target);
+            assertTrue("1M/100k scenario returned no rows", rowsPerSweep > 0);
+            long iteratorBytes = measureScatteredAllocation(cfs, false, target, measured);
+            long cursorBytes = measureScatteredAllocation(cfs, true, target, measured);
+
+            long delta = cursorBytes - iteratorBytes;
+            double pct = iteratorBytes == 0 ? 0.0 : (100.0 * delta / iteratorBytes);
+            logger.info("1M/100k ALLOC A/B RESULT (rows={}, sstables={}, matchStride={}, rowsPerSweep={}):",
+                        written, cfs.getLiveSSTables().size(), matchStride, rowsPerSweep);
+            logger.info("  iterator names read: {} B/sweep ({} B/row)", iteratorBytes,
+                        rowsPerSweep == 0 ? 0 : iteratorBytes / rowsPerSweep);
+            logger.info("  cursor   names read: {} B/sweep ({} B/row)", cursorBytes,
+                        rowsPerSweep == 0 ? 0 : cursorBytes / rowsPerSweep);
+            logger.info("  delta (cursor - iterator): {} B/sweep ({}{}%)", delta, delta >= 0 ? "+" : "",
+                        String.format("%.2f", pct));
+
+            profileReadWindow(cfs, target, rowsPerSweep);
+        }
+        finally
+        {
+            DatabaseDescriptor.setCursorReadsEnabled(readsWere);
+        }
+    }
+
+    /**
+     * Holds the cursor read path hot for {@link #PROFILE_SECONDS} seconds per event while async-profiler
+     * samples it, so the flamegraph shows only the read, not the write workload.  Attaches to this JVM
+     * with the {@code asprof} binary; the JVM must run with {@code -Djdk.attach.allowAttachSelf=true}.
+     * Captures an allocation flamegraph and a CPU flamegraph.  Does nothing when profiling is off.
+     */
+    private void profileReadWindow(ColumnFamilyStore cfs, long target, long rowsPerSweep) throws Throwable
+    {
+        if (PROFILE_SECONDS <= 0)
+            return;
+
+        DatabaseDescriptor.setCursorReadsEnabled(true);
+        long pid = ProcessHandle.current().pid();
+        String asprof = CassandraRelevantProperties.TEST_CURSOR2I_BURN_PROFILE_ASPROF.getString();
+        String dir = CassandraRelevantProperties.TEST_CURSOR2I_BURN_PROFILE_DIR.getString();
+        // "html" writes an interactive flamegraph; "collapsed" writes folded stacks for text analysis.
+        String format = CassandraRelevantProperties.TEST_CURSOR2I_BURN_PROFILE_FORMAT.getString();
+        String ext = format.equals("collapsed") ? "txt" : "html";
+        java.io.File outDir = new java.io.File(dir);
+        assertTrue("could not create flamegraph directory " + outDir, outDir.isDirectory() || outDir.mkdirs());
+
+        for (String event : new String[]{ "alloc", "cpu" })
+        {
+            java.io.File out = new java.io.File(outDir, "cursor-read-100k-" + event + '.' + ext);
+            logger.info("PROFILE {} window OPEN: pid={} seconds={} format={} target rows/sweep={} -> {}",
+                        event, pid, PROFILE_SECONDS, format, rowsPerSweep, out.getAbsolutePath());
+            Process p = new ProcessBuilder(asprof, "-e", event,
+                                           "-d", String.valueOf(PROFILE_SECONDS),
+                                           "-o", format,
+                                           "-f", out.getAbsolutePath(),
+                                           String.valueOf(pid))
+                            .redirectErrorStream(true)
+                            .start();
+
+            long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(PROFILE_SECONDS + 10L);
+            long sweeps = 0;
+            while (p.isAlive() && System.nanoTime() < deadlineNanos)
+            {
+                drainScattered(cfs, target);
+                sweeps++;
+            }
+            String asprofOut = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+            boolean finished = p.waitFor(30L, java.util.concurrent.TimeUnit.SECONDS);
+            if (!finished)
+                p.destroyForcibly();
+            logger.info("PROFILE {} window CLOSED: ran {} read sweeps; asprof said: {}", event, sweeps,
+                        asprofOut.isEmpty() ? "(no output)" : asprofOut);
+            assertTrue("async-profiler wrote no " + event + " flamegraph at " + out +
+                       " (asprof: " + asprofOut + ')', out.isFile() && out.length() > 0);
+        }
+    }
+
+    /**
+     * Writes {@code partitions} partitions of {@code clusteringsPerPartition} rows each, flushing every
+     * partition so the read crosses many sstables.  Every {@code matchStride}-th clustering carries the
+     * indexed {@code target} value; the rows in between carry distinct filler values, so an index-backed
+     * {@code WHERE v = target} gathers scattered clusterings with gap rows between them.
+     */
+    private long writeScatteredWorkload(ColumnFamilyStore cfs, int partitions, int clusteringsPerPartition,
+                                        int matchStride, long target) throws Throwable
+    {
+        // Every row in a partition shares the partition key, so a single-partition UNLOGGED BATCH writes
+        // them in one round trip; it flows through the memtable exactly like single inserts, so the
+        // legacy index is maintained the same way.  Chunk the batch to stay under the batch-size limit.
+        int batchRows = SCATTERED_WRITE_BATCH_ROWS;
+        String table = formatQuery("%s");
+        long written = 0;
+        long filler = target + 1;
+        for (int pk = 0; pk < partitions; pk++)
+        {
+            for (int ckBase = 0; ckBase < clusteringsPerPartition; ckBase += batchRows)
+            {
+                int chunk = Math.min(batchRows, clusteringsPerPartition - ckBase);
+                StringBuilder batch = new StringBuilder("BEGIN UNLOGGED BATCH ");
+                Object[] values = new Object[chunk * 4];
+                for (int i = 0; i < chunk; i++)
+                {
+                    long ck = ckBase + i;
+                    long v = (ck % matchStride == 0) ? target : filler++;
+                    batch.append("INSERT INTO ").append(table).append(" (pk, ck, v, w) VALUES (?, ?, ?, ?); ");
+                    values[i * 4] = (long) pk;
+                    values[i * 4 + 1] = ck;
+                    values[i * 4 + 2] = v;
+                    values[i * 4 + 3] = ck;
+                }
+                batch.append("APPLY BATCH");
+                executeFormattedQuery(batch.toString(), values);
+                written += chunk;
+            }
+            flush(); // one sstable per partition: the read opens a leg on each
+        }
+        return written;
+    }
+
+    /** Runs one {@code WHERE v = target} sweep and returns the number of rows returned. */
+    private long drainScattered(ColumnFamilyStore cfs, long target) throws Throwable
+    {
+        long rowCount = 0;
+        for (org.apache.cassandra.cql3.UntypedResultSet.Row r : execute("SELECT pk, ck FROM %s WHERE v = ?", target))
+        {
+            r.getLong("pk");
+            rowCount++;
+        }
+        return rowCount;
+    }
+
+    /** Mean bytes allocated per {@code WHERE v = target} sweep on the given read path. */
+    private long measureScatteredAllocation(ColumnFamilyStore cfs, boolean cursor, long target, int sweeps) throws Throwable
+    {
+        DatabaseDescriptor.setCursorReadsEnabled(cursor);
+        System.gc();
+        long before = totalAllocatedBytes();
+        for (int i = 0; i < sweeps; i++)
+            drainScattered(cfs, target);
+        long after = totalAllocatedBytes();
+        return (after - before) / sweeps;
+    }
+
+    /** Runs one sampled-SELECT sweep and returns the total number of rows returned. */
+    private long drainSampledSelects(ColumnFamilyStore cfs) throws Throwable
+    {
+        long rowCount = 0;
+        for (long value : sampleValues())
+            for (org.apache.cassandra.cql3.UntypedResultSet.Row r : execute("SELECT pk, ck FROM %s WHERE v = ?", value))
+            {
+                r.getLong("pk");
+                rowCount++;
+            }
+        return rowCount;
+    }
+
+    /** Mean bytes allocated per sampled-SELECT sweep on the given read path, summed across all threads. */
+    private long measureSweepAllocation(ColumnFamilyStore cfs, boolean cursor, int sweeps) throws Throwable
+    {
+        DatabaseDescriptor.setCursorReadsEnabled(cursor);
+        System.gc();
+        long before = totalAllocatedBytes();
+        for (int i = 0; i < sweeps; i++)
+            drainSampledSelects(cfs);
+        long after = totalAllocatedBytes();
+        return (after - before) / sweeps;
+    }
+
+    /** Bytes allocated across every live thread, via the JVM's per-thread allocation counters. */
+    private static long totalAllocatedBytes()
+    {
+        com.sun.management.ThreadMXBean threads =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        long sum = 0;
+        for (long id : threads.getAllThreadIds())
+        {
+            long bytes = threads.getThreadAllocatedBytes(id);
+            if (bytes > 0)
+                sum += bytes;
+        }
+        return sum;
     }
 
     // ---- fixture ------------------------------------------------------------------------------

@@ -110,6 +110,9 @@ public class CursorReadGateTest extends CursorReadDifferentialTester
     @Test
     public void namesFilterIsGateSupported() throws Throwable
     {
+        // A names filter (ClusteringIndexNamesFilter) is served by the cursor path through the
+        // timestamp-order read (CursorReads.namesLegIterator); it is no longer a fallback shape.
+        // The dedicated corpus lives in NamesReadDifferentialTest; this keeps the gate suite honest.
         ColumnFamilyStore cfs = prepareSimpleTable();
         long now = FBUtilities.nowInSeconds();
         Supplier<SinglePartitionReadCommand> cmd = () -> (SinglePartitionReadCommand)
@@ -130,6 +133,8 @@ public class CursorReadGateTest extends CursorReadDifferentialTester
         {
             DatabaseDescriptor.setCursorReadsEnabled(false);
         }
+
+        assertCursorNamesReadMatchesIterator(cfs, cmd);
     }
 
     /**
@@ -176,14 +181,36 @@ public class CursorReadGateTest extends CursorReadDifferentialTester
     }
 
     @Test
-    public void indexedTableFallsBack() throws Throwable
+    public void legacyIndexedTableIsCursorServed() throws Throwable
     {
+        // A legacy internal 2i on a simple (non-complex) column is maintained on the cursor path
+        // (CursorCompactor.unsupportedMetadata allows it), so a base-table read of such a table is
+        // cursor-served, not a fallback shape.  This is the read side of the 2i cursor support.
         createTable("CREATE TABLE %s (pk bigint, ck bigint, v1 bigint, PRIMARY KEY (pk, ck))");
         createIndex("CREATE INDEX ON %s (v1)");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         cfs.disableAutoCompaction();
         for (long ck = 0; ck < 10; ck++)
             execute("INSERT INTO %s (pk, ck, v1) VALUES (?, ?, ?)", 1L, ck, ck);
+        flush();
+
+        long now = FBUtilities.nowInSeconds();
+        assertCursorReadMatchesIterator(cfs, () -> (SinglePartitionReadCommand)
+            Util.cmd(cfs, 1L).withNowInSeconds(now).build());
+    }
+
+    @Test
+    public void complexColumnIndexedTableFallsBack() throws Throwable
+    {
+        // A legacy index on a complex (collection) column is NOT maintained on the cursor path
+        // (CursorCompactor.unsupportedMetadata rejects it), so the base-table read falls back to the
+        // iterator.  Preserves the fallback coverage the old blanket indexed-table gate provided.
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, m map<text, text>, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s (values(m))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (long ck = 0; ck < 10; ck++)
+            execute("UPDATE %s SET m['k'] = ? WHERE pk = ? AND ck = ?", "v" + ck, 1L, ck);
         flush();
 
         long now = FBUtilities.nowInSeconds();
