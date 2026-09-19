@@ -60,6 +60,7 @@ import org.apache.cassandra.db.rows.ReusableCellLivenessInfo;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.rows.UnfilteredSerializer;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.internal.CassandraIndex;
@@ -565,6 +566,56 @@ public class CursorCompactor extends CompactionInfo.Holder
     // The table's clustering types, used to rebuild a row's clustering for the index transaction.
     // Null unless maintainLegacyIndexes is true.
     private List<AbstractType<?>> clusteringTypesList;
+    // One reusable base-key holder per compaction, refilled with a fresh key-bytes clone at each
+    // partition start. The legacy index path reads only getKey(); it never reads the token. So the
+    // holder carries a shared sentinel token, which avoids the per-partition Token and
+    // PreHashedDecoratedKey allocation and the partitioner hash that decorateKey would do.
+    // Null unless maintainLegacyIndexes is true.
+    private ReusableIndexKey reusableIndexKey;
+
+    /**
+     * A minimal {@link DecoratedKey} whose key bytes are refilled per partition and whose token is a
+     * shared sentinel. The legacy 2i update path only reads {@link #getKey()} to build the index
+     * entry's clustering; it never reads the token. The holder object is reused across partitions,
+     * but each partition sets a fresh clone of the key bytes, so any clustering the index memtable
+     * retains keeps pointing at that partition's own bytes.
+     */
+    private static final class ReusableIndexKey extends DecoratedKey
+    {
+        private ByteBuffer key = ByteBufferUtil.EMPTY_BYTE_BUFFER;
+
+        ReusableIndexKey(Token sentinelToken)
+        {
+            super(sentinelToken);
+        }
+
+        void setKey(ByteBuffer key)
+        {
+            this.key = key;
+        }
+
+        @Override
+        public ByteBuffer getKey()
+        {
+            return key;
+        }
+
+        @Override
+        public int getKeyLength()
+        {
+            return key.remaining();
+        }
+
+        // The token is a shared sentinel, not this key's real token, and the bytes are reused across
+        // partitions. Retaining this key would capture the wrong token and an unstable buffer, so fail
+        // fast: the legacy 2i path never retains the base key, and any future caller that does must
+        // build a real DecoratedKey instead.
+        @Override
+        public DecoratedKey retainable()
+        {
+            throw new UnsupportedOperationException("ReusableIndexKey carries a sentinel token and must not be retained");
+        }
+    }
 
     /**
      * Scratch for {@link #anyMergedCellDeadAtNow}, which walks a row's cells and then puts the
@@ -737,6 +788,9 @@ public class CursorCompactor extends CompactionInfo.Holder
             this.indexVersionStarted = new boolean[sstableCursors.length];
             this.indexVersionRows = new Row[sstableCursors.length];
             this.clusteringTypesList = metadata.comparator.subtypes();
+            // Allocate the sentinel token and the reusable holder once. The token is never read by
+            // the legacy index path; the minimum token gives a valid, correctly-typed placeholder.
+            this.reusableIndexKey = new ReusableIndexKey(metadata.partitioner.getMinimumToken());
         }
 
         purger = new Purger(type, controller);
@@ -1160,11 +1214,14 @@ public class CursorCompactor extends CompactionInfo.Holder
         DeletionTime activeDeletion = mergedDeletion;
 
         // Open a per-partition legacy 2i transaction, as CompactionIterator does. It needs a stable
-        // key; the partition descriptor's reusable key is overwritten as the merge advances.
+        // key; the partition descriptor's reusable key is overwritten as the merge advances. The
+        // reusable holder gives it one: a fresh clone of the key bytes, wrapped without computing a
+        // token, which the index path never reads. The clone is kept because the index memtable can
+        // retain the bytes in the entry's clustering.
         if (maintainLegacyIndexes)
         {
-            DecoratedKey indexKey = metadata().partitioner.decorateKey(ByteBufferUtil.clone(partitionDescriptor.key().getKey()));
-            indexTransaction = controller.cfs.indexManager.newCompactionTransaction(indexKey, indexColumns, sstableCursors.length, nowInSec);
+            reusableIndexKey.setKey(ByteBufferUtil.clone(partitionDescriptor.key().getKey()));
+            indexTransaction = controller.cfs.indexManager.newCompactionTransaction(reusableIndexKey, indexColumns, sstableCursors.length, nowInSec);
         }
 
         mergeStaticRow(partitionMergeLimit, activeDeletion);

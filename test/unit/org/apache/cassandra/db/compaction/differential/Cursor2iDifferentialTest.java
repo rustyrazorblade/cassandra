@@ -597,6 +597,49 @@ public class Cursor2iDifferentialTest extends CQLTester
     }
 
     /**
+     * Many distinct partitions are removed in one compaction, so the compactor reuses its single
+     * base-key holder across all of them.  Each partition's removal tombstone must carry that
+     * partition's own base key; if the holder leaked a stale key, a partition's tombstone would land
+     * on the wrong index entry and leave the real one un-shadowed.
+     *
+     * <p>The differential check (cursor vs iterator) is kept, but the load-bearing guard here is a
+     * self-check independent of the oracle: after every partition's indexed cell is deleted, no live
+     * index entry may remain.  A single leaked base key leaves at least one entry un-shadowed, so this
+     * fails even if a future change broke both paths the same way.  A large gc_grace keeps the row
+     * tombstones non-purgeable, so every merge sees a dead winner and the removal fires deterministically.
+     */
+    @Test
+    public void holderReuseAcrossManyPartitionsKeepsBaseKeys() throws Throwable
+    {
+        int partitions = 64;
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH gc_grace_seconds = 864000");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            // One sstable holds a distinct indexed value per partition (v = k, a bijection).
+            for (int k = 0; k < partitions; k++)
+                execute("INSERT INTO %s (k, v) VALUES (?, ?) USING TIMESTAMP 1000", k, k);
+            flush();
+
+            // A second sstable deletes the indexed cell in every partition, so a major merges two
+            // sstables across all partitions and drives each through the reused base-key holder.
+            for (int k = 0; k < partitions; k++)
+                execute("DELETE v FROM %s USING TIMESTAMP 2000 WHERE k = ?", k);
+            flush();
+
+            compactAssertingPath(cursor);
+
+            // Self-check: every removal landed on its own base key, so nothing survives.
+            assertEquals("a removal tombstone landed on the wrong base key: stale index entries remain",
+                         java.util.Collections.emptyList(),
+                         liveIndexEntries(getCurrentColumnFamilyStore()));
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+        }
+        assertPathsAgree();
+    }
+
+    /**
      * Compacts a two-sstable table (one indexed cell shadowed by a delete) under {@code opType} on
      * both the iterator and cursor paths.  Asserts the two index CFSs match, and that the shadowed
      * entry was cleaned if and only if {@code expectCleaned}.
