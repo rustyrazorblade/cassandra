@@ -3849,11 +3849,15 @@ public final class CursorReads
         {
             int n = pointSlices.size();
             // separatorFloor is monotonic in the slice start, and the point slices ascend, so the
-            // floor blocks are non-decreasing; slices that share a block are therefore adjacent.
+            // floor blocks are non-decreasing; slices that share a block are therefore adjacent.  All
+            // the floor queries hit the same partition's row index, so open one reader and reuse it,
+            // exactly as the iterator path does, instead of reopening it per name.
             BtiCursorSeekSupport.SeekPoint[] blocks = new BtiCursorSeekSupport.SeekPoint[n];
-            for (int s = 0; s < n; s++)
-                blocks[s] = BtiCursorSeekSupport.floorBlock((BtiTableReader) sstable, btiEntry,
-                                                            metadata.comparator, pointSlices.get(s).start());
+            try (BtiCursorSeekSupport.RowIndexHandle rowIndex = BtiCursorSeekSupport.openRowIndex((BtiTableReader) sstable, btiEntry))
+            {
+                for (int s = 0; s < n; s++)
+                    blocks[s] = BtiCursorSeekSupport.floorBlock(rowIndex, metadata.comparator, pointSlices.get(s).start());
+            }
 
             // The first unfiltered's start, captured before any read.  Only the first group can have
             // a floor block at or before it; seeking there would land in the partition header, so

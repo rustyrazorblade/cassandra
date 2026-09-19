@@ -113,17 +113,70 @@ public final class BtiCursorSeekSupport
                                        ClusteringComparator comparator,
                                        ClusteringBound<?> sliceStart)
     {
-        assert entry.isIndexed();
-        try (RowIndexReader index = new RowIndexReader(sstable.rowIndexFile(), entry.indexTrieRoot, sstable.descriptor.version))
+        try (RowIndexHandle index = openRowIndex(sstable, entry))
         {
-            IndexInfo info = index.separatorFloor(comparator.asByteComparable(sliceStart));
+            return floorBlock(index, comparator, sliceStart);
+        }
+    }
+
+    /**
+     * Opens one row-index trie reader for an indexed partition, so a sequence of {@link #floorBlock}
+     * queries (one per requested name in a names read) shares a single reader instead of reopening it
+     * per query.  The iterator path reuses one reader the same way.  The caller closes the handle after
+     * its last query.
+     *
+     * @param entry a lookup result with {@link PartitionEntry#isIndexed()} true
+     */
+    public static RowIndexHandle openRowIndex(BtiTableReader sstable, PartitionEntry entry)
+    {
+        assert entry.isIndexed();
+        return new RowIndexHandle(sstable, entry.dataPosition,
+                                  new RowIndexReader(sstable.rowIndexFile(), entry.indexTrieRoot, sstable.descriptor.version));
+    }
+
+    /**
+     * The same floor query as {@link #floorBlock(BtiTableReader, PartitionEntry, ClusteringComparator,
+     * ClusteringBound)}, issued against a caller-owned reader.  The seek target is identical; only the
+     * reader's lifetime differs.
+     */
+    public static SeekPoint floorBlock(RowIndexHandle handle,
+                                       ClusteringComparator comparator,
+                                       ClusteringBound<?> sliceStart)
+    {
+        try
+        {
+            IndexInfo info = handle.index.separatorFloor(comparator.asByteComparable(sliceStart));
             assert info != null; // same invariant ForwardIndexedReader asserts
-            return new SeekPoint(entry.dataPosition + info.offset, info.openDeletion);
+            return new SeekPoint(handle.dataPosition + info.offset, info.openDeletion);
         }
         catch (IOException e)
         {
-            sstable.markSuspect();
-            throw new CorruptSSTableException(e, sstable.getFilename());
+            handle.sstable.markSuspect();
+            throw new CorruptSSTableException(e, handle.sstable.getFilename());
+        }
+    }
+
+    /**
+     * A caller-owned handle to an indexed partition's row-index trie reader.  Holding one across a
+     * partition's floor queries avoids reopening the reader per query.  Close it after the last query.
+     */
+    public static final class RowIndexHandle implements AutoCloseable
+    {
+        private final BtiTableReader sstable;
+        private final long dataPosition;
+        private final RowIndexReader index;
+
+        private RowIndexHandle(BtiTableReader sstable, long dataPosition, RowIndexReader index)
+        {
+            this.sstable = sstable;
+            this.dataPosition = dataPosition;
+            this.index = index;
+        }
+
+        @Override
+        public void close()
+        {
+            index.close();
         }
     }
 
