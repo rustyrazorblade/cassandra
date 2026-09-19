@@ -558,6 +558,10 @@ public class CursorCompactor extends CompactionInfo.Holder
     // A builder is only built if it started this row.
     private boolean[] indexVersionStarted;
     private boolean indexMergedStarted;
+    // Per-row: true when at least one indexed column in the row has a dead merge winner. Rows.diff
+    // emits an index removal only for a dead winner, so a row with all-live winners produces no
+    // removal, and the index transaction can be skipped.
+    private boolean rowHasIndexRemoval;
     // Per-row: the version rows to hand to the transaction, indexed by source slot. Null where a
     // source held no indexed cell for the row.
     private Row[] indexVersionRows;
@@ -1660,6 +1664,7 @@ public class CursorCompactor extends CompactionInfo.Holder
             probeCursorState[i] = sstableCursors[i].state();
 
         indexMergedStarted = false;
+        rowHasIndexRemoval = false;
         Arrays.fill(indexVersionStarted, false);
         Clustering<?> clustering = null;
 
@@ -1694,11 +1699,20 @@ public class CursorCompactor extends CompactionInfo.Holder
         if (!indexMergedStarted)
             return;
 
+        // Build the started builders even when the transaction is skipped: build() resets each
+        // builder for the next row. Leaving one started would trip the newRow assert next time.
+        Row indexMerged = indexMergedBuilder.build();
         for (int slot = 0; slot < indexVersionRows.length; slot++)
             indexVersionRows[slot] = indexVersionStarted[slot] ? indexVersionBuilders[slot].build() : null;
 
+        // Every indexed winner in this row is live, so Rows.diff would emit no removal. The
+        // transaction (start opens a WriteContext and the index memtable, onRowMerge runs the diff,
+        // commit closes it) would do no work, so skip it.
+        if (!rowHasIndexRemoval)
+            return;
+
         indexTransaction.start();
-        indexTransaction.onRowMerge(indexMergedBuilder.build(), indexVersionRows);
+        indexTransaction.onRowMerge(indexMerged, indexVersionRows);
         indexTransaction.commit();
     }
 
@@ -1730,6 +1744,8 @@ public class CursorCompactor extends CompactionInfo.Holder
                 winner = challenger;
         }
         boolean mergedLive = !rowActiveDeletion.deletesCellAt(winner.timestamp()) && winner.isLive(nowInSec);
+        if (!mergedLive)
+            rowHasIndexRemoval = true;
 
         if (!indexMergedStarted)
         {

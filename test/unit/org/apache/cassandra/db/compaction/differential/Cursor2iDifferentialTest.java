@@ -640,6 +640,138 @@ public class Cursor2iDifferentialTest extends CQLTester
     }
 
     /**
+     * A range tombstone shadows some indexed rows.  A large gc_grace keeps the tombstone non-purgeable,
+     * so the merge sees a dead winner for each shadowed cell and the removal must fire.  The load-bearing
+     * check reads only LIVE index entries, so a dropped removal shows as a surviving value.
+     */
+    @Test
+    public void rangeTombstoneRemovalClearsLiveEntries() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c)) WITH gc_grace_seconds = 864000");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 10) USING TIMESTAMP 1000");
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 2, 20) USING TIMESTAMP 1000");
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 3, 30) USING TIMESTAMP 1000");
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 4, 40) USING TIMESTAMP 1000");
+            flush();
+
+            // range delete c in [2, 4): shadows v = 20 and v = 30, leaves v = 10 and v = 40
+            execute("DELETE FROM %s USING TIMESTAMP 2000 WHERE k = 1 AND c >= 2 AND c < 4");
+            flush();
+
+            compactAssertingPath(cursor);
+
+            assertEquals("the range tombstone must remove the shadowed index entries",
+                         java.util.Arrays.asList("0000000a", "00000028"),
+                         liveIndexedValues(getCurrentColumnFamilyStore()));
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+        }
+        assertPathsAgree();
+    }
+
+    /**
+     * A partition deletion newer than its indexed cells shadows them.  A large gc_grace keeps the
+     * partition tombstone non-purgeable, so each shadowed cell has a dead winner and the removal must
+     * fire.  Reads only LIVE index entries.
+     */
+    @Test
+    public void partitionDeletionRemovalClearsLiveEntries() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c)) WITH gc_grace_seconds = 864000");
+            createIndex("CREATE INDEX ON %s(v)");
+
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 10) USING TIMESTAMP 1000");
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 2, 11) USING TIMESTAMP 1000");
+            execute("INSERT INTO %s (k, c, v) VALUES (2, 1, 22) USING TIMESTAMP 1000");
+            flush();
+
+            execute("DELETE FROM %s USING TIMESTAMP 2000 WHERE k = 1"); // shadows k = 1's v = 10 and v = 11
+            flush();
+
+            compactAssertingPath(cursor);
+
+            assertEquals("the partition deletion must remove the shadowed partition's index entries",
+                         java.util.Arrays.asList("00000016"),
+                         liveIndexedValues(getCurrentColumnFamilyStore()));
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+        }
+        assertPathsAgree();
+    }
+
+    /**
+     * A static indexed column is deleted in one partition.  A large gc_grace keeps the static tombstone
+     * non-purgeable, so the static merge sees a dead winner and the removal must fire.  This exercises
+     * the separate static-row path (STATIC_CLUSTERING).  Reads only LIVE index entries.
+     */
+    @Test
+    public void staticColumnDeletionRemovalClearsLiveEntries() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int, c int, s int static, v int, PRIMARY KEY (k, c)) WITH gc_grace_seconds = 864000");
+            createIndex("CREATE INDEX ON %s(s)");
+
+            execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 100) USING TIMESTAMP 1000");
+            execute("INSERT INTO %s (k, s) VALUES (1, 7) USING TIMESTAMP 1000");
+            execute("INSERT INTO %s (k, c, v) VALUES (2, 1, 200) USING TIMESTAMP 1000");
+            execute("INSERT INTO %s (k, s) VALUES (2, 8) USING TIMESTAMP 1000");
+            flush();
+
+            execute("DELETE s FROM %s USING TIMESTAMP 2000 WHERE k = 1"); // shadows the static s = 7
+            flush();
+
+            compactAssertingPath(cursor);
+
+            assertEquals("the static column deletion must remove its index entry",
+                         java.util.Arrays.asList("00000008"),
+                         liveIndexedValues(getCurrentColumnFamilyStore()));
+            recordIndexState(cursor, indexEntries(getCurrentColumnFamilyStore()));
+        }
+        assertPathsAgree();
+    }
+
+    /**
+     * One row, two indexed columns: column a is overwritten with a new live value (no removal), column b
+     * is deleted (removal).  The per-row removal gate is a row-level OR across columns, so column b's dead
+     * winner must arm the transaction for the whole row.  This proves the gate does not drop b's removal,
+     * and does not spuriously remove a's live winner.  The stale a = 10 overwrite orphan is retained (it is
+     * filtered at read time, not removed at compaction), so column a keeps both values.
+     */
+    @Test
+    public void mixedRowOverwriteAndDeleteGatesCorrectly() throws Throwable
+    {
+        for (boolean cursor : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, b int) WITH gc_grace_seconds = 864000");
+            createIndex("CREATE INDEX ON %s(a)");
+            createIndex("CREATE INDEX ON %s(b)");
+
+            execute("INSERT INTO %s (k, a, b) VALUES (1, 10, 100) USING TIMESTAMP 1000");
+            flush();
+
+            execute("UPDATE %s USING TIMESTAMP 2000 SET a = 11 WHERE k = 1"); // live overwrite: no removal
+            execute("DELETE b FROM %s USING TIMESTAMP 2000 WHERE k = 1");      // delete: removal fires
+            flush();
+
+            compactAssertingPath(cursor);
+
+            assertEquals("the deleted column b must have no live index entry",
+                         java.util.Collections.emptyList(),
+                         liveIndexedValuesFor(getCurrentColumnFamilyStore(), "_b_idx"));
+            assertEquals("the live-overwrite column a keeps the new value and the un-removed orphan",
+                         java.util.Arrays.asList("0000000a", "0000000b"),
+                         liveIndexedValuesFor(getCurrentColumnFamilyStore(), "_a_idx"));
+            recordIndexState(cursor, allIndexEntries(getCurrentColumnFamilyStore()));
+        }
+        assertPathsAgree();
+    }
+
+    /**
      * Compacts a two-sstable table (one indexed cell shadowed by a delete) under {@code opType} on
      * both the iterator and cursor paths.  Asserts the two index CFSs match, and that the shadowed
      * entry was cleaned if and only if {@code expectCleaned}.
@@ -770,6 +902,41 @@ public class Cursor2iDifferentialTest extends CQLTester
     private List<String> liveIndexEntries(ColumnFamilyStore baseCfs)
     {
         return indexEntries(baseCfs.indexManager.listIndexes().iterator().next(), true);
+    }
+
+    /**
+     * The current table's single index reduced to the sorted indexed-value hex tokens of its live
+     * entries.  It drops the clustering half of each entry, so an assertion states only which indexed
+     * values still have a live posting.  This is the reader that observes a removal firing: a removed
+     * entry is tombstoned and does not appear.
+     */
+    private List<String> liveIndexedValues(ColumnFamilyStore baseCfs)
+    {
+        List<String> values = new ArrayList<>();
+        for (String entry : liveIndexEntries(baseCfs))
+            values.add(entry.substring(0, entry.indexOf('|')));
+        Collections.sort(values);
+        return values;
+    }
+
+    /**
+     * Like {@link #liveIndexedValues}, but for the base table's index whose name ends with the given
+     * suffix.  Used by the mixed-column scenario, where one table carries two indexes and each must be
+     * checked on its own.
+     */
+    private List<String> liveIndexedValuesFor(ColumnFamilyStore baseCfs, String indexNameSuffix)
+    {
+        Index index = null;
+        for (Index candidate : baseCfs.indexManager.listIndexes())
+            if (candidate.getIndexMetadata().name.endsWith(indexNameSuffix))
+                index = candidate;
+        if (index == null)
+            throw new AssertionError("no index with name ending " + indexNameSuffix);
+        List<String> values = new ArrayList<>();
+        for (String entry : indexEntries(index, true))
+            values.add(entry.substring(0, entry.indexOf('|')));
+        Collections.sort(values);
+        return values;
     }
 
     private List<String> indexEntries(Index index)
