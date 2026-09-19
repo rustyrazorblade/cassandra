@@ -661,6 +661,17 @@ public enum CassandraRelevantProperties
     TEST_COMPACTION_BURN_TARGET_ROWS("cassandra.test.compaction_burn_target_rows", "0"),
     TEST_COMPRESSION("cassandra.test.compression"),
     TEST_COMPRESSION_ALGO("cassandra.test.compression.algo", "lz4"),
+    /**
+     * Scale knobs for the legacy-2i cursor-compaction burn test (Cursor2iBurnDifferentialTest).
+     * D1 is the cursor-vs-iterator index-parity burn; D2 is the cursor-only soundness burn. Override
+     * the row counts down for a quick local smoke; the other knobs shape the mutation mix.
+     */
+    TEST_CURSOR2I_BURN_CK("cassandra.test.cursor2i.burn.ck", "10"),
+    TEST_CURSOR2I_BURN_D1_ROWS("cassandra.test.cursor2i.burn.d1.rows", "1000000"),
+    TEST_CURSOR2I_BURN_D2_ROWS("cassandra.test.cursor2i.burn.d2.rows", "8000000"),
+    TEST_CURSOR2I_BURN_ROUNDS("cassandra.test.cursor2i.burn.rounds", "20"),
+    TEST_CURSOR2I_BURN_SELECT_SAMPLE("cassandra.test.cursor2i.burn.select_sample", "32"),
+    TEST_CURSOR2I_BURN_VALUES("cassandra.test.cursor2i.burn.values", "1000"),
     TEST_DEBUG_REF_COUNT("cassandra.debugrefcount"),
     TEST_DEBUG_REF_EVENTS("cassandra.debug.refevents"),
     /**
