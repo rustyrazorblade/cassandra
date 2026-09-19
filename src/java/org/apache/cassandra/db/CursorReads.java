@@ -2693,6 +2693,14 @@ public final class CursorReads
         private ClusteringPrefix<?> reverseClustering;
         private RangeTombstoneMarker reverseMarker;
 
+        // Names-read two-pointer scratch (CASSANDRA-20428): one buffer and one descriptor reused for
+        // every requested name in a leg.  The name pointer only moves forward, so each name is encoded
+        // once, but into this single buffer and descriptor rather than a fresh set per name.  Lazily
+        // created on the first names read; reset at each materializeLoop entry.
+        private DataOutputBuffer nameScratch;
+        private QueryClusteringDescriptor reusableName;
+        private int encodedNameIdx;
+
         PartitionMaterializer(SSTableCursorReader cursor, SSTableReader sstable, TableMetadata metadata, DecoratedKey key, ColumnFilter columnFilter, ValueTransfer transfer)
         {
             this.cursor = cursor;
@@ -2848,23 +2856,33 @@ public final class CursorReads
             List<Unfiltered> unfiltereds = new ArrayList<>();
             long materializedCount = 0;
 
-            // Names read: pre-encode the requested point names and the group's slice-end stop once, so
-            // each disk row is placed by an allocation-free wire-clustering compare (the merge path's
-            // idiom, see CursorReadMerger) instead of decoding a clustering for every gap row.  A
-            // clustering is decoded ONLY for a row that matches a requested name.  The point slices are
-            // forward, sorted and non-overlapping (a names filter's getSlices), and the disk rows are
-            // forward, so one ascending pointer merges them.  An ordinary slice read (retainFilter ==
-            // null) keeps decoding every row, which it must, since it emits them all.
-            ClusteringDescriptor[] names = null;
+            // Names read: place each disk row by an allocation-free wire-clustering compare (the merge
+            // path's idiom, see CursorReadMerger) against the requested point names, instead of decoding
+            // a clustering for every gap row.  A clustering is decoded ONLY for a row that matches a
+            // requested name.  The point slices are forward, sorted and non-overlapping (a names filter's
+            // getSlices), and the disk rows are forward, so one ascending pointer merges them.  The
+            // pointer never moves back, so each name is encoded lazily into a single reused buffer and
+            // descriptor (see nameAt) rather than allocating one per name up front.  An ordinary slice
+            // read (retainFilter == null) keeps decoding every row, which it must, since it emits them all.
+            final boolean namesRead = retainFilter != null;
             ClusteringDescriptor namesEndStop = null;
             int nameIdx = 0;
-            if (retainFilter != null)
+            if (namesRead)
             {
-                names = new ClusteringDescriptor[retainFilter.size()];
-                for (int s = 0; s < names.length; s++)
-                    names[s] = pointNameDescriptor(retainFilter.get(s).start());
+                if (nameScratch == null)
+                    nameScratch = new DataOutputBuffer(64);
+                AbstractType<?>[] types = uDesc.clusteringTypes();
+                if (reusableName == null)
+                    reusableName = new QueryClusteringDescriptor(types);
+                encodedNameIdx = -1;
                 if (endBound != null)
-                    namesEndStop = boundDescriptor(endBound);
+                {
+                    // the end-stop is compared on every row, so it keeps its own descriptor (its bytes are
+                    // copied in, so the scratch is then free for the names); it keeps the bound's own kind
+                    QueryClusteringDescriptor endStop = new QueryClusteringDescriptor(types);
+                    encodeQueryBound(endStop, endBound, endBound.kind());
+                    namesEndStop = endStop;
+                }
             }
 
             readLoop:
@@ -2875,19 +2893,20 @@ public final class CursorReads
                     case ROW_START:
                     {
                         state = cursor.readRowHeader(uDesc);
-                        if (names != null)
+                        if (namesRead)
                         {
+                            int nameCount = retainFilter.size();
                             // end-stop: at or past the group's slice end, nothing further can be
                             // emitted, so stop before decoding or materializing this row
                             if (namesEndStop != null && ClusteringComparator.compare(uDesc, namesEndStop) >= 0)
                                 break readLoop;
                             // advance the name pointer past every requested name this row has already
                             // gone by; an absent name (no on-disk row equals it) is skipped here
-                            while (nameIdx < names.length && ClusteringComparator.compare(uDesc, names[nameIdx]) > 0)
+                            while (nameIdx < nameCount && ClusteringComparator.compare(uDesc, nameAt(retainFilter, nameIdx)) > 0)
                                 nameIdx++;
-                            if (nameIdx == names.length)
+                            if (nameIdx == nameCount)
                                 break readLoop;
-                            int nameCmp = ClusteringComparator.compare(uDesc, names[nameIdx]);
+                            int nameCmp = ClusteringComparator.compare(uDesc, nameAt(retainFilter, nameIdx));
                             if (nameCmp < 0)
                             {
                                 // gap row inside the covering span: never emitted, so skip its body on
@@ -3124,55 +3143,54 @@ public final class CursorReads
         }
 
         /**
-         * Encodes a requested point name (a point slice's start bound) as a query-side
-         * {@link ClusteringDescriptor} for the names read's two-pointer compare.  The kind is
+         * Ensures {@link #reusableName} holds the point name at {@code idx} in the filter, encoded as a
+         * query-side {@link ClusteringDescriptor} for the names read's two-pointer compare.  The kind is
          * {@link ClusteringPrefix.Kind#CLUSTERING} so that
-         * {@link ClusteringComparator#compare(ClusteringDescriptor, ClusteringDescriptor)} against a
-         * disk row descriptor (also a CLUSTERING kind) returns 0 only for exact value equality; a
-         * point slice's start and end share the same values, so the start alone identifies the name.
+         * {@link ClusteringComparator#compare(ClusteringDescriptor, ClusteringDescriptor)} against a disk
+         * row descriptor (also a CLUSTERING kind) returns 0 only for exact value equality; a point slice's
+         * start and end share the same values, so the start alone identifies the name.  The name pointer
+         * only moves forward, so this re-encodes only when it advances to a new name; one buffer and one
+         * descriptor serve the whole leg.
          */
-        private ClusteringDescriptor pointNameDescriptor(ClusteringBound<?> pointStart) throws IOException
+        private ClusteringDescriptor nameAt(Slices filter, int idx) throws IOException
         {
-            return queryClusteringDescriptor(pointStart, ClusteringPrefix.Kind.CLUSTERING);
-        }
-
-        /**
-         * Encodes the group's slice-end bound as a query-side {@link ClusteringDescriptor} for the
-         * end-stop compare.  The bound keeps its own kind, so the comparator reproduces the current
-         * {@code metadata.comparator.compare(clustering, endBound) >= 0} end-stop exactly: an
-         * inclusive end sorts after an equal-valued row (row emitted), an exclusive end before it.
-         */
-        private ClusteringDescriptor boundDescriptor(ClusteringBound<?> endBound) throws IOException
-        {
-            return queryClusteringDescriptor(endBound, endBound.kind());
-        }
-
-        /**
-         * Serializes a query-side bound's values into the same wire form the data file stores
-         * ({@code serializeValuesWithoutSize}, the form {@code readUnfilteredClustering} loads into
-         * every row descriptor), then wraps them in a comparison-only descriptor under the given
-         * kind.  This is the read analog of {@code CursorReadMerger.sliceBoundDescriptor}.
-         */
-        private ClusteringDescriptor queryClusteringDescriptor(ClusteringBound<?> bound, ClusteringPrefix.Kind kind) throws IOException
-        {
-            AbstractType<?>[] types = uDesc.clusteringTypes();
-            try (DataOutputBuffer out = new DataOutputBuffer(64))
+            if (encodedNameIdx != idx)
             {
-                ClusteringPrefix.serializer.serializeValuesWithoutSize(bound, out, MessagingService.current_version,
-                                                                       Arrays.asList(types));
-                return new QueryClusteringDescriptor(types, kind, bound.size(), out.getData(), out.getLength());
+                encodeQueryBound(reusableName, filter.get(idx).start(), ClusteringPrefix.Kind.CLUSTERING);
+                encodedNameIdx = idx;
             }
+            return reusableName;
+        }
+
+        /**
+         * Serializes a query-side bound's values into the reused scratch buffer, in the same wire form the
+         * data file stores ({@code serializeValuesWithoutSize}, the form {@code readUnfilteredClustering}
+         * loads into every row descriptor), then copies them into {@code desc} under the given kind.  This
+         * is the read analog of {@code CursorReadMerger.sliceBoundDescriptor}.  {@code overwrite} copies the
+         * bytes into the descriptor's own array, so the scratch is free to be cleared for the next name.
+         * The end-stop keeps the bound's own kind, so the comparator reproduces the current
+         * {@code metadata.comparator.compare(clustering, endBound) >= 0} end-stop exactly.
+         */
+        private void encodeQueryBound(QueryClusteringDescriptor desc, ClusteringBound<?> bound, ClusteringPrefix.Kind kind) throws IOException
+        {
+            nameScratch.clear();
+            ClusteringPrefix.serializer.serializeValuesWithoutSize(bound, nameScratch, MessagingService.current_version, clusteringTypes);
+            desc.set(kind, bound.size(), nameScratch.getData(), nameScratch.getLength());
         }
 
         /** A {@link ClusteringDescriptor} loaded from a query-side bound instead of from the data
          *  file — comparison-only (never handed to any cursor), the read analog of
-         *  {@code CursorReadMerger.SliceBoundDescriptor}. */
+         *  {@code CursorReadMerger.SliceBoundDescriptor}.  Re-encodable via {@link #set} so one instance
+         *  serves every requested name in a leg. */
         private static final class QueryClusteringDescriptor extends ClusteringDescriptor
         {
-            QueryClusteringDescriptor(AbstractType<?>[] types, ClusteringPrefix.Kind kind, int columnsBound,
-                                      byte[] serializedValues, int length)
+            QueryClusteringDescriptor(AbstractType<?>[] types)
             {
                 super(types);
+            }
+
+            void set(ClusteringPrefix.Kind kind, int columnsBound, byte[] serializedValues, int length)
+            {
                 clusteringKind(kind);
                 clusteringColumnsBound = columnsBound;
                 overwrite(serializedValues, length);
