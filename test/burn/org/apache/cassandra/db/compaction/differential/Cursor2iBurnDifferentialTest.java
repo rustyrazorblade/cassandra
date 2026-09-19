@@ -22,7 +22,9 @@ import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -89,6 +91,10 @@ import static org.junit.Assert.assertTrue;
  *       -Dtest.jvm.args="-Dcassandra.test.cursor2i.burn.d1.rows=5000
  *                        -Dcassandra.test.cursor2i.burn.d2.rows=5000"
  * </pre>
+ *
+ * <p>For the read-path allocation A/Bs, add {@code -XX:-UseTLAB} to {@code -Dtest.jvm.args}.  The
+ * per-thread allocation counters round to whole TLAB chunks while TLABs are on, which quantizes the
+ * per-sweep deltas; disabling TLABs removes that quantization and tightens the measurement.
  *
  * <h2>Why the two deliverables use different oracles</h2>
  *
@@ -292,7 +298,7 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
     public void readPathAllocationAB() throws Throwable
     {
         long rows = D1_ROWS;
-        int warmup = 3;
+        int warmup = 30;
         int measured = 10;
         logger.info("read-path alloc A/B: rows={} warmup={} measured={} sweeps (each sweep = {} sampled SELECTs)",
                     rows, warmup, measured, Math.min(SELECT_SAMPLE, DISTINCT_VALUES));
@@ -305,28 +311,19 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
         boolean readsWere = DatabaseDescriptor.cursorReadsEnabled();
         try
         {
-            // warm both paths so JIT state is not charged to the measured window
-            for (boolean cursor : new boolean[]{ false, true })
-            {
-                DatabaseDescriptor.setCursorReadsEnabled(cursor);
-                for (int i = 0; i < warmup; i++)
-                    drainSampledSelects(cfs);
-            }
-
             long rowsPerSweep = drainSampledSelects(cfs); // also confirms the workload returns rows
-            long iteratorBytes = measureSweepAllocation(cfs, false, measured);
-            long cursorBytes = measureSweepAllocation(cfs, true, measured);
+            AbResult ab = measureAb(() -> drainSampledSelects(cfs), warmup, measured);
 
-            long delta = cursorBytes - iteratorBytes;
-            double pct = iteratorBytes == 0 ? 0.0 : (100.0 * delta / iteratorBytes);
+            double pct = ab.iteratorFloor == 0 ? 0.0 : (100.0 * ab.pairedDeltaMedian / ab.iteratorFloor);
             logger.info("READ-PATH ALLOC A/B RESULT (rows={}, sstables={}, rowsPerSweep={}):", rows,
                         cfs.getLiveSSTables().size(), rowsPerSweep);
-            logger.info("  iterator names read: {} B/sweep ({} B/row)", iteratorBytes,
-                        rowsPerSweep == 0 ? 0 : iteratorBytes / rowsPerSweep);
-            logger.info("  cursor   names read: {} B/sweep ({} B/row)", cursorBytes,
-                        rowsPerSweep == 0 ? 0 : cursorBytes / rowsPerSweep);
-            logger.info("  delta (cursor - iterator): {} B/sweep ({}{}%)", delta, delta >= 0 ? "+" : "",
-                        String.format("%.2f", pct));
+            logger.info("  iterator names read (floor): {} B/sweep ({} B/row)", ab.iteratorFloor,
+                        rowsPerSweep == 0 ? 0 : ab.iteratorFloor / rowsPerSweep);
+            logger.info("  cursor   names read (floor): {} B/sweep ({} B/row)", ab.cursorFloor,
+                        rowsPerSweep == 0 ? 0 : ab.cursorFloor / rowsPerSweep);
+            logger.info("  delta (cursor - iterator, paired median): {} B/sweep ({}{}%)",
+                        ab.pairedDeltaMedian, ab.pairedDeltaMedian >= 0 ? "+" : "", String.format("%.2f", pct));
+            logger.info("  delta (floors): {} B/sweep", ab.cursorFloor - ab.iteratorFloor);
         }
         finally
         {
@@ -350,7 +347,7 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
         int clusteringsPerPartition = 500;
         int matchStride = 5; // every 5th clustering matches; the other 4 are gap rows
         long target = 7L;
-        int warmup = 3;
+        int warmup = 30;
         int measured = 10;
 
         createIndexedTable();
@@ -362,28 +359,20 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
         boolean readsWere = DatabaseDescriptor.cursorReadsEnabled();
         try
         {
-            for (boolean cursor : new boolean[]{ false, true })
-            {
-                DatabaseDescriptor.setCursorReadsEnabled(cursor);
-                for (int i = 0; i < warmup; i++)
-                    drainScattered(cfs, target);
-            }
-
             long rowsPerSweep = drainScattered(cfs, target);
             assertTrue("scattered scenario returned no rows", rowsPerSweep > 0);
-            long iteratorBytes = measureScatteredAllocation(cfs, false, target, measured);
-            long cursorBytes = measureScatteredAllocation(cfs, true, target, measured);
+            AbResult ab = measureAb(() -> drainScattered(cfs, target), warmup, measured);
 
-            long delta = cursorBytes - iteratorBytes;
-            double pct = iteratorBytes == 0 ? 0.0 : (100.0 * delta / iteratorBytes);
+            double pct = ab.iteratorFloor == 0 ? 0.0 : (100.0 * ab.pairedDeltaMedian / ab.iteratorFloor);
             logger.info("SCATTERED-NAMES ALLOC A/B RESULT (partitions={}, ck/partition={}, matchStride={}, rowsPerSweep={}):",
                         partitions, clusteringsPerPartition, matchStride, rowsPerSweep);
-            logger.info("  iterator names read: {} B/sweep ({} B/row)", iteratorBytes,
-                        rowsPerSweep == 0 ? 0 : iteratorBytes / rowsPerSweep);
-            logger.info("  cursor   names read: {} B/sweep ({} B/row)", cursorBytes,
-                        rowsPerSweep == 0 ? 0 : cursorBytes / rowsPerSweep);
-            logger.info("  delta (cursor - iterator): {} B/sweep ({}{}%)", delta, delta >= 0 ? "+" : "",
-                        String.format("%.2f", pct));
+            logger.info("  iterator names read (floor): {} B/sweep ({} B/row)", ab.iteratorFloor,
+                        rowsPerSweep == 0 ? 0 : ab.iteratorFloor / rowsPerSweep);
+            logger.info("  cursor   names read (floor): {} B/sweep ({} B/row)", ab.cursorFloor,
+                        rowsPerSweep == 0 ? 0 : ab.cursorFloor / rowsPerSweep);
+            logger.info("  delta (cursor - iterator, paired median): {} B/sweep ({}{}%)",
+                        ab.pairedDeltaMedian, ab.pairedDeltaMedian >= 0 ? "+" : "", String.format("%.2f", pct));
+            logger.info("  delta (floors): {} B/sweep", ab.cursorFloor - ab.iteratorFloor);
         }
         finally
         {
@@ -405,7 +394,7 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
         int clusteringsPerPartition = 5000;
         int matchStride = 2500; // 2 matches per partition, ~2499 gap rows between them
         long target = 7L;
-        int warmup = 3;
+        int warmup = 30;
         int measured = 10;
 
         createIndexedTable();
@@ -417,28 +406,20 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
         boolean readsWere = DatabaseDescriptor.cursorReadsEnabled();
         try
         {
-            for (boolean cursor : new boolean[]{ false, true })
-            {
-                DatabaseDescriptor.setCursorReadsEnabled(cursor);
-                for (int i = 0; i < warmup; i++)
-                    drainScattered(cfs, target);
-            }
-
             long rowsPerSweep = drainScattered(cfs, target);
             assertTrue("large-span scenario returned no rows", rowsPerSweep > 0);
-            long iteratorBytes = measureScatteredAllocation(cfs, false, target, measured);
-            long cursorBytes = measureScatteredAllocation(cfs, true, target, measured);
+            AbResult ab = measureAb(() -> drainScattered(cfs, target), warmup, measured);
 
-            long delta = cursorBytes - iteratorBytes;
-            double pct = iteratorBytes == 0 ? 0.0 : (100.0 * delta / iteratorBytes);
+            double pct = ab.iteratorFloor == 0 ? 0.0 : (100.0 * ab.pairedDeltaMedian / ab.iteratorFloor);
             logger.info("LARGE-SPAN ALLOC A/B RESULT (partitions={}, ck/partition={}, matchStride={}, rowsPerSweep={}):",
                         partitions, clusteringsPerPartition, matchStride, rowsPerSweep);
-            logger.info("  iterator names read: {} B/sweep ({} B/row)", iteratorBytes,
-                        rowsPerSweep == 0 ? 0 : iteratorBytes / rowsPerSweep);
-            logger.info("  cursor   names read: {} B/sweep ({} B/row)", cursorBytes,
-                        rowsPerSweep == 0 ? 0 : cursorBytes / rowsPerSweep);
-            logger.info("  delta (cursor - iterator): {} B/sweep ({}{}%)", delta, delta >= 0 ? "+" : "",
-                        String.format("%.2f", pct));
+            logger.info("  iterator names read (floor): {} B/sweep ({} B/row)", ab.iteratorFloor,
+                        rowsPerSweep == 0 ? 0 : ab.iteratorFloor / rowsPerSweep);
+            logger.info("  cursor   names read (floor): {} B/sweep ({} B/row)", ab.cursorFloor,
+                        rowsPerSweep == 0 ? 0 : ab.cursorFloor / rowsPerSweep);
+            logger.info("  delta (cursor - iterator, paired median): {} B/sweep ({}{}%)",
+                        ab.pairedDeltaMedian, ab.pairedDeltaMedian >= 0 ? "+" : "", String.format("%.2f", pct));
+            logger.info("  delta (floors): {} B/sweep", ab.cursorFloor - ab.iteratorFloor);
         }
         finally
         {
@@ -464,7 +445,7 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
         int clusteringsPerPartition = MATCH_CK;
         int matchStride = MATCH_STRIDE;
         long target = 7L;
-        int warmup = 3;
+        int warmup = 30;
         int measured = 10;
 
         createIndexedTable();
@@ -477,28 +458,20 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
         boolean readsWere = DatabaseDescriptor.cursorReadsEnabled();
         try
         {
-            for (boolean cursor : new boolean[]{ false, true })
-            {
-                DatabaseDescriptor.setCursorReadsEnabled(cursor);
-                for (int i = 0; i < warmup; i++)
-                    drainScattered(cfs, target);
-            }
-
             long rowsPerSweep = drainScattered(cfs, target);
             assertTrue("1M/100k scenario returned no rows", rowsPerSweep > 0);
-            long iteratorBytes = measureScatteredAllocation(cfs, false, target, measured);
-            long cursorBytes = measureScatteredAllocation(cfs, true, target, measured);
+            AbResult ab = measureAb(() -> drainScattered(cfs, target), warmup, measured);
 
-            long delta = cursorBytes - iteratorBytes;
-            double pct = iteratorBytes == 0 ? 0.0 : (100.0 * delta / iteratorBytes);
+            double pct = ab.iteratorFloor == 0 ? 0.0 : (100.0 * ab.pairedDeltaMedian / ab.iteratorFloor);
             logger.info("1M/100k ALLOC A/B RESULT (rows={}, sstables={}, matchStride={}, rowsPerSweep={}):",
                         written, cfs.getLiveSSTables().size(), matchStride, rowsPerSweep);
-            logger.info("  iterator names read: {} B/sweep ({} B/row)", iteratorBytes,
-                        rowsPerSweep == 0 ? 0 : iteratorBytes / rowsPerSweep);
-            logger.info("  cursor   names read: {} B/sweep ({} B/row)", cursorBytes,
-                        rowsPerSweep == 0 ? 0 : cursorBytes / rowsPerSweep);
-            logger.info("  delta (cursor - iterator): {} B/sweep ({}{}%)", delta, delta >= 0 ? "+" : "",
-                        String.format("%.2f", pct));
+            logger.info("  iterator names read (floor): {} B/sweep ({} B/row)", ab.iteratorFloor,
+                        rowsPerSweep == 0 ? 0 : ab.iteratorFloor / rowsPerSweep);
+            logger.info("  cursor   names read (floor): {} B/sweep ({} B/row)", ab.cursorFloor,
+                        rowsPerSweep == 0 ? 0 : ab.cursorFloor / rowsPerSweep);
+            logger.info("  delta (cursor - iterator, paired median): {} B/sweep ({}{}%)",
+                        ab.pairedDeltaMedian, ab.pairedDeltaMedian >= 0 ? "+" : "", String.format("%.2f", pct));
+            logger.info("  delta (floors): {} B/sweep", ab.cursorFloor - ab.iteratorFloor);
 
             profileReadWindow(cfs, target, rowsPerSweep);
         }
@@ -614,16 +587,119 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
         return rowCount;
     }
 
-    /** Mean bytes allocated per {@code WHERE v = target} sweep on the given read path. */
-    private long measureScatteredAllocation(ColumnFamilyStore cfs, boolean cursor, long target, int sweeps) throws Throwable
+    /**
+     * Runs one A/B measurement, interleaving the two read paths so background allocation cancels.
+     *
+     * <p>The old harness measured one before/after window spanning all sweeps of an arm, then the
+     * other arm.  Two artefacts polluted the cursor arm and drowned a small read-path change:
+     * background threads (compaction, gossip, the log follower) allocating inside the window, and
+     * TLAB quantization.  This isolates the read three ways:
+     *
+     * <ul>
+     *   <li>Per sweep, not per window: snapshot the per-thread counters around EACH single sweep, so
+     *       a background burst in one sweep does not smear across the arm.  Allocation has a hard
+     *       floor (the real read work); background threads only ADD, so each arm's representative
+     *       value is the MIN per-sweep delta.</li>
+     *   <li>Interleaved: measure one iterator sweep and one cursor sweep back-to-back per round, so
+     *       the correlated background between adjacent sweeps cancels in the per-round paired delta;
+     *       the reported delta is the MEDIAN paired delta.</li>
+     *   <li>Thread intersection: count only threads present in BOTH snapshots of a sweep, so a pool
+     *       thread that spawns or dies mid-sweep does not add or subtract a whole thread's counter.</li>
+     * </ul>
+     */
+    private AbResult measureAb(ThrowingLongSupplier sweep, int warmup, int measured) throws Throwable
+    {
+        // warm both arms interleaved so JIT state is not charged to the measured window
+        for (int i = 0; i < warmup; i++)
+        {
+            measureOneSweep(sweep, false);
+            measureOneSweep(sweep, true);
+        }
+        System.gc();
+
+        long[] iterator = new long[measured];
+        long[] cursor = new long[measured];
+        long[] paired = new long[measured];
+        for (int r = 0; r < measured; r++)
+        {
+            iterator[r] = measureOneSweep(sweep, false);
+            cursor[r] = measureOneSweep(sweep, true);
+            paired[r] = cursor[r] - iterator[r];
+        }
+        return new AbResult(min(iterator), min(cursor), median(paired));
+    }
+
+    /** Bytes allocated by a single sweep on the given read path, counting only threads present in
+     *  both the before and after per-thread snapshots. */
+    private long measureOneSweep(ThrowingLongSupplier sweep, boolean cursor) throws Throwable
     {
         DatabaseDescriptor.setCursorReadsEnabled(cursor);
-        System.gc();
-        long before = totalAllocatedBytes();
-        for (int i = 0; i < sweeps; i++)
-            drainScattered(cfs, target);
-        long after = totalAllocatedBytes();
-        return (after - before) / sweeps;
+        Map<Long, Long> before = perThreadAllocated();
+        sweep.getAsLong();
+        Map<Long, Long> after = perThreadAllocated();
+        long sum = 0;
+        for (Map.Entry<Long, Long> e : after.entrySet())
+        {
+            Long was = before.get(e.getKey());
+            if (was != null)
+                sum += Math.max(0L, e.getValue() - was);
+        }
+        return sum;
+    }
+
+    /** Snapshot of every live thread's allocated-bytes counter, keyed by thread id. */
+    private static Map<Long, Long> perThreadAllocated()
+    {
+        com.sun.management.ThreadMXBean threads =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        long[] ids = threads.getAllThreadIds();
+        Map<Long, Long> snapshot = new HashMap<>(ids.length * 2);
+        for (long id : ids)
+        {
+            long bytes = threads.getThreadAllocatedBytes(id);
+            if (bytes >= 0)
+                snapshot.put(id, bytes);
+        }
+        return snapshot;
+    }
+
+    private static long min(long[] xs)
+    {
+        long m = Long.MAX_VALUE;
+        for (long x : xs)
+            m = Math.min(m, x);
+        return m;
+    }
+
+    private static long median(long[] xs)
+    {
+        long[] sorted = xs.clone();
+        Arrays.sort(sorted);
+        int n = sorted.length;
+        if (n == 0)
+            return 0;
+        return n % 2 == 1 ? sorted[n / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+    }
+
+    /** Result of an A/B: each arm's per-sweep floor and the median interleaved paired delta. */
+    private static final class AbResult
+    {
+        final long iteratorFloor;
+        final long cursorFloor;
+        final long pairedDeltaMedian;
+
+        AbResult(long iteratorFloor, long cursorFloor, long pairedDeltaMedian)
+        {
+            this.iteratorFloor = iteratorFloor;
+            this.cursorFloor = cursorFloor;
+            this.pairedDeltaMedian = pairedDeltaMedian;
+        }
+    }
+
+    @FunctionalInterface
+    private interface ThrowingLongSupplier
+    {
+        long getAsLong() throws Throwable;
     }
 
     /** Runs one sampled-SELECT sweep and returns the total number of rows returned. */
@@ -637,33 +713,6 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
                 rowCount++;
             }
         return rowCount;
-    }
-
-    /** Mean bytes allocated per sampled-SELECT sweep on the given read path, summed across all threads. */
-    private long measureSweepAllocation(ColumnFamilyStore cfs, boolean cursor, int sweeps) throws Throwable
-    {
-        DatabaseDescriptor.setCursorReadsEnabled(cursor);
-        System.gc();
-        long before = totalAllocatedBytes();
-        for (int i = 0; i < sweeps; i++)
-            drainSampledSelects(cfs);
-        long after = totalAllocatedBytes();
-        return (after - before) / sweeps;
-    }
-
-    /** Bytes allocated across every live thread, via the JVM's per-thread allocation counters. */
-    private static long totalAllocatedBytes()
-    {
-        com.sun.management.ThreadMXBean threads =
-            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
-        long sum = 0;
-        for (long id : threads.getAllThreadIds())
-        {
-            long bytes = threads.getThreadAllocatedBytes(id);
-            if (bytes > 0)
-                sum += bytes;
-        }
-        return sum;
     }
 
     // ---- fixture ------------------------------------------------------------------------------
