@@ -2853,7 +2853,11 @@ public final class CursorReads
                                                       ClusteringBound<?> endBound, Slices retainFilter,
                                                       DeletionTime openMarkerAtStart) throws IOException
         {
-            List<Unfiltered> unfiltereds = new ArrayList<>();
+            // A names read emits at most one row per requested point slice, so presize the list to the
+            // group's slice count; range-tombstone boundary markers can push a little past it, which the
+            // list absorbs.  A slice read has no cheap up-front row count, so it keeps the default size.
+            List<Unfiltered> unfiltereds = retainFilter != null ? new ArrayList<>(retainFilter.size())
+                                                                : new ArrayList<>();
             long materializedCount = 0;
 
             // Names read: place each disk row by an allocation-free wire-clustering compare (the merge
