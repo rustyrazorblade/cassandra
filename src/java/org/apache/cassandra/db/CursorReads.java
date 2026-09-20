@@ -2887,9 +2887,11 @@ public final class CursorReads
                 {
                     case ROW_START:
                     {
-                        state = cursor.readRowHeader(uDesc);
                         if (namesRead)
                         {
+                            // Read only the clustering and body size, so a gap row never decodes its
+                            // liveness or columns.  The wire clustering is enough to compare here.
+                            state = cursor.readRowClustering(uDesc);
                             int nameCount = retainFilter.size();
                             // The two-pointer merge stops when every requested name in this group is
                             // consumed (the nameIdx == nameCount break below).  For point slices that is
@@ -2908,16 +2910,13 @@ public final class CursorReads
                             if (nameCmp < 0)
                             {
                                 // gap row inside the covering span: never emitted, so skip its body on
-                                // disk rather than decode and discard it.  readRowHeader leaves the
-                                // cursor in a cell state when the row has present columns, or already at
-                                // the next unfiltered (UNFILTERED_END) when it has none; the latter
-                                // needs no skip.
-                                if (isState(state, CELL_HEADER_START | CELL_VALUE_START | CELL_END))
-                                    state = cursor.skipRowCells(uDesc.dataStart(), uDesc.size(), false);
+                                // disk rather than decode and discard it.
+                                state = cursor.skipRowFromClustering(false);
                                 break;
                             }
-                            // nameCmp == 0: this row is a requested name.  Decode its clustering once
-                            // and materialize it, then advance past the consumed name.
+                            // nameCmp == 0: this row is a requested name.  Read the rest of the row,
+                            // decode its clustering, and materialize it, then advance past the name.
+                            state = cursor.finishRowHeader(uDesc);
                             Clustering<?> matched = (Clustering<?>) toClusteringPrefix();
                             rowBuilder.newRow(matched);
                             state = materializeRowContents(state);
@@ -2929,6 +2928,7 @@ public final class CursorReads
                             nameIdx++;
                             break;
                         }
+                        state = cursor.readRowHeader(uDesc);
                         Clustering<?> clustering = (Clustering<?>) toClusteringPrefix();
                         // end-stop: at or past the slice end, nothing further can be emitted, so
                         // stop before materializing this row's cells

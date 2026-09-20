@@ -61,6 +61,7 @@ import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.CELL_VAL
 import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.DONE;
 import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.PARTITION_END;
 import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.PARTITION_START;
+import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.ROW_CLUSTERING_START;
 import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.ROW_START;
 import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.SEEK;
 import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.STATIC_ROW_START;
@@ -94,6 +95,11 @@ public class SSTableCursorReader implements AutoCloseable
         int DONE = 1 << 9;
         /** {@link #seekUnfiltered} has positioned the reader but not yet resolved the flags */
         int SEEK = 1 << 10;
+        /** a row's clustering and body size are read, but its liveness and columns are not.
+         *  Reached by {@link SSTableCursorReader#readRowClustering}; the names read compares the
+         *  clustering here, then calls {@link SSTableCursorReader#finishRowHeader} for a match or
+         *  {@link SSTableCursorReader#skipRowFromClustering} for a gap row. */
+        int ROW_CLUSTERING_START = 1 << 11;
 
         static boolean isState(int state, int mask) {
             return (state & mask) != 0;
@@ -999,6 +1005,78 @@ public class SSTableCursorReader implements AutoCloseable
             }
         }
         catch (Exception e)
+        {
+            return corruptSSTable(e);
+        }
+    }
+
+    /**
+     * Reads only a row's clustering and body size, leaving the liveness and columns unread. The
+     * names read calls this so it can compare the clustering before it decides whether the row is
+     * worth decoding. On a match, call {@link #finishRowHeader}; on a gap row, call
+     * {@link #skipRowFromClustering}.
+     */
+    public int readRowClustering(UnfilteredDescriptor unfilteredDescriptor)
+    {
+        if (state != State.ROW_START) throw new IllegalStateException();
+        if (!UnfilteredSerializer.isRow(basicUnfilteredFlags)) throw new IllegalStateException();
+        try
+        {
+            unfilteredDescriptor.loadRowClustering(dataReader, serializationHeader, basicUnfilteredFlags, extendedFlags);
+            unfilteredEnd = unfilteredDescriptor.dataStart() + unfilteredDescriptor.size();
+            return state = ROW_CLUSTERING_START;
+        }
+        catch (Exception e)
+        {
+            return corruptSSTable(e);
+        }
+    }
+
+    /**
+     * Reads the rest of a row's header (liveness and columns) after {@link #readRowClustering}, then
+     * sets up the cell walk exactly as {@link #readRowHeader} does.
+     */
+    public int finishRowHeader(UnfilteredDescriptor unfilteredDescriptor)
+    {
+        if (state != ROW_CLUSTERING_START) throw new IllegalStateException();
+        try
+        {
+            unfilteredDescriptor.loadRowRemainder(dataReader, serializationHeader, deserializationHelper, basicUnfilteredFlags);
+            unfilteredCellsStart = dataReader.getPosition();
+
+            rowCellCursor.init(unfilteredDescriptor.rowColumns(), unfilteredDescriptor.missingColumnsMask(),
+                               unfilteredDescriptor.presentColumnsWords(),
+                               unfilteredDescriptor.hasComplexDeletion(),
+                               unfilteredDescriptor.livenessInfo());
+            cellCursor = rowCellCursor;
+            if (!rowCellCursor.hasNext())
+            {
+                return checkNextFlagsAfterStaticRowOrUnfilteredStart(false);
+            }
+            else
+            {
+                return state = State.CELL_HEADER_START;
+            }
+        }
+        catch (Exception e)
+        {
+            return corruptSSTable(e);
+        }
+    }
+
+    /**
+     * Skips a gap row's body after {@link #readRowClustering}. The clustering was compared and did
+     * not match a requested name, so seek past the body without reading its liveness or columns.
+     */
+    public int skipRowFromClustering(boolean autoContinue)
+    {
+        if (state != ROW_CLUSTERING_START) throw new IllegalStateException();
+        try
+        {
+            dataReader.seek(unfilteredEnd);
+            return checkNextFlagsAfterStaticRowOrUnfilteredStart(autoContinue);
+        }
+        catch (IOException e)
         {
             return corruptSSTable(e);
         }

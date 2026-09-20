@@ -118,6 +118,20 @@ public class UnfilteredDescriptor extends ClusteringDescriptor
                  DeserializationHelper deserializationHelper,
                  int flags,
                  int extendedFlags) throws IOException {
+        loadRowClustering(dataReader, serializationHeader, flags, extendedFlags);
+        loadRowRemainder(dataReader, serializationHeader, deserializationHelper, flags);
+    }
+
+    /**
+     * Reads the front of a row: the clustering and the body size. Stops right after the size vint,
+     * before the liveness and columns. A names read compares the clustering here and then either
+     * skips the body of a gap row or calls {@link #loadRowRemainder} for a matched row, so a gap row
+     * never decodes its liveness or columns.
+     */
+    void loadRowClustering(RandomAccessReader dataReader,
+                           SerializationHeader serializationHeader,
+                           int flags,
+                           int extendedFlags) throws IOException {
         // The unfiltered starts at its flags byte, which the reader has already consumed.
         // A non-static row adds an extended-flags byte only for a shadowable deletion.
         position = dataReader.getPosition() - (UnfilteredSerializer.isExtended(flags) ? 2 : 1);
@@ -128,7 +142,7 @@ public class UnfilteredDescriptor extends ClusteringDescriptor
 
         rowColumns = serializationHeader.columns(false);
 
-        loadCommonRowFields(dataReader, serializationHeader, deserializationHelper, flags);
+        readBodySize(dataReader);
     }
 
     void loadStaticRow(RandomAccessReader dataReader,
@@ -144,17 +158,26 @@ public class UnfilteredDescriptor extends ClusteringDescriptor
         loadClustering(dataReader, STATIC_CLUSTERING_KIND, 0);
         rowColumns = serializationHeader.columns(true);
 
-        loadCommonRowFields(dataReader, serializationHeader, deserializationHelper, flags);
+        readBodySize(dataReader);
+        loadRowRemainder(dataReader, serializationHeader, deserializationHelper, flags);
     }
 
-    private void loadCommonRowFields(RandomAccessReader dataReader,
-                                     SerializationHeader serializationHeader,
-                                     DeserializationHelper deserializationHelper,
-                                     int flags) throws IOException
+    private void readBodySize(RandomAccessReader dataReader) throws IOException
     {
         unfilteredSize = dataReader.readUnsignedVInt();
         // size covers the body from this point on, prev_row_size included.
         unfilteredDataStart = dataReader.getPosition();
+    }
+
+    /**
+     * Reads the rest of the row body after the clustering and size: the liveness, the deletion, and
+     * the columns subset. Call this only after {@link #loadRowClustering} on the same row.
+     */
+    void loadRowRemainder(RandomAccessReader dataReader,
+                          SerializationHeader serializationHeader,
+                          DeserializationHelper deserializationHelper,
+                          int flags) throws IOException
+    {
         prevUnfilteredSize = dataReader.readUnsignedVInt(); // debug only, unused otherwise
 
         SSTableCursorReader.readLivenessInfo(dataReader,
