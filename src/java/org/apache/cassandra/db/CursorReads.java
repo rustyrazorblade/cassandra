@@ -2869,7 +2869,6 @@ public final class CursorReads
             // descriptor (see nameAt) rather than allocating one per name up front.  An ordinary slice
             // read (retainFilter == null) keeps decoding every row, which it must, since it emits them all.
             final boolean namesRead = retainFilter != null;
-            ClusteringDescriptor namesEndStop = null;
             int nameIdx = 0;
             if (namesRead)
             {
@@ -2879,14 +2878,6 @@ public final class CursorReads
                 if (reusableName == null)
                     reusableName = new QueryClusteringDescriptor(types);
                 encodedNameIdx = -1;
-                if (endBound != null)
-                {
-                    // the end-stop is compared on every row, so it keeps its own descriptor (its bytes are
-                    // copied in, so the scratch is then free for the names); it keeps the bound's own kind
-                    QueryClusteringDescriptor endStop = new QueryClusteringDescriptor(types);
-                    encodeQueryBound(endStop, endBound, endBound.kind());
-                    namesEndStop = endStop;
-                }
             }
 
             readLoop:
@@ -2900,17 +2891,20 @@ public final class CursorReads
                         if (namesRead)
                         {
                             int nameCount = retainFilter.size();
-                            // end-stop: at or past the group's slice end, nothing further can be
-                            // emitted, so stop before decoding or materializing this row
-                            if (namesEndStop != null && ClusteringComparator.compare(uDesc, namesEndStop) >= 0)
-                                break readLoop;
+                            // The two-pointer merge stops when every requested name in this group is
+                            // consumed (the nameIdx == nameCount break below).  For point slices that is
+                            // the same row the group's slice-end bound would stop on, so no separate
+                            // per-row end-stop compare is needed here.
                             // advance the name pointer past every requested name this row has already
-                            // gone by; an absent name (no on-disk row equals it) is skipped here
-                            while (nameIdx < nameCount && ClusteringComparator.compare(uDesc, nameAt(retainFilter, nameIdx)) > 0)
+                            // gone by; an absent name (no on-disk row equals it) is skipped here.  The
+                            // while's stopping comparison IS compare(uDesc, name[nameIdx]) for this row,
+                            // so keep that result instead of recomputing the identical compare below.
+                            int nameCmp = 0;
+                            while (nameIdx < nameCount
+                                   && (nameCmp = ClusteringComparator.compare(uDesc, nameAt(retainFilter, nameIdx))) > 0)
                                 nameIdx++;
                             if (nameIdx == nameCount)
                                 break readLoop;
-                            int nameCmp = ClusteringComparator.compare(uDesc, nameAt(retainFilter, nameIdx));
                             if (nameCmp < 0)
                             {
                                 // gap row inside the covering span: never emitted, so skip its body on

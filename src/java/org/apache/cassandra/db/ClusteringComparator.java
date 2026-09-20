@@ -30,7 +30,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.io.sstable.ClusteringDescriptor;
 import org.apache.cassandra.io.sstable.IndexInfo;
 import org.apache.cassandra.serializers.MarshalException;
-import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.vint.VIntCoding;
@@ -219,23 +219,35 @@ public class ClusteringComparator implements Comparator<Clusterable>
                         vlen1 = VIntCoding.readUnsignedVInt32(c1);
                         vlen2 = VIntCoding.readUnsignedVInt32(c2);
                     }
-                    int v1Limit = c1.position() + vlen1;
+                    int p1 = c1.position();
+                    int p2 = c2.position();
+                    int v1Limit = p1 + vlen1;
                     if (v1Limit > limit1)
                         throw new IllegalArgumentException("Value limit exceeds buffer limit.");
-                    c1.limit(v1Limit);
-                    int v2Limit = c2.position() + vlen2;
+                    int v2Limit = p2 + vlen2;
                     if (v2Limit > limit2)
                         throw new IllegalArgumentException("Value limit exceeds buffer limit.");
-                    c2.limit(v2Limit);
-                    int cmp = isByteOrderComparable ?
-                                ByteBufferUtil.compareUnsigned(c1, c2) :
-                                type.compareCustom(c1, ByteBufferAccessor.instance, c2, ByteBufferAccessor.instance);
+                    int cmp;
+                    if (isByteOrderComparable)
+                    {
+                        // Compare the value bytes in place. Pass the explicit ranges so we do not
+                        // shrink and restore the buffer limits on every component. The finally
+                        // block restores position and limit for the caller.
+                        cmp = FastByteOperations.compareUnsigned(c1, p1, vlen1, c2, p2, vlen2);
+                    }
+                    else
+                    {
+                        // The custom comparator reads to the buffer limit, so bound it here.
+                        c1.limit(v1Limit);
+                        c2.limit(v2Limit);
+                        cmp = type.compareCustom(c1, ByteBufferAccessor.instance, c2, ByteBufferAccessor.instance);
+                        c1.limit(limit1);
+                        c2.limit(limit2);
+                    }
                     if (cmp != 0)
                         return cmp;
                     c1.position(v1Limit);
                     c2.position(v2Limit);
-                    c1.limit(limit1);
-                    c2.limit(limit2);
                 }
                 // present > not present
                 else

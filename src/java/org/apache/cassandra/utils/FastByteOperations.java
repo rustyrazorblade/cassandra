@@ -62,6 +62,11 @@ public class FastByteOperations
         return BestHolder.BEST.compare(b1, s1, l1, b2, s2, l2);
     }
 
+    public static int compareUnsigned(ByteBuffer b1, int s1, int l1, ByteBuffer b2, int s2, int l2)
+    {
+        return BestHolder.BEST.compare(b1, s1, l1, b2, s2, l2);
+    }
+
     public static int compareUnsigned(byte[] b1, int s1, int l1, ByteBuffer b2, int s2, int l2)
     {
         return -BestHolder.BEST.compare(b2, s2, l2, b1, s1, l1);
@@ -126,6 +131,8 @@ public class FastByteOperations
         abstract public int compare(byte[] buffer1, int offset1, int length1, long address2, int length2);
 
         abstract public int compare(ByteBuffer buffer1, int offset1, int length1, byte[] buffer2, int offset2, int length2);
+
+        abstract public int compare(ByteBuffer buffer1, int offset1, int length1, ByteBuffer buffer2, int offset2, int length2);
 
         abstract public int compare(ByteBuffer buffer1, ByteBuffer buffer2);
 
@@ -298,6 +305,37 @@ public class FastByteOperations
             }
 
             return compareTo(obj1, offset1, length1, buffer2, BYTE_ARRAY_BASE_OFFSET + offset2, length2);
+        }
+
+        public int compare(ByteBuffer buffer1, int position1, int length1, ByteBuffer buffer2, int position2, int length2)
+        {
+            Object obj1;
+            long offset1;
+            if (buffer1.hasArray())
+            {
+                obj1 = buffer1.array();
+                offset1 = BYTE_ARRAY_BASE_OFFSET + buffer1.arrayOffset() + position1;
+            }
+            else
+            {
+                obj1 = null;
+                offset1 = theUnsafe.getLong(buffer1, DIRECT_BUFFER_ADDRESS_OFFSET) + position1;
+            }
+
+            Object obj2;
+            long offset2;
+            if (buffer2.hasArray())
+            {
+                obj2 = buffer2.array();
+                offset2 = BYTE_ARRAY_BASE_OFFSET + buffer2.arrayOffset() + position2;
+            }
+            else
+            {
+                obj2 = null;
+                offset2 = theUnsafe.getLong(buffer2, DIRECT_BUFFER_ADDRESS_OFFSET) + position2;
+            }
+
+            return compareTo(obj1, offset1, length1, obj2, offset2, length2);
         }
 
         public int compare(ByteBuffer buffer1, ByteBuffer buffer2)
@@ -513,6 +551,26 @@ public class FastByteOperations
             }
 
             return compare(buffer1, ByteBuffer.wrap(buffer2, offset2, length2));
+        }
+
+        public int compare(ByteBuffer buffer1, int position1, int length1, ByteBuffer buffer2, int position2, int length2)
+        {
+            if (buffer1.hasArray() && buffer2.hasArray())
+                return compare(buffer1.array(), buffer1.arrayOffset() + position1, length1,
+                               buffer2.array(), buffer2.arrayOffset() + position2, length2);
+
+            int end1 = position1 + length1;
+            int end2 = position2 + length2;
+            for (int i = position1, j = position2; i < end1 && j < end2; i++, j++)
+            {
+                int a = (buffer1.get(i) & 0xff);
+                int b = (buffer2.get(j) & 0xff);
+                if (a != b)
+                {
+                    return a - b;
+                }
+            }
+            return length1 - length2;
         }
 
         public int compare(ByteBuffer buffer1, byte[] buffer2, int offset2, int length2)
