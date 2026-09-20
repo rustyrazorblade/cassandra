@@ -366,4 +366,63 @@ public class NamesReadDifferentialTest extends CursorReadDifferentialTester
         // inside it, 3500 and 5999 after it
         assertCursorNamesReadMatchesIterator(cfs, () -> namesCommand(cfs, 1L, now, 5L, 500L, 1500L, 2500L, 3500L, 5999L));
     }
+
+    @Test
+    public void firstGroupSeekWithOpenMarkerSeed() throws Throwable
+    {
+        // The first requested name lands past the first row-index block with the range tombstone
+        // OPEN over it, so the first seeking group takes doSeek=true with a non-null seed from
+        // blocks[0].openMarker.  This exercises the first-group open-marker seed path, which a read
+        // whose first name is in block zero (largePartitionScatteredNamesSpanningBlocks) never does.
+        createTwoIntTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        writeLargeIndexedPartition(cfs);
+
+        long now = FBUtilities.nowInSeconds();
+        // 1500 is inside the RT [1000,3000) and in a later block, so the first group seeks with a
+        // non-null seed; 2500 also inside, 3500 after the RT closes
+        assertCursorNamesReadMatchesIterator(cfs, () -> namesCommand(cfs, 1L, now, 1500L, 2500L, 3500L));
+    }
+
+    @Test
+    public void firstGroupSeekWithNullSeed() throws Throwable
+    {
+        // Null-seed variant: the first requested name lands after the range tombstone closes, so the
+        // first group still seeks into a later block but with a null open-marker seed.
+        createTwoIntTable();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        writeLargeIndexedPartition(cfs);
+
+        long now = FBUtilities.nowInSeconds();
+        // 3500 is past the RT close at 3000, so the first group's seed is null
+        assertCursorNamesReadMatchesIterator(cfs, () -> namesCommand(cfs, 1L, now, 3500L, 4200L, 5999L));
+    }
+
+    @Test
+    public void namesWithDescendingClusteringOrder() throws Throwable
+    {
+        // The cursor names path SERVES a table declared WITH CLUSTERING ORDER BY (ck DESC): the gate
+        // rejects only a query-level reversal, not a schema-level reversed clustering order.  On disk
+        // the rows are stored descending, and the comparator routes ck through ReversedType, so the
+        // two-pointer name merge and the covering-slice construction must hold under descending order.
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v1 bigint, v2 text, PRIMARY KEY (pk, ck)) " +
+                    "WITH CLUSTERING ORDER BY (ck DESC)");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (long ck = 0; ck < 200; ck++)
+            execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?)", 1L, ck, ck, "value-" + ck);
+        // a range tombstone covering some requested names, and a row delete and a TTL among them
+        execute("DELETE FROM %s WHERE pk = ? AND ck >= ? AND ck < ?", 1L, 40L, 60L);
+        execute("DELETE FROM %s WHERE pk = ? AND ck = ?", 1L, 120L);
+        execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?) USING TTL 1000000", 1L, 150L, 150L, "ttl-150");
+        flush();
+
+        long now = FBUtilities.nowInSeconds();
+        // scattered names: 5 and 199 at the extremes, 45 and 50 inside the tombstone, 120 deleted,
+        // 150 with a TTL, 500 absent
+        Supplier<SinglePartitionReadCommand> cmd = () -> namesCommand(cfs, 1L, now, 5L, 45L, 50L, 120L, 150L, 199L, 500L);
+        assertCursorNamesReadMatchesIterator(cfs, cmd);
+    }
 }

@@ -25,14 +25,24 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.CursorReads;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.compaction.CursorCompactor;
+import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
+import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.CacheService;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.btree.BTreeSet;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -135,6 +145,42 @@ public class CursorReadGateTest extends CursorReadDifferentialTester
         }
 
         assertCursorNamesReadMatchesIterator(cfs, cmd);
+    }
+
+    @Test
+    public void reversedNamesFilterFallsBack() throws Throwable
+    {
+        // A reversed ClusteringIndexNamesFilter is a query-level reversal.  The per-sstable names
+        // gate (used by the iterator timestamp-order read) is forward-only and must reject it for
+        // every live sstable.  The cursor timestamp-order read serves it through isReadSupported
+        // instead.  (Schema-level reversed clustering order is a different thing and IS served by
+        // the names gate; see NamesReadDifferentialTest.)
+        ColumnFamilyStore cfs = prepareSimpleTable();
+        SinglePartitionReadCommand command = reversedNamesCommand(cfs, 1L, FBUtilities.nowInSeconds(), 3L, 7L);
+
+        DatabaseDescriptor.setCursorReadsEnabled(true);
+        try
+        {
+            for (SSTableReader sstable : liveSSTablesFor(cfs, command))
+                assertFalse("reversed names filter must not be cursor-served",
+                            CursorReads.isNamesReadSupported(command, cfs, sstable));
+        }
+        finally
+        {
+            DatabaseDescriptor.setCursorReadsEnabled(false);
+        }
+    }
+
+    private static SinglePartitionReadCommand reversedNamesCommand(ColumnFamilyStore cfs, long pk, long now, long... cks)
+    {
+        TableMetadata metadata = cfs.metadata();
+        BTreeSet.Builder<Clustering<?>> names = BTreeSet.builder(metadata.comparator);
+        for (long ck : cks)
+            names.add(Util.clustering(metadata.comparator, ck));
+        ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(names.build(), true);
+        DecoratedKey key = cfs.getPartitioner().decorateKey(ByteBufferUtil.bytes(pk));
+        return SinglePartitionReadCommand.create(metadata, now, ColumnFilter.all(metadata),
+                                                 RowFilter.none(), DataLimits.NONE, key, filter);
     }
 
     /**
