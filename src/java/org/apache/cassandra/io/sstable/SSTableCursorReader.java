@@ -988,26 +988,31 @@ public class SSTableCursorReader implements AutoCloseable
         {
             unfilteredDescriptor.loadRow(dataReader, serializationHeader, deserializationHelper, basicUnfilteredFlags, extendedFlags);
             unfilteredEnd = unfilteredDescriptor.dataStart() + unfilteredDescriptor.size();
-            unfilteredCellsStart = dataReader.getPosition();
-
-            rowCellCursor.init(unfilteredDescriptor.rowColumns(), unfilteredDescriptor.missingColumnsMask(),
-                               unfilteredDescriptor.presentColumnsWords(),
-                               unfilteredDescriptor.hasComplexDeletion(),
-                               unfilteredDescriptor.livenessInfo());
-            cellCursor = rowCellCursor;
-            if (!rowCellCursor.hasNext())
-            {
-                return checkNextFlagsAfterStaticRowOrUnfilteredStart(false);
-            }
-            else
-            {
-                return state = State.CELL_HEADER_START;
-            }
+            return beginRowCellWalk(unfilteredDescriptor);
         }
         catch (Exception e)
         {
             return corruptSSTable(e);
         }
+    }
+
+    /**
+     * Sets up the cell walk for a regular row once its body is loaded. Records where the cells
+     * start, initialises the row cell cursor, and returns the next state. Shared by
+     * {@link #readRowHeader} and {@link #finishRowHeader}.
+     */
+    private int beginRowCellWalk(UnfilteredDescriptor unfilteredDescriptor) throws IOException
+    {
+        unfilteredCellsStart = dataReader.getPosition();
+
+        rowCellCursor.init(unfilteredDescriptor.rowColumns(), unfilteredDescriptor.missingColumnsMask(),
+                           unfilteredDescriptor.presentColumnsWords(),
+                           unfilteredDescriptor.hasComplexDeletion(),
+                           unfilteredDescriptor.livenessInfo());
+        cellCursor = rowCellCursor;
+        if (!rowCellCursor.hasNext())
+            return checkNextFlagsAfterStaticRowOrUnfilteredStart(false);
+        return state = State.CELL_HEADER_START;
     }
 
     /**
@@ -1042,21 +1047,7 @@ public class SSTableCursorReader implements AutoCloseable
         try
         {
             unfilteredDescriptor.loadRowRemainder(dataReader, serializationHeader, deserializationHelper, basicUnfilteredFlags);
-            unfilteredCellsStart = dataReader.getPosition();
-
-            rowCellCursor.init(unfilteredDescriptor.rowColumns(), unfilteredDescriptor.missingColumnsMask(),
-                               unfilteredDescriptor.presentColumnsWords(),
-                               unfilteredDescriptor.hasComplexDeletion(),
-                               unfilteredDescriptor.livenessInfo());
-            cellCursor = rowCellCursor;
-            if (!rowCellCursor.hasNext())
-            {
-                return checkNextFlagsAfterStaticRowOrUnfilteredStart(false);
-            }
-            else
-            {
-                return state = State.CELL_HEADER_START;
-            }
+            return beginRowCellWalk(unfilteredDescriptor);
         }
         catch (Exception e)
         {
