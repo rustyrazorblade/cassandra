@@ -178,7 +178,7 @@ final class ArenaRowBuffer
      * The logical offset of column {@code columnIndex}'s length prefix within row {@code row}.
      * Walks the self-describing record from its start.
      */
-    private long columnPrefixOffset(int row, int columnIndex)
+    long columnPrefixOffset(int row, int columnIndex)
     {
         long pos = rowStart[row];
         for (int i = 0; i < columnIndex; i++)
@@ -191,12 +191,34 @@ final class ArenaRowBuffer
 
     private int readLen(long pos)
     {
-        return lease.slice(pos, BYTES_PER_LENGTH_PREFIX).get(ValueLayout.JAVA_INT_UNALIGNED, 0);
+        return lease.getInt(pos);
     }
 
     boolean isNull(int row, int columnIndex)
     {
         return readLen(columnPrefixOffset(row, columnIndex)) < 0;
+    }
+
+    /**
+     * The value length of the column whose length prefix sits at {@code prefixOffset}, or {@code -1}
+     * if that column is null.  Reads only the prefix, allocating nothing.  Hot sort-compare path:
+     * pair with {@link #columnPrefixOffset} and {@link #copyColumnData} to read a column in a single
+     * walk of the record without slicing.
+     */
+    int lengthAt(long prefixOffset)
+    {
+        return readLen(prefixOffset);
+    }
+
+    /**
+     * Copy a column's {@code len} value bytes (the bytes after its length prefix at
+     * {@code prefixOffset}) into {@code dst}, straight off the backing segment with no allocation.
+     * The caller must have read {@code len} via {@link #lengthAt} and sized {@code dst} to hold it.
+     */
+    void copyColumnData(long prefixOffset, int len, byte[] dst)
+    {
+        if (len > 0)
+            lease.copyTo(prefixOffset + BYTES_PER_LENGTH_PREFIX, len, dst, 0);
     }
 
     MemorySegment getColumnSlice(int row, int columnIndex)
@@ -263,6 +285,16 @@ final class ArenaRowBuffer
         int tmp = order[positionA];
         order[positionA] = order[positionB];
         order[positionB] = tmp;
+    }
+
+    /**
+     * Place row index {@code rowIndex} at sort position {@code position} in the on-heap permutation.
+     * Used by the bounded top-K selection to evict the heap root when a smaller row arrives; it never
+     * touches the off-heap payload.
+     */
+    void setOrder(int position, int rowIndex)
+    {
+        order[position] = rowIndex;
     }
 
     int getGroupHash(int row)

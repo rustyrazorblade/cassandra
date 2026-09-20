@@ -452,6 +452,174 @@ public class ArenaAggregationTest extends CQLTester
     }
 
     // ------------------------------------------------------------------------------------------------
+    // Multi-column key: text ASC then int DESC, with nulls in both columns.
+    // ------------------------------------------------------------------------------------------------
+
+    /**
+     * Drive the REAL comparator over a multi-column key through {@link ArenaAggregationOperator#sortSyntheticRows}:
+     * column 0 is text ASC, column 1 is int DESC (reversed), and both columns carry nulls.  This
+     * exercises the parts single-column CQL tests miss: null-first tie-breaking on a non-leading
+     * column, a reversed column, and equal-key rows.  The order must match a reference java sort that
+     * mirrors {@link ArenaRowComparator} exactly (null-first per column, reversal by argument swap).
+     */
+    @Test
+    public void testMultiColumnKeyTextAscIntDescWithNulls()
+    {
+        CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
+
+        // (text, int) pairs, with duplicates and nulls in both positions.
+        Object[][] pairs = {
+            { "banana", 3 },   { "apple", null }, { null, 5 },     { "apple", 2 },
+            { "apple", 10 },   { null, null },    { "banana", null }, { "cherry", 1 },
+            { null, 7 },       { "banana", 3 },
+        };
+
+        List<List<byte[]>> rows = new ArrayList<>(pairs.length);
+        for (Object[] p : pairs)
+        {
+            byte[] c0 = p[0] == null ? null : toBytes(UTF8Type.instance.decompose((String) p[0]));
+            byte[] c1 = p[1] == null ? null : toBytes(Int32Type.instance.decompose((Integer) p[1]));
+            rows.add(Arrays.asList(c0, c1));
+        }
+
+        ArenaOperatorPlan plan = ArenaOperatorPlan.forSort(Arrays.asList(0, 1),
+                                                           Arrays.asList(UTF8Type.instance, Int32Type.instance),
+                                                           Arrays.asList(false, true)); // col0 ASC, col1 DESC
+
+        List<List<byte[]>> sorted = ArenaAggregationOperator.sortSyntheticRows(rows, 2, plan, 0);
+
+        // Decode the real output back to (String, Integer) pairs for comparison.
+        List<List<Object>> actual = new ArrayList<>(sorted.size());
+        for (List<byte[]> row : sorted)
+        {
+            Object v0 = row.get(0) == null ? null : UTF8Type.instance.compose(ByteBuffer.wrap(row.get(0)));
+            Object v1 = row.get(1) == null ? null : Int32Type.instance.compose(ByteBuffer.wrap(row.get(1)));
+            actual.add(Arrays.asList(v0, v1));
+        }
+
+        // Reference sort mirroring ArenaRowComparator: null-first per column, reversal by arg swap.
+        List<List<Object>> expected = new ArrayList<>();
+        for (Object[] p : pairs)
+            expected.add(Arrays.asList(p[0], p[1]));
+        expected.sort((a, b) -> {
+            int c = nullFirst(UTF8Type.instance, (String) a.get(0), (String) b.get(0), false);
+            if (c != 0)
+                return c;
+            return nullFirst(Int32Type.instance, (Integer) a.get(1), (Integer) b.get(1), true);
+        });
+
+        assertThat(actual).isEqualTo(expected);
+    }
+
+    /**
+     * Compare two decoded values with the comparator's rule: null-first (never flipped by direction),
+     * else the type comparator with reversal applied by argument swap.
+     */
+    @SuppressWarnings("unchecked")
+    private static int nullFirst(AbstractType<?> type, Object a, Object b, boolean reversed)
+    {
+        if (a == null && b == null)
+            return 0;
+        if (a == null)
+            return -1;
+        if (b == null)
+            return 1;
+        AbstractType<Object> t = (AbstractType<Object>) type;
+        ByteBuffer ba = t.decompose(a);
+        ByteBuffer bb = t.decompose(b);
+        return reversed ? t.compare(bb, ba) : t.compare(ba, bb);
+    }
+
+    private static byte[] toBytes(ByteBuffer bb)
+    {
+        byte[] out = new byte[bb.remaining()];
+        bb.duplicate().get(out);
+        return out;
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    // Bounded top-K: ORDER BY ... LIMIT k with a small k must select exactly the k smallest rows in
+    // ascending order, identical to a full sort truncated to k.
+    // ------------------------------------------------------------------------------------------------
+
+    /**
+     * A few thousand rows with a UNIQUE int key and a small LIMIT, driven through
+     * {@link ArenaAggregationOperator#sortSyntheticRows} so the top-K path (small limit relative to
+     * row count) is engaged.  With a total order and no ties the result must be BYTE-IDENTICAL to a
+     * full java sort truncated to k: same k rows, same order, same bytes.
+     */
+    @Test
+    public void testTopKUniqueKeyByteIdenticalToFullSort()
+    {
+        CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
+
+        final int n = 3000;
+        final int k = 50;
+
+        // Unique values 0..n-1, shuffled so sorted order differs from append order.
+        List<Integer> vals = new ArrayList<>(n);
+        for (int i = 0; i < n; i++)
+            vals.add(i);
+        Collections.shuffle(vals, new Random(7));
+
+        List<List<byte[]>> rows = new ArrayList<>(n);
+        for (int v : vals)
+            rows.add(Arrays.asList(toBytes(Int32Type.instance.decompose(v))));
+
+        List<List<byte[]>> topK = ArenaAggregationOperator.sortSyntheticRows(rows, 1,
+                                                                             ArenaOperatorPlan.forSort(Arrays.asList(0),
+                                                                                                       Arrays.asList(Int32Type.instance),
+                                                                                                       Arrays.asList(false)),
+                                                                             k);
+
+        // Reference: full sort of the same rows by col0 ascending, truncated to k.
+        List<List<byte[]>> reference = new ArrayList<>(rows);
+        reference.sort((a, b) -> Int32Type.instance.compare(ByteBuffer.wrap(a.get(0)), ByteBuffer.wrap(b.get(0))));
+        reference = new ArrayList<>(reference.subList(0, k));
+
+        assertThat(topK).hasSize(k);
+        for (int i = 0; i < k; i++)
+            assertThat(topK.get(i).get(0)).isEqualTo(reference.get(i).get(0)); // byte-identical
+    }
+
+    /**
+     * Top-K with a REVERSED (DESC) column and NULLs.  The result must be a valid ORDER BY result: the
+     * k smallest per the comparator (null-first, reversed by argument swap) in non-decreasing order,
+     * matching a reference java sort truncated to k.
+     */
+    @Test
+    public void testTopKReversedColumnWithNulls()
+    {
+        CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
+
+        final int k = 8;
+
+        // Unique non-null values plus several nulls; nulls sort first regardless of direction.
+        Integer[] source = { 40, null, 10, 90, null, 30, 70, null, 20, 60, 80, 50, null, 100 };
+
+        List<List<byte[]>> rows = new ArrayList<>(source.length);
+        for (Integer v : source)
+            rows.add(Arrays.asList(v == null ? null : toBytes(Int32Type.instance.decompose(v))));
+
+        List<List<byte[]>> topK = ArenaAggregationOperator.sortSyntheticRows(rows, 1,
+                                                                             ArenaOperatorPlan.forSort(Arrays.asList(0),
+                                                                                                       Arrays.asList(Int32Type.instance),
+                                                                                                       Arrays.asList(true)), // DESC
+                                                                             k);
+
+        // Reference mirroring ArenaRowComparator: null-first, reversal by argument swap; truncate to k.
+        List<Integer> refVals = new ArrayList<>(Arrays.asList(source));
+        refVals.sort((a, b) -> nullFirst(Int32Type.instance, a, b, true));
+        List<Object> expected = new ArrayList<>(refVals.subList(0, k));
+
+        List<Object> actual = new ArrayList<>(k);
+        for (List<byte[]> row : topK)
+            actual.add(row.get(0) == null ? null : Int32Type.instance.compose(ByteBuffer.wrap(row.get(0))));
+
+        assertThat(actual).isEqualTo(expected);
+    }
+
+    // ------------------------------------------------------------------------------------------------
     // Helpers.
     // ------------------------------------------------------------------------------------------------
 

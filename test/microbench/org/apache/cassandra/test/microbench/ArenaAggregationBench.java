@@ -17,12 +17,14 @@
  */
 package org.apache.cassandra.test.microbench;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import org.openjdk.jmh.annotations.Benchmark;
@@ -36,22 +38,49 @@ import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.selection.arena.ArenaAggregationOperator;
+import org.apache.cassandra.cql3.selection.arena.ArenaOperatorPlan;
+import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UTF8Type;
 
 /**
- * Benchmark comparing arena-based sort/dedup vs on-heap implementation.
+ * Benchmark for the arena aggregation path.
  *
- * Operations tested:
- * - ORDER BY non-clustering column + LIMIT over large single partition
- * - DISTINCT on arbitrary columns over large single partition
+ * <p>The arena methods drive the REAL {@link org.apache.cassandra.cql3.selection.arena.ArenaAggregationOperator}
+ * end to end.  The operator has no public programmatic entry other than
+ * {@code execute(RowIterator, QueryOptions, Selection, ArenaOperatorPlan, ...)}, and its sort
+ * (introsort over {@link org.apache.cassandra.cql3.selection.arena.ArenaRowComparator} against the
+ * off-heap {@link org.apache.cassandra.cql3.selection.arena.ArenaRowBuffer}) is private to the
+ * operator.  So the honest way to exercise it is a real single-partition CQL query.  This bench runs
+ * an embedded server (like {@link ReadWriteBench}), buffers {@code rowCount} rows into ONE partition,
+ * and issues {@code SELECT ck, t, n FROM ... WHERE pk = 1 ORDER BY t, n LIMIT ?}.  With the arena
+ * aggregation flag on and a single-partition, non-clustering ORDER BY, the planner routes the query
+ * to the arena, which leases scratch from {@link org.apache.cassandra.cql3.selection.arena.ArenaScratchPool},
+ * appends every projected row off-heap, sorts by the (text, int) key through the real comparator,
+ * applies the LIMIT, and materializes the result.
  *
- * Both implementations use type-aware comparison (AbstractType.compare).
- * The arena version uses Panama FFM with off-heap buffers.
- * The on-heap version uses nested byte-array lists plus Collections.sort and HashSet.
+ * <p>The sort key is deliberately two columns: a LOW-cardinality text column {@code t} and a wide
+ * int column {@code n}.  Frequent ties on {@code t} force the comparator to fall through to {@code n},
+ * so every sort does real per-column type-aware work on both a text and a numeric column.
  *
- * Run with: ant jmh-microbench -Djmh.benchmarks=ArenaAggregationBench -Djmh.args="-prof gc"
+ * <p>DISTINCT is intentionally NOT benchmarked on the arena side: the arena has no DISTINCT/group
+ * path today (see {@code ArenaOperatorPlan}: "DISTINCT and HAVING are not yet implemented").  Only
+ * the on-heap {@link #heapDistinct()} baseline covers it.  The arena methods never fall back to the
+ * on-heap path; if the arena did not own the query the numbers here would be meaningless, so the
+ * query shape is fixed to one the arena provably owns.
+ *
+ * <p>The {@code operation} param is retained so existing run commands keep working.  It selects which
+ * on-heap baseline is meaningful and does not change the arena query, which is always the real
+ * ORDER BY + LIMIT the operator owns.
+ *
+ * Run with: ant microbench -Dbenchmark.name=ArenaAggregationBench -Djmh.args="-p rowCount=1000000"
  */
 @BenchmarkMode(Mode.Throughput)
 @OutputTimeUnit(TimeUnit.SECONDS)
@@ -59,23 +88,43 @@ import org.apache.cassandra.db.marshal.Int32Type;
 @Measurement(iterations = 8, time = 2, timeUnit = TimeUnit.SECONDS)
 @Fork(value = 2)
 @State(Scope.Benchmark)
-public class ArenaAggregationBench
+public class ArenaAggregationBench extends CQLTester
 {
+    // Fixed seeds so every run generates identical data and the numbers are comparable.
+    private static final long HEAP_SEED = 42L;
+    private static final long ARENA_SEED = 424242L;
+
+    // Distinct text values; a small pool guarantees frequent ties on the leading sort column so the
+    // comparator has to compare the second (int) key column too.
+    private static final int TEXT_CARDINALITY = 200;
+
     @Param({"100000", "1000000"})
     int rowCount;
 
     @Param({"orderBy", "distinct"})
     String operation;
 
+    private final int limit = 100;
+
+    // On-heap baseline data: nested byte-array rows of three int columns (unchanged from the original).
     private List<List<byte[]>> rows;
-    private int limit = 100;
+
+    // Arena path: a fully-qualified query against a single big partition in an embedded server.
+    private String arenaQuery;
+
+    // Isolated arena path: pre-generated projected rows fed straight into the operator's
+    // buffer/compare/sort, with no CQL parse/execute in the measured method.  Columns are
+    // [0]=ck int, [1]=t text, [2]=n int; the sort key is (t, n).
+    private static final int ISO_COLUMN_COUNT = 3;
+    private List<List<byte[]>> arenaSyntheticRows;
+    private ArenaOperatorPlan arenaSortPlan;
 
     @Setup(Level.Trial)
-    public void setup()
+    public void setup() throws Throwable
     {
-        Random rand = new Random(42);
+        // ---- On-heap baseline data (kept identical to the original bench) ----
+        Random heapRand = new Random(HEAP_SEED);
         rows = new ArrayList<>(rowCount);
-
         for (int i = 0; i < rowCount; i++)
         {
             List<byte[]> row = new ArrayList<>(3);
@@ -84,22 +133,87 @@ public class ArenaAggregationBench
             // Column 1: clustering key (sequential)
             row.add(Int32Type.instance.decompose(i).array());
             // Column 2: random value for sorting/dedup
-            row.add(Int32Type.instance.decompose(rand.nextInt(rowCount / 10)).array());
+            row.add(Int32Type.instance.decompose(heapRand.nextInt(rowCount / 10)).array());
             rows.add(row);
         }
+
+        // ---- Embedded server + real single-partition table for the arena path ----
+        CQLTester.setUpClass();
+        // The flag is on by default, but set it explicitly so a stale JVM property cannot silently
+        // route the query onto the on-heap path and turn this into a meaningless measurement.
+        CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
+
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = { 'class' : 'SimpleStrategy', "
+                                         + "'replication_factor' : 1 } AND durable_writes = false");
+        String table = createTable(keyspace, "CREATE TABLE %s (pk int, ck int, t text, n int, PRIMARY KEY (pk, ck))");
+        String qualified = keyspace + '.' + table;
+
+        String insert = "INSERT INTO " + qualified + " (pk, ck, t, n) VALUES (1, ?, ?, ?)";
+        Random arenaRand = new Random(ARENA_SEED);
+        for (int i = 0; i < rowCount; i++)
+        {
+            // Low-cardinality text -> many ties -> the comparator must also compare n.
+            String t = "k" + (arenaRand.nextInt(TEXT_CARDINALITY));
+            int n = arenaRand.nextInt(rowCount);
+            execute(insert, i, t, n);
+        }
+
+        // Non-clustering ORDER BY on (text, int) in a single partition: the shape the arena owns.
+        // LIMIT is applied by the arena AFTER the full sort.
+        arenaQuery = "SELECT ck, t, n FROM " + qualified + " WHERE pk = 1 ORDER BY t, n LIMIT " + limit;
+
+        // ---- Isolated arena vehicle: pre-encode the projected rows once ----
+        Random isoRand = new Random(ARENA_SEED);
+        arenaSyntheticRows = new ArrayList<>(rowCount);
+        for (int i = 0; i < rowCount; i++)
+        {
+            List<byte[]> row = new ArrayList<>(ISO_COLUMN_COUNT);
+            row.add(Int32Type.instance.decompose(i).array());                                        // ck
+            row.add(UTF8Type.instance.decompose("k" + isoRand.nextInt(TEXT_CARDINALITY)).array());   // t
+            row.add(Int32Type.instance.decompose(isoRand.nextInt(rowCount)).array());                // n
+            arenaSyntheticRows.add(row);
+        }
+        // Sort key: text column (index 1) then int column (index 2), both ascending.
+        arenaSortPlan = ArenaOperatorPlan.forSort(List.of(1, 2),
+                                                  List.<AbstractType<?>>of(UTF8Type.instance, Int32Type.instance),
+                                                  List.of(false, false));
+    }
+
+    @TearDown(Level.Trial)
+    public void teardown() throws IOException, ExecutionException, InterruptedException
+    {
+        CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.reset();
+        CQLTester.cleanup();
     }
 
     /**
-     * Arena-based sort + LIMIT (off-heap).
-     * Placeholder: would use ArenaAggregationOperator.
-     * For now, measures the on-heap baseline to ensure the benchmark compiles.
+     * Arena-based sort + LIMIT (off-heap), driven through the REAL operator.
+     *
+     * <p>Executes a single-partition, non-clustering ORDER BY.  The planner routes this to
+     * {@code ArenaAggregationOperator.execute}, which leases off-heap scratch, buffers every projected
+     * row into {@code ArenaRowBuffer}, sorts by the (t, n) key through {@code ArenaRowComparator},
+     * applies the LIMIT, and materializes the top rows.  Returning the result set stops JMH from
+     * eliminating the work.
      */
     @Benchmark
-    public List<List<byte[]>> arenaSortLimit()
+    public UntypedResultSet arenaSortLimit() throws Throwable
     {
-        // Placeholder: actual arena impl would go here
-        // For now, use on-heap as baseline
-        return heapSortLimit();
+        return execute(arenaQuery);
+    }
+
+    /**
+     * Arena sort + LIMIT in ISOLATION: buffer + compare + sort only, no CQL parse/execute.
+     *
+     * <p>Feeds the pre-encoded synthetic rows straight into the real operator via
+     * {@link ArenaAggregationOperator#sortSyntheticRows}, which drives the same off-heap append,
+     * {@code ArenaRowComparator}-backed introsort, and row extraction the query path uses.  This
+     * removes parse/execute/iterate/project from the measurement, so a comparator or buffer change
+     * shows a clean signal.  Returning the materialized rows defeats dead-code elimination.
+     */
+    @Benchmark
+    public List<List<byte[]>> arenaSortIsolated()
+    {
+        return ArenaAggregationOperator.sortSyntheticRows(arenaSyntheticRows, ISO_COLUMN_COUNT, arenaSortPlan, limit);
     }
 
     /**
@@ -121,19 +235,11 @@ public class ArenaAggregationBench
     }
 
     /**
-     * Arena-based DISTINCT (off-heap hash table).
-     * Placeholder: would use ArenaGroupTable.
-     */
-    @Benchmark
-    public List<List<byte[]>> arenaDistinct()
-    {
-        // Placeholder: actual arena impl would go here
-        return heapDistinct();
-    }
-
-    /**
      * On-heap DISTINCT (HashSet).
      * Uses row hash + type-aware equality.
+     *
+     * <p>No arena counterpart exists: the arena has no DISTINCT/group path yet, so this baseline
+     * stands alone rather than being paired with a faked arena distinct.
      */
     @Benchmark
     public List<List<byte[]>> heapDistinct()

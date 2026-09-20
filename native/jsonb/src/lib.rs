@@ -269,22 +269,27 @@ pub extern "C" fn jsonb_get_by_key(
             Err(_) => return STATUS_INVALID_INPUT,
         };
 
-        let jsonb_value = match jsonb::from_slice(&input[1..]) {
-            Ok(v) => v,
-            Err(_) => return STATUS_INVALID_INPUT,
-        };
+        let doc = &input[1..];
 
-        let object = match jsonb_value.as_object() {
-            Some(obj) => obj,
-            None => return STATUS_INVALID_INPUT,
-        };
+        // A non-object (or malformed) document has no keys. Mirror the old
+        // as_object() == None path and report invalid input, keeping the
+        // not-found status reserved for a genuine missing key.
+        if !jsonb::is_object(doc) {
+            return STATUS_INVALID_INPUT;
+        }
 
-        let result_value = match object.get(key) {
-            Some(v) => v,
+        // Zero-copy raw navigation: walk the jbe binary header, locate the
+        // key's JEntry, and return that sub-value already encoded as a
+        // standalone jsonb document. No Value tree is built and nothing is
+        // re-encoded. The bytes are byte-identical to the old
+        // from_slice -> object.get(key) -> to_vec() path because the stored
+        // document is canonical, so a nested value is already in the exact
+        // form to_vec() would produce.
+        let binary = match jsonb::get_by_name(doc, key, false) {
+            Some(bytes) => bytes,
             None => return STATUS_NOT_FOUND,
         };
 
-        let binary = result_value.to_vec();
         let mut result_bytes = Vec::with_capacity(1 + binary.len());
         result_bytes.push(FORMAT_VERSION);
         result_bytes.extend_from_slice(&binary);
@@ -324,22 +329,28 @@ pub extern "C" fn jsonb_get_by_index(
             return STATUS_INVALID_INPUT;
         }
 
-        let jsonb_value = match jsonb::from_slice(&input[1..]) {
-            Ok(v) => v,
-            Err(_) => return STATUS_INVALID_INPUT,
-        };
+        let doc = &input[1..];
 
-        let array = match jsonb_value.as_array() {
-            Some(a) => a,
-            None => return STATUS_INVALID_INPUT,
-        };
+        // A non-array (or malformed) document has no indexed elements. Mirror
+        // the old as_array() == None path and report invalid input.
+        if !jsonb::is_array(doc) {
+            return STATUS_INVALID_INPUT;
+        }
 
-        if index < 0 || index as usize >= array.len() {
+        // Negative indexes were never valid here; keep the old not-found
+        // status for them rather than passing them into the raw accessor.
+        if index < 0 {
             return STATUS_NOT_FOUND;
         }
 
-        let result_value = &array[index as usize];
-        let binary = result_value.to_vec();
+        // Zero-copy raw navigation, same contract as get_by_key: returns the
+        // element already encoded as a standalone jsonb document, or None for
+        // an out-of-range index. No Value tree, no re-encode.
+        let binary = match jsonb::get_by_index(doc, index as usize) {
+            Some(bytes) => bytes,
+            None => return STATUS_NOT_FOUND,
+        };
+
         let mut result_bytes = Vec::with_capacity(1 + binary.len());
         result_bytes.push(FORMAT_VERSION);
         result_bytes.extend_from_slice(&binary);
@@ -424,22 +435,22 @@ pub extern "C" fn jsonb_exists_key(
             return STATUS_INVALID_INPUT;
         }
 
-        let key = match std::str::from_utf8(key_bytes) {
-            Ok(s) => s,
-            Err(_) => return STATUS_INVALID_INPUT,
-        };
+        // Preserve the old contract: a non-UTF-8 key is invalid input.
+        if std::str::from_utf8(key_bytes).is_err() {
+            return STATUS_INVALID_INPUT;
+        }
 
-        let jsonb_value = match jsonb::from_slice(&input[1..]) {
-            Ok(v) => v,
-            Err(_) => return STATUS_INVALID_INPUT,
-        };
+        let doc = &input[1..];
 
-        let object = match jsonb_value.as_object() {
-            Some(obj) => obj,
-            None => return STATUS_INVALID_INPUT,
-        };
+        // A non-object (or malformed) document is invalid input, matching the
+        // old as_object() == None path.
+        if !jsonb::is_object(doc) {
+            return STATUS_INVALID_INPUT;
+        }
 
-        let exists = object.contains_key(key);
+        // Zero-copy raw key probe: walks the jbe header comparing key bytes
+        // without materializing a Value tree or extracting the value.
+        let exists = jsonb::exists_all_keys(doc, std::iter::once(key_bytes));
         unsafe {
             *out_result = if exists { 1 } else { 0 };
         }
@@ -469,18 +480,13 @@ pub extern "C" fn jsonb_type_of(
             return STATUS_INVALID_INPUT;
         }
 
-        let jsonb_value = match jsonb::from_slice(&input[1..]) {
-            Ok(v) => v,
+        // Raw header inspection: reads the container header (and, for a
+        // scalar container, its single JEntry) to name the type. No Value
+        // tree is built. The crate's type_of returns the same strings the
+        // old Value-match produced: null/boolean/number/string/array/object.
+        let type_name = match jsonb::type_of(&input[1..]) {
+            Ok(name) => name,
             Err(_) => return STATUS_INVALID_INPUT,
-        };
-
-        let type_name = match jsonb_value {
-            jsonb::Value::Null => "null",
-            jsonb::Value::Bool(_) => "boolean",
-            jsonb::Value::Number(_) => "number",
-            jsonb::Value::String(_) => "string",
-            jsonb::Value::Array(_) => "array",
-            jsonb::Value::Object(_) => "object",
         };
 
         let text_bytes = type_name.as_bytes().to_vec();
@@ -517,12 +523,11 @@ pub extern "C" fn jsonb_array_length(
             return STATUS_INVALID_INPUT;
         }
 
-        let jsonb_value = match jsonb::from_slice(&input[1..]) {
-            Ok(v) => v,
-            Err(_) => return STATUS_INVALID_INPUT,
-        };
-
-        let length = match jsonb_value.array_length() {
+        // Raw header inspection: the array length lives in the container
+        // header's low bits, so this reads one u32 with no Value tree. Returns
+        // None for a non-array (or malformed) document, matching the old
+        // Value::array_length() == None -> invalid input behavior.
+        let length = match jsonb::array_length(&input[1..]) {
             Some(len) => len as i64,
             None => return STATUS_INVALID_INPUT,
         };
@@ -556,17 +561,17 @@ pub extern "C" fn jsonb_object_keys(
             return STATUS_INVALID_INPUT;
         }
 
-        let jsonb_value = match jsonb::from_slice(&input[1..]) {
-            Ok(v) => v,
-            Err(_) => return STATUS_INVALID_INPUT,
-        };
-
-        let keys_value = match jsonb_value.object_keys() {
-            Some(v) => v,
+        // Raw navigation: builds the keys array (a jsonb array of strings)
+        // directly from the object's key JEntries and key bytes, with no
+        // Value tree and no per-value re-encode. The output is byte-identical
+        // to the old Value::object_keys().to_vec() path: both emit an array
+        // container header followed by the string keys in stored order.
+        // Returns None for a non-object (or malformed) document.
+        let binary = match jsonb::object_keys(&input[1..]) {
+            Some(bytes) => bytes,
             None => return STATUS_INVALID_INPUT,
         };
 
-        let binary = keys_value.to_vec();
         let mut result_bytes = Vec::with_capacity(1 + binary.len());
         result_bytes.push(FORMAT_VERSION);
         result_bytes.extend_from_slice(&binary);

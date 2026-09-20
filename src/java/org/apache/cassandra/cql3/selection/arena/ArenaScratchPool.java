@@ -19,6 +19,7 @@ package org.apache.cassandra.cql3.selection.arena;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
@@ -371,6 +372,38 @@ public final class ArenaScratchPool
          */
         public MemorySegment slice(long offset, long size)
         {
+            return backingSegment.asSlice(absoluteOffset(offset, size), size);
+        }
+
+        /**
+         * Read a native, unaligned 4-byte int at logical {@code offset} straight off the backing
+         * segment, without allocating a slice.  Used on the hot sort-compare path for the per-column
+         * length prefixes, where a {@link #slice} would allocate a {@code NativeMemorySegmentImpl}
+         * on every read.  The bytes read are identical to
+         * {@code slice(offset, 4).get(JAVA_INT_UNALIGNED, 0)}.
+         */
+        public int getInt(long offset)
+        {
+            return backingSegment.get(ValueLayout.JAVA_INT_UNALIGNED, absoluteOffset(offset, Integer.BYTES));
+        }
+
+        /**
+         * Copy {@code size} bytes at logical {@code offset} into {@code dst} at {@code dstOffset},
+         * reading straight off the backing segment with no slice allocation.  Used on the hot
+         * sort-compare path to pull a column's value bytes into reusable on-heap scratch.
+         */
+        public void copyTo(long offset, int size, byte[] dst, int dstOffset)
+        {
+            MemorySegment.copy(backingSegment, ValueLayout.JAVA_BYTE, absoluteOffset(offset, size), dst, dstOffset, size);
+        }
+
+        /**
+         * Map a logical {@code [offset, offset + size)} range to an absolute offset in the backing
+         * segment, validating lease bounds and the single-block (straddle-free) invariant.  Shared by
+         * {@link #slice}, {@link #getInt} and {@link #copyTo}.
+         */
+        private long absoluteOffset(long offset, long size)
+        {
             if (released)
                 throw new IllegalStateException("Lease already released");
 
@@ -385,8 +418,7 @@ public final class ArenaScratchPool
                     String.format("Slice [%d, %d) straddles a block boundary (block size %d)",
                                   offset, offset + size, BLOCK_SIZE));
 
-            long absoluteOffset = (long) blockIndices[logicalBlock] * BLOCK_SIZE + offsetInBlock;
-            return backingSegment.asSlice(absoluteOffset, size);
+            return (long) blockIndices[logicalBlock] * BLOCK_SIZE + offsetInBlock;
         }
 
         /**

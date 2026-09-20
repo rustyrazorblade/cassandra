@@ -167,17 +167,149 @@ public abstract class QueryOptions implements RealTimeFunctionContext
      */
     public static final class JoinHash
     {
+        // Exactly one of these is non-null.  rowsByKey is the general ByteBuffer path; primitive is the
+        // fixed-width fast path (see SelectStatement.primitiveJoinKeyWidth).
         private final Map<ByteBuffer, List<List<byte[]>>> rowsByKey;
+        private final LongJoinHash primitive;
 
         public JoinHash(Map<ByteBuffer, List<List<byte[]>>> rowsByKey)
         {
             this.rowsByKey = rowsByKey;
+            this.primitive = null;
+        }
+
+        public JoinHash(LongJoinHash primitive)
+        {
+            this.primitive = primitive;
+            this.rowsByKey = null;
+        }
+
+        /** @return true when this hash is keyed on a decoded primitive long instead of a ByteBuffer. */
+        public boolean isPrimitive()
+        {
+            return primitive != null;
         }
 
         /** @return the build rows that carry {@code key}, or null when the build side has none. */
         public List<List<byte[]>> get(ByteBuffer key)
         {
             return rowsByKey.get(key);
+        }
+
+        /** @return the build rows that carry the decoded primitive {@code key}, or null when none. */
+        public List<List<byte[]>> get(long key)
+        {
+            return primitive.get(key);
+        }
+    }
+
+    /**
+     * A minimal open-addressing long-keyed map for the fixed-width JOIN build side.  It avoids the
+     * per-probe {@code ByteBuffer.wrap(...)} allocation and the byte-walk content hash of the general
+     * {@code HashMap<ByteBuffer, ...>} path, and it avoids {@code Long} autoboxing on lookup.  Not
+     * thread-safe: it is built once on the coordinator and then read-only for the probe.  Research POC
+     * (CQL_JOIN_ENABLED).
+     */
+    public static final class LongJoinHash
+    {
+        private long[] keys;
+        private List<List<byte[]>>[] values;
+        private int mask;
+        private int size;
+        private int resizeAt;
+        // Key 0 is the empty-slot sentinel, so it is tracked separately.
+        private boolean hasZeroKey;
+        private List<List<byte[]>> zeroValue;
+
+        @SuppressWarnings("unchecked")
+        public LongJoinHash(int expectedEntries)
+        {
+            int capacity = tableSizeFor(Math.max(4, expectedEntries) * 2);
+            keys = new long[capacity];
+            values = (List<List<byte[]>>[]) new List<?>[capacity];
+            mask = capacity - 1;
+            resizeAt = (capacity * 3) / 4;
+        }
+
+        /**
+         * @return the row list already stored for {@code key}, creating and inserting an empty list when
+         * absent.  Mirrors {@code rowsByKey.computeIfAbsent(k, x -> new ArrayList<>())}.
+         */
+        public List<List<byte[]>> getOrCreate(long key)
+        {
+            if (key == 0)
+            {
+                if (zeroValue == null)
+                    zeroValue = new ArrayList<>();
+                return zeroValue;
+            }
+
+            int slot = slotFor(key);
+            if (keys[slot] == key)
+                return values[slot];
+
+            List<List<byte[]>> created = new ArrayList<>();
+            keys[slot] = key;
+            values[slot] = created;
+            if (++size >= resizeAt)
+                resize();
+            return created;
+        }
+
+        /** @return the build rows carrying {@code key}, or null when there are none. */
+        public List<List<byte[]>> get(long key)
+        {
+            if (key == 0)
+                return zeroValue;
+
+            int slot = slotFor(key);
+            return keys[slot] == key ? values[slot] : null;
+        }
+
+        // Linear probe to the key's slot, or to the first empty (0) slot.
+        private int slotFor(long key)
+        {
+            int slot = hash(key) & mask;
+            while (keys[slot] != 0 && keys[slot] != key)
+                slot = (slot + 1) & mask;
+            return slot;
+        }
+
+        @SuppressWarnings("unchecked")
+        private void resize()
+        {
+            long[] oldKeys = keys;
+            List<List<byte[]>>[] oldValues = values;
+            int capacity = oldKeys.length * 2;
+            keys = new long[capacity];
+            values = (List<List<byte[]>>[]) new List<?>[capacity];
+            mask = capacity - 1;
+            resizeAt = (capacity * 3) / 4;
+            for (int i = 0; i < oldKeys.length; i++)
+            {
+                long k = oldKeys[i];
+                if (k != 0)
+                {
+                    int slot = slotFor(k);
+                    keys[slot] = k;
+                    values[slot] = oldValues[i];
+                }
+            }
+        }
+
+        // Fibonacci-style bit mix so sequential keys do not cluster.
+        private static int hash(long key)
+        {
+            long h = key * 0x9E3779B97F4A7C15L;
+            return (int) (h ^ (h >>> 32));
+        }
+
+        private static int tableSizeFor(int n)
+        {
+            int cap = 4;
+            while (cap < n)
+                cap <<= 1;
+            return cap;
         }
     }
 

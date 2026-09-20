@@ -21,6 +21,9 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+import com.google.common.annotations.VisibleForTesting;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,6 +43,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.MonotonicClock;
 
 /**
  * Arena-based single-partition sort/dedup operator.
@@ -95,7 +99,10 @@ public final class ArenaAggregationOperator implements AutoCloseable
         try (ArenaAggregationOperator operator = new ArenaAggregationOperator(plan, columnCount, deadlineNanos))
         {
             operator.bufferPartition(partition, selection, options, table, nowInSec);
-            operator.sortRows();
+            // A window (ROW_NUMBER) query ranks every row by its position in the FULL sorted buffer,
+            // so it must sort the whole buffer; pass limit 0 to force the full sort.  A plain ORDER BY
+            // ... LIMIT k passes the user limit so a small k routes through the bounded top-K path.
+            operator.sortRows(appendWindowRank ? 0 : userLimit);
             ResultSet result = operator.materialize(resultMetadata, userLimit, appendWindowRank);
             if (logger.isDebugEnabled())
                 logger.debug("Arena aggregation path taken: {} rows buffered, {} bytes leased, key columns {}",
@@ -120,6 +127,64 @@ public final class ArenaAggregationOperator implements AutoCloseable
             // as an internal error rather than masking it as an invalid request.
             logger.error("Arena aggregation internal error", e);
             throw e;
+        }
+    }
+
+    /**
+     * Test-support entry: buffer already-projected synthetic rows, sort them by the plan's key, and
+     * return the top rows in sorted order.  This drives the SAME code the query path drives -- the
+     * real {@link ArenaRowBuffer#appendRow} for buffering, {@link #sortRows(int)} (which selects the
+     * bounded top-K path when {@code limit} is small relative to the buffered row count, otherwise the
+     * introsort, both over {@link ArenaRowComparator#compare}, which reads key columns straight off the
+     * backing segment into reusable scratch), and
+     * {@link ArenaRowBuffer#extractRow} for materialization -- with no shortcut and no change to the
+     * query path.  It only skips CQL parse/execute, row iteration, and projection, so a microbench can
+     * isolate buffer+compare+sort cost.
+     *
+     * <p>Each call leases fresh scratch and releases it on return, matching one query's lifecycle.
+     *
+     * @param projectedRows   the projected rows; each row is a list of {@code columnCount} column
+     *                        values (a null element means a null column), already in encoded bytes
+     * @param columnCount     the number of columns per row
+     * @param plan            an arena-owned, sort-needed plan (see {@link ArenaOperatorPlan#forSort})
+     * @param limit           the number of top rows to return, or {@code <= 0} for all rows
+     * @return the top {@code limit} rows in sorted order
+     */
+    @VisibleForTesting
+    public static List<List<byte[]>> sortSyntheticRows(List<List<byte[]>> projectedRows,
+                                                       int columnCount,
+                                                       ArenaOperatorPlan plan,
+                                                       int limit)
+    {
+        long deadlineNanos = MonotonicClock.Global.preciseTime.now() + TimeUnit.MINUTES.toNanos(10);
+        try (ArenaAggregationOperator operator = new ArenaAggregationOperator(plan, columnCount, deadlineNanos))
+        {
+            // Buffer through the real appendRow path, computing null flags and the group hash exactly
+            // as bufferPartition does.
+            for (List<byte[]> row : projectedRows)
+            {
+                boolean[] nullFlags = new boolean[columnCount];
+                for (int i = 0; i < columnCount; i++)
+                    nullFlags[i] = (row.get(i) == null);
+                int groupHash = Arrays.hashCode(row.toArray());
+                operator.buffer.appendRow(row, nullFlags, groupHash);
+            }
+
+            operator.sortRows(limit);
+
+            // Materialize the top rows in sorted order, mirroring the non-window branch of materialize.
+            int count = operator.buffer.getRowCount();
+            int effectiveLimit = (limit > 0 && limit < count) ? limit : count;
+            List<List<byte[]>> out = new ArrayList<>(effectiveLimit);
+            for (int i = 0; i < effectiveLimit; i++)
+                out.add(operator.buffer.extractRow(operator.buffer.orderAt(i)));
+            return out;
+        }
+        catch (ArenaCapacityException e)
+        {
+            // A synthetic run that overruns the per-query lease or row cap is a bench misconfiguration,
+            // not a user request; surface it directly.
+            throw new RuntimeException(e);
         }
     }
 
@@ -209,18 +274,33 @@ public final class ArenaAggregationOperator implements AutoCloseable
     }
 
     /**
-     * Sort the buffered rows in place by the plan's key columns, ascending.
-     * Uses introsort: quicksort with a median-of-three pivot, falling back to heapsort once the
-     * recursion depth passes {@code 2*floor(log2(n))}, and to insertion sort on small ranges.  This
-     * gives O(n log n) worst case and bounded stack depth, so a pre-sorted or adversarial partition
-     * cannot degrade to O(n^2) or overflow the stack.
+     * Order the buffered rows in place by the plan's key columns, ascending, leaving the first
+     * {@code limit} sort positions holding the rows the caller will materialize.
+     *
+     * <p>Two strategies, same comparator:
+     * <ul>
+     *   <li>When a small {@code limit} is present ({@code 0 < limit < rowCount}), select only the
+     *       {@code limit} smallest rows with a bounded max-heap of size {@code limit}
+     *       (see {@link #selectTopK}).  This is O(n log k) instead of the full sort's O(n log n) and,
+     *       for small k over large n, does far fewer compares.</li>
+     *   <li>Otherwise (no limit, or a limit at least as large as the row count -- where the full sort
+     *       is already optimal, and the window/ROW_NUMBER path which needs the whole buffer ranked)
+     *       run introsort over the whole buffer: quicksort with a median-of-three pivot, falling back
+     *       to heapsort once the recursion depth passes {@code 2*floor(log2(n))}, and to insertion sort
+     *       on small ranges.  This gives O(n log n) worst case and bounded stack depth, so a pre-sorted
+     *       or adversarial partition cannot degrade to O(n^2) or overflow the stack.</li>
+     * </ul>
+     *
+     * @param limit the number of leading rows the caller needs, or {@code <= 0} to order the whole
+     *              buffer
      */
-    private void sortRows()
+    private void sortRows(int limit)
     {
-        // Introsort is not stable, so rows that compare equal on the sort key keep an arena-defined
+        // Neither strategy is stable, so rows that compare equal on the sort key keep an arena-defined
         // order.  ROW_NUMBER therefore assigns distinct, contiguous ranks over a tie group, but the
         // order within the group is not specified.  This matches SQL ROW_NUMBER, whose result is
-        // documented as nondeterministic when the ORDER BY is not unique.
+        // documented as nondeterministic when the ORDER BY is not unique.  (ROW_NUMBER always takes the
+        // full-sort branch below, because its caller passes limit 0.)
         if (!plan.needsSort())
             return;
 
@@ -228,8 +308,56 @@ public final class ArenaAggregationOperator implements AutoCloseable
         if (count < 2)
             return;
 
+        // Bounded top-K: only worthwhile when the caller wants strictly fewer rows than are buffered.
+        // At limit >= count every row is returned, so the full sort is already optimal.
+        if (limit > 0 && limit < count)
+        {
+            selectTopK(limit, count);
+            return;
+        }
+
         int depthLimit = 2 * (31 - Integer.numberOfLeadingZeros(count)); // 2 * floor(log2(count))
         introSort(0, count - 1, depthLimit);
+    }
+
+    /**
+     * Select the {@code k} smallest rows (by the plan's key columns) out of {@code n} buffered rows
+     * and leave them in the first {@code k} sort positions in ascending order.  O(n log k).
+     *
+     * <p>Reuses the on-heap {@code order} permutation as the working array: positions {@code [0, k)}
+     * hold a max-heap of row indices, so the root (position 0) is the LARGEST of the {@code k} smallest
+     * rows seen so far.  Every comparison goes through the SAME {@link ArenaRowComparator} the full
+     * sort uses -- via {@link #cmp} (heap-internal compares) and one direct
+     * {@link ArenaRowComparator#compare} per scanned row -- which reads key columns off the backing
+     * segment into reusable scratch, so no comparison allocates.  Heap moves are O(1) integer swaps on
+     * {@code order}; the off-heap payload never moves.
+     */
+    private void selectTopK(int k, int n)
+    {
+        // Seed the heap with the first k rows.  appendRow left order[0..k-1] as the identity, so sort
+        // position p already maps to row index p; build a max-heap over those positions.
+        for (int start = (k >>> 1) - 1; start >= 0; start--)
+            siftDown(0, start, k);
+
+        // Scan the remaining rows.  A row smaller than the current largest kept row (the root) evicts
+        // the root; the heap then re-settles so the root is again the largest of the kept k.
+        for (int r = k; r < n; r++)
+        {
+            if (comparator.compare(r, buffer.orderAt(0)) < 0)
+            {
+                buffer.setOrder(0, r);
+                siftDown(0, 0, k);
+            }
+        }
+
+        // The k winners occupy positions [0, k) as a max-heap.  Heapsort them in place: repeatedly
+        // move the current largest to the end of the shrinking heap, leaving positions [0, k) in
+        // ascending order so materialize reads them non-decreasing.
+        for (int end = k - 1; end > 0; end--)
+        {
+            swap(0, end);
+            siftDown(0, 0, end);
+        }
     }
 
     /**

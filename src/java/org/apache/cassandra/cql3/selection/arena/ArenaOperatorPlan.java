@@ -19,6 +19,8 @@ package org.apache.cassandra.cql3.selection.arena;
 
 import java.util.List;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.selection.Selection;
@@ -106,6 +108,21 @@ public final class ArenaOperatorPlan
     private static ArenaOperatorPlan fallback()
     {
         return new ArenaOperatorPlan(false, false, List.of(), List.of(), List.of());
+    }
+
+    /**
+     * Test-support factory: build an arena-owned, sort-needed plan directly from a resolved sort key,
+     * bypassing the prepare/restrictions machinery.  This exists only so a microbench (or unit test)
+     * can drive {@link ArenaAggregationOperator}'s buffer/compare/sort in isolation from CQL parse and
+     * execute.  It does not change how the query path builds plans; that path still goes through
+     * {@link #plan}.
+     */
+    @VisibleForTesting
+    public static ArenaOperatorPlan forSort(List<Integer> keyColumnIndices,
+                                            List<AbstractType<?>> keyColumnTypes,
+                                            List<Boolean> keyColumnReversed)
+    {
+        return new ArenaOperatorPlan(true, true, keyColumnIndices, keyColumnTypes, keyColumnReversed);
     }
 
     public boolean isArenaOwned()

@@ -335,6 +335,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         private final int buildKeyIndex;
         private final int probeKeyIndex;
         private final boolean probeKeySynthetic;
+        // Serialized width of the join key when the fixed-width primitive long path applies, else -1.
+        private final int primitiveKeyWidth;
 
         JoinSpec(SelectStatement buildSide,
                  ColumnMetadata probeKey,
@@ -342,7 +344,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                  ResultSet.ResultMetadata combinedMetadata,
                  int buildKeyIndex,
                  int probeKeyIndex,
-                 boolean probeKeySynthetic)
+                 boolean probeKeySynthetic,
+                 int primitiveKeyWidth)
         {
             this.buildSide = buildSide;
             this.probeKey = probeKey;
@@ -351,6 +354,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             this.buildKeyIndex = buildKeyIndex;
             this.probeKeyIndex = probeKeyIndex;
             this.probeKeySynthetic = probeKeySynthetic;
+            this.primitiveKeyWidth = primitiveKeyWidth;
         }
     }
 
@@ -720,7 +724,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                                          null,
                                          PotentialTxnConflicts.DISALLOW);
 
-        Map<ByteBuffer, List<List<byte[]>>> rowsByKey = new HashMap<>();
+        // A fixed-width, byte-canonical key (int, bigint, ...) uses a primitive long-keyed map that
+        // avoids the per-probe ByteBuffer.wrap allocation and the byte-walk content hash.  Every other
+        // key type keeps the general ByteBuffer map.  Exactly one of these is populated.
+        boolean primitiveKey = joinSpec.primitiveKeyWidth > 0;
+        Map<ByteBuffer, List<List<byte[]>>> rowsByKey = primitiveKey ? null : new HashMap<>();
+        QueryOptions.LongJoinHash primitiveRowsByKey = primitiveKey ? new QueryOptions.LongJoinHash(16) : null;
         int rowCount;
 
         // Isolate the build read's client warnings from the outer client, then restore the outer state.
@@ -754,7 +763,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                 // INNER JOIN: a null build key can never match a probe key, so drop it from the hash.
                 if (keyBytes == null)
                     continue;
-                rowsByKey.computeIfAbsent(ByteBuffer.wrap(keyBytes), k -> new ArrayList<>()).add(buildRow);
+                if (primitiveKey)
+                    primitiveRowsByKey.getOrCreate(packJoinKey(keyBytes)).add(buildRow);
+                else
+                    rowsByKey.computeIfAbsent(ByteBuffer.wrap(keyBytes), k -> new ArrayList<>()).add(buildRow);
             }
         }
         finally
@@ -767,7 +779,23 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             throw invalidRequest("JOIN build side %s has more than %d rows (cassandra.cql.join.max_rows); " +
                                  "refine the query or raise the limit.", build.table(), maxRows);
 
-        return QueryOptions.withJoinResult(options, new QueryOptions.JoinHash(rowsByKey));
+        QueryOptions.JoinHash joinHash = primitiveKey ? new QueryOptions.JoinHash(primitiveRowsByKey)
+                                                      : new QueryOptions.JoinHash(rowsByKey);
+        return QueryOptions.withJoinResult(options, joinHash);
+    }
+
+    /**
+     * Packs the raw serialized bytes of a fixed-width (<= 8 bytes) join key into a long, big-endian.
+     * All values of a given fixed-width type share the same length, so this is a collision-free
+     * bijection: two keys pack to the same long only when their bytes are equal.  Shared by the build
+     * side, the probe side, and the JMH bench so all three key the map identically.
+     */
+    public static long packJoinKey(byte[] keyBytes)
+    {
+        long v = 0;
+        for (byte b : keyBytes)
+            v = (v << 8) | (b & 0xFFL);
+        return v;
     }
 
     /**
@@ -1542,6 +1570,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             throw invalidRequest("JOIN probe side %s has more than %d rows (cassandra.cql.join.max_rows); " +
                                  "refine the query or raise the limit.", table, maxRows);
 
+        // Mirror the build side: a fixed-width key looks up the primitive long map, everything else
+        // the ByteBuffer map.  isPrimitive() is decided once by the build side, off joinSpec, so the
+        // two sides always agree on the path.
+        boolean primitiveKey = buildHash.isPrimitive();
         long outputCount = 0;
         ResultSet joined = new ResultSet(joinSpec.combinedMetadata);
         for (List<byte[]> probeRow : probeRows.rows)
@@ -1551,7 +1583,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             if (probeKeyBytes == null)
                 continue;
 
-            List<List<byte[]>> matches = buildHash.get(ByteBuffer.wrap(probeKeyBytes));
+            List<List<byte[]>> matches = primitiveKey ? buildHash.get(packJoinKey(probeKeyBytes))
+                                                      : buildHash.get(ByteBuffer.wrap(probeKeyBytes));
             if (matches == null)
                 continue;
 
@@ -2068,7 +2101,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                               cs.name);
                 ResultSet.ResultMetadata combinedMetadata = new ResultSet.ResultMetadata(combined);
 
-                joinSpec = new JoinSpec(buildSide, probeKey, buildKey, combinedMetadata, buildKeyIndex, probeKeyIndex, probeKeySynthetic);
+                joinSpec = new JoinSpec(buildSide, probeKey, buildKey, combinedMetadata, buildKeyIndex, probeKeyIndex, probeKeySynthetic,
+                                        primitiveJoinKeyWidth(buildKey.type));
             }
 
             return new SelectStatement(table,
@@ -2115,6 +2149,24 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                 if (isNonByteCanonicalJoinType(sub))
                     return true;
             return false;
+        }
+
+        /**
+         * @return the fixed serialized width, in bytes, of a join key that can take the primitive
+         * long fast path, or {@code -1} when it cannot.  The fast path applies to a byte-canonical
+         * type (the caller has already rejected the non-canonical ones, so equal bytes mean equal
+         * values) whose values all serialize to a fixed width of 1..8 bytes: tinyint, smallint, int,
+         * bigint, boolean, timestamp, date, time, and the like.  Every value of such a type has the
+         * same width, so packing those bytes big-endian into a long is a collision-free bijection and
+         * long equality is exactly byte equality.  Variable-width types (text, blob, varint, inet) and
+         * wider fixed types (uuid, timeuuid: 16 bytes) return -1 and keep the ByteBuffer path.
+         */
+        static int primitiveJoinKeyWidth(AbstractType<?> type)
+        {
+            if (isNonByteCanonicalJoinType(type))
+                return -1;
+            int width = type.unwrap().valueLengthIfFixed();
+            return (width >= 1 && width <= 8) ? width : -1;
         }
 
         /**
