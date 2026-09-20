@@ -2917,14 +2917,8 @@ public final class CursorReads
                             // nameCmp == 0: this row is a requested name.  Read the rest of the row,
                             // decode its clustering, and materialize it, then advance past the name.
                             state = cursor.finishRowHeader(uDesc);
-                            Clustering<?> matched = (Clustering<?>) toClusteringPrefix();
-                            rowBuilder.newRow(matched);
-                            state = materializeRowContents(state);
+                            state = emitRow(state, (Clustering<?>) toClusteringPrefix(), unfiltereds);
                             materializedCount++;
-                            Row matchedRow = rowBuilder.build();
-                            // mirrors ForwardReader.computeNext's next.isEmpty() skip
-                            if (!matchedRow.isEmpty())
-                                unfiltereds.add(matchedRow);
                             nameIdx++;
                             break;
                         }
@@ -2934,13 +2928,8 @@ public final class CursorReads
                         // stop before materializing this row's cells
                         if (endBound != null && metadata.comparator.compare(clustering, endBound) >= 0)
                             break readLoop;
-                        rowBuilder.newRow(clustering);
-                        state = materializeRowContents(state);
+                        state = emitRow(state, clustering, unfiltereds);
                         materializedCount++;
-                        Row row = rowBuilder.build();
-                        // mirrors ForwardReader.computeNext's next.isEmpty() skip
-                        if (!row.isEmpty())
-                            unfiltereds.add(row);
                         break;
                     }
                     case TOMBSTONE_START:
@@ -2964,6 +2953,22 @@ public final class CursorReads
 
             UNFILTEREDS_MATERIALIZED.addAndGet(materializedCount);
             return new MaterializedPartition(partitionDeletion, staticRow, unfiltereds, openMarkerAtStart);
+        }
+
+        /**
+         * Materializes the row the cursor is parked on into {@link #rowBuilder} and appends it to
+         * {@code out} unless it is empty (mirroring {@code ForwardReader.computeNext}'s isEmpty skip).
+         * Shared by the names-read and slice-read {@code ROW_START} branches of {@link #materializeLoop}.
+         * Returns the cursor state after the row's cells.
+         */
+        private int emitRow(int state, Clustering<?> clustering, List<Unfiltered> out) throws IOException
+        {
+            rowBuilder.newRow(clustering);
+            state = materializeRowContents(state);
+            Row row = rowBuilder.build();
+            if (!row.isEmpty())
+                out.add(row);
+            return state;
         }
 
         /**
