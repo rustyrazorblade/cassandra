@@ -151,6 +151,78 @@ public class FastByteOperationsTest
         assert sameComparisonResult(PJO.compare(bytes1, bytes2), UO.compare(bytes1, bytes2));
     }
 
+    // Exercises the explicit-range buffer-vs-buffer compare(ByteBuffer, int, int, ByteBuffer, int, int).
+    // The cursor names read is its only caller, and every clustering there uses a custom comparator, so
+    // the differential tests never run this overload. It compares an absolute [offset, offset+length)
+    // range of each buffer without moving the buffer, so the range must not depend on position().
+    @Test
+    public void testExplicitRangeBufferComparisons()
+    {
+        byte[] bytes1 = new byte[128];
+        for (int i = 0; i < 200; i++)
+        {
+            rand.nextBytes(bytes1);
+            for (int shorterBy = 0; shorterBy < 16; shorterBy++)
+            {
+                byte[] bytes2 = Arrays.copyOf(bytes1, bytes1.length - shorterBy);
+                // twiddle bytes near both ends so a difference lands before and after the length cut
+                for (int j = 0; j < 16; j++)
+                {
+                    for (int index : new int[]{ j, bytes2.length - (j + 1) })
+                    {
+                        bytes2[index] += 1;
+                        testExplicitRangeComparison(bytes1, bytes2);
+                        bytes2[index] -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    private void testExplicitRangeComparison(byte[] bytes1, byte[] bytes2)
+    {
+        // all four heap/direct backings, so the array-offset path and the direct-address path both run
+        testExplicitRange(wrap1(bytes1, false), wrap2(bytes2, false), bytes1.length, bytes2.length);
+        testExplicitRange(wrap1(bytes1, true), wrap2(bytes2, true), bytes1.length, bytes2.length);
+        testExplicitRange(wrap1(bytes1, false), wrap2(bytes2, true), bytes1.length, bytes2.length);
+        testExplicitRange(wrap1(bytes1, true), wrap2(bytes2, false), bytes1.length, bytes2.length);
+    }
+
+    private void testExplicitRange(ByteBuffer b1, ByteBuffer b2, int len1, int len2)
+    {
+        // slice() puts each array at a non-zero position, so position() is a real absolute offset
+        int off1 = b1.position();
+        int off2 = b2.position();
+        // whole values, and a sub-range that skips the first 10 bytes of each
+        checkExplicitRange(b1, off1, len1, b2, off2, len2);
+        if (len1 > 10 && len2 > 10)
+            checkExplicitRange(b1, off1 + 10, len1 - 10, b2, off2 + 10, len2 - 10);
+    }
+
+    private void checkExplicitRange(ByteBuffer b1, int off1, int l1, ByteBuffer b2, int off2, int l2)
+    {
+        int expected = refCompare(b1, off1, l1, b2, off2, l2);
+        int p1 = b1.position(), p2 = b2.position();
+        assert sameComparisonResult(expected, PJO.compare(b1, off1, l1, b2, off2, l2));
+        assert sameComparisonResult(expected, UO.compare(b1, off1, l1, b2, off2, l2));
+        // the compare must not move either buffer's position or limit
+        assert b1.position() == p1 && b2.position() == p2;
+    }
+
+    // Plain unsigned lexicographic compare, the ground truth the fast paths must match.
+    private static int refCompare(ByteBuffer b1, int off1, int l1, ByteBuffer b2, int off2, int l2)
+    {
+        int len = Math.min(l1, l2);
+        for (int i = 0; i < len; i++)
+        {
+            int x = b1.get(off1 + i) & 0xff;
+            int y = b2.get(off2 + i) & 0xff;
+            if (x != y)
+                return x - y;
+        }
+        return l1 - l2;
+    }
+
     static boolean sameComparisonResult(int exp, int act)
     {
         if (exp < 0)

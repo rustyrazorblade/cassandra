@@ -45,8 +45,8 @@ import org.apache.cassandra.index.Index;
 /**
  * A TIMED read A/B for the legacy-2i names read: the cursor read path versus the iterator read path.
  * It runs an index-backed {@code SELECT ... WHERE v = ?} and consumes every returned row.  This is the
- * same path {@code CursorReads}'s names read serves and the same one Items 1/2/#11 changed; the
- * allocation burn A/B measures bytes, this measures wall-clock.
+ * same path {@code CursorReads}'s names read serves and the same one the compare and decode
+ * optimizations changed; the allocation burn A/B measures bytes, this measures wall-clock.
  *
  * <p>The workload mirrors the burn test's scattered read ({@code Cursor2iBurnDifferentialTest}): a
  * table with an index on {@code v}, laid out as {@code partitions x clusteringsPerPartition = rowCount},
@@ -101,7 +101,7 @@ public class Read2iBench extends CQLTester
         beforeTest(); // JMH does not run JUnit @Before, so create the default keyspaces explicitly
         cursorReadsWas = DatabaseDescriptor.cursorReadsEnabled();
         selectedFormatWas = DatabaseDescriptor.getSelectedSSTableFormat().name();
-        // Pin BTI: the cursor names read's per-block seeking path (the code Items 1/2 changed) is BTI.
+        // Pin BTI: the cursor names read's per-block seeking path (the optimized code) is BTI.
         DatabaseDescriptor.setSelectedSSTableFormat("bti");
         DatabaseDescriptor.setCursorReadsEnabled(isCursor);
 

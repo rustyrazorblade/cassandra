@@ -97,6 +97,38 @@ public class NamesReadDifferentialTest extends CursorReadDifferentialTester
                                                  RowFilter.none(), DataLimits.NONE, key, filter);
     }
 
+    /**
+     * Like {@link #namesCommand}, but the clusterings decompose from arbitrary values, not longs.
+     * A names read on a non-bigint clustering (such as text) needs this.
+     */
+    protected SinglePartitionReadCommand namesCommandValues(ColumnFamilyStore cfs, long pk, long nowInSec, Object... cks)
+    {
+        TableMetadata metadata = cfs.metadata();
+        BTreeSet.Builder<Clustering<?>> names = BTreeSet.builder(metadata.comparator);
+        for (Object ck : cks)
+            names.add(Util.clustering(metadata.comparator, ck));
+        ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(names.build(), false);
+        DecoratedKey key = cfs.getPartitioner().decorateKey(ByteBufferUtil.bytes(pk));
+        return SinglePartitionReadCommand.create(metadata, nowInSec, ColumnFilter.all(metadata),
+                                                 RowFilter.none(), DataLimits.NONE, key, filter);
+    }
+
+    /**
+     * Like {@link #namesCommandValues}, but each name is an array of clustering-component values,
+     * for a table with a multi-column clustering key.
+     */
+    protected SinglePartitionReadCommand namesCommandComposite(ColumnFamilyStore cfs, long pk, long nowInSec, Object[]... names)
+    {
+        TableMetadata metadata = cfs.metadata();
+        BTreeSet.Builder<Clustering<?>> clusterings = BTreeSet.builder(metadata.comparator);
+        for (Object[] name : names)
+            clusterings.add(Util.clustering(metadata.comparator, name));
+        ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(clusterings.build(), false);
+        DecoratedKey key = cfs.getPartitioner().decorateKey(ByteBufferUtil.bytes(pk));
+        return SinglePartitionReadCommand.create(metadata, nowInSec, ColumnFilter.all(metadata),
+                                                 RowFilter.none(), DataLimits.NONE, key, filter);
+    }
+
     private void createTwoIntTable()
     {
         createTable("CREATE TABLE %s (pk bigint, ck bigint, v1 bigint, v2 text, PRIMARY KEY (pk, ck))");
@@ -230,6 +262,64 @@ public class NamesReadDifferentialTest extends CursorReadDifferentialTester
 
         long now = FBUtilities.nowInSeconds();
         Supplier<SinglePartitionReadCommand> cmd = () -> namesCommand(cfs, 1L, now, 30L, 40L, 50L, 60L);
+        assertCursorNamesReadMatchesIterator(cfs, cmd);
+    }
+
+    @Test
+    public void namesWithByteOrderClustering() throws Throwable
+    {
+        // A text clustering is byte-order comparable, so this is the only scenario that runs
+        // ClusteringComparator's byte-order compare branch; every bigint-keyed table takes the
+        // custom-comparator branch instead.  The gap rows between the requested names exercise the
+        // gap skip, and a row delete and a TTL among the names vary the matched-row body.
+        createTable("CREATE TABLE %s (pk bigint, ck text, v1 bigint, v2 text, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int i = 0; i < 100; i++)
+            execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?)",
+                    1L, String.format("k%03d", i), (long) i, "value-" + i);
+        // a row-level delete and a long TTL among the requested names
+        execute("DELETE FROM %s WHERE pk = ? AND ck = ?", 1L, "k050");
+        execute("INSERT INTO %s (pk, ck, v1, v2) VALUES (?, ?, ?, ?) USING TTL 1000000", 1L, "k060", 60L, "ttl-60");
+        flush();
+
+        long now = FBUtilities.nowInSeconds();
+        // scattered names with gap rows between them: k050 deleted, k060 has a TTL, k999 absent
+        Supplier<SinglePartitionReadCommand> cmd = () -> namesCommandValues(cfs, 1L, now,
+                                                                            "k005", "k042", "k050", "k060", "k077", "k999");
+        assertCursorNamesReadMatchesIterator(cfs, cmd);
+    }
+
+    @Test
+    public void namesWithMultiComponentClustering() throws Throwable
+    {
+        // A two-column clustering exercises readRowClustering's multi-component decode and the
+        // two-pointer name compare across more than one component.  The first component is text
+        // (byte-order comparable), the second is bigint (a custom comparator), so a single row
+        // decode runs both compare branches in ClusteringComparator.
+        createTable("CREATE TABLE %s (pk bigint, ck1 text, ck2 bigint, v1 bigint, v2 text, PRIMARY KEY (pk, ck1, ck2))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        // 10 ck1 groups, 10 ck2 rows each: 100 rows, so the requested names have gap rows between them
+        for (int a = 0; a < 10; a++)
+            for (int b = 0; b < 10; b++)
+                execute("INSERT INTO %s (pk, ck1, ck2, v1, v2) VALUES (?, ?, ?, ?, ?)",
+                        1L, String.format("g%02d", a), (long) b, (long) (a * 10 + b), "value-" + a + "-" + b);
+        // a row delete and a TTL among the requested names
+        execute("DELETE FROM %s WHERE pk = ? AND ck1 = ? AND ck2 = ?", 1L, "g03", 3L);
+        execute("INSERT INTO %s (pk, ck1, ck2, v1, v2) VALUES (?, ?, ?, ?, ?) USING TTL 1000000",
+                1L, "g05", 5L, 55L, "ttl");
+        flush();
+
+        long now = FBUtilities.nowInSeconds();
+        // names scattered across ck1 groups: matches, a deleted row, a TTL row, and an absent one
+        Supplier<SinglePartitionReadCommand> cmd = () -> namesCommandComposite(cfs, 1L, now,
+                                                                              new Object[]{ "g01", 1L },
+                                                                              new Object[]{ "g03", 3L },
+                                                                              new Object[]{ "g05", 5L },
+                                                                              new Object[]{ "g07", 8L },
+                                                                              new Object[]{ "g09", 9L },
+                                                                              new Object[]{ "g09", 500L });
         assertCursorNamesReadMatchesIterator(cfs, cmd);
     }
 
