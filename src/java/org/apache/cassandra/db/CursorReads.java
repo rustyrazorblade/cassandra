@@ -131,6 +131,12 @@ public final class CursorReads
 
     /** Sstable legs served by a cursor. */
     private static final AtomicLong SSTABLE_LEGS_SERVED = new AtomicLong();
+    /** Names-read sstable legs served by a cursor (each also counted in {@link #SSTABLE_LEGS_SERVED}). */
+    private static final AtomicLong SSTABLE_NAMES_LEGS_SERVED = new AtomicLong();
+    /** Names-read sstable legs the gate declined, so they fell back to the iterator path.  This is
+     *  the silent-fallback attribution counter for the names read: one increment per sstable that
+     *  {@link #isNamesReadSupported} rejected. */
+    private static final AtomicLong SSTABLE_NAMES_LEGS_DECLINED = new AtomicLong();
     /** Gated-in legs where the sstable turned out not to contain the partition (no cursor opened). */
     private static final AtomicLong SSTABLE_LEGS_WITHOUT_PARTITION = new AtomicLong();
     /** Sstable legs where the BTI row index produced a forward seek into the partition.  Counts
@@ -215,6 +221,18 @@ public final class CursorReads
     public static long sstableLegsForceOpened()
     {
         return SSTABLE_LEGS_FORCE_OPENED.get();
+    }
+
+    @VisibleForTesting
+    public static long sstableNamesLegsServed()
+    {
+        return SSTABLE_NAMES_LEGS_SERVED.get();
+    }
+
+    @VisibleForTesting
+    public static long sstableNamesLegsDeclined()
+    {
+        return SSTABLE_NAMES_LEGS_DECLINED.get();
     }
 
     public static long cursorMergesServed()
@@ -399,17 +417,10 @@ public final class CursorReads
                                           ColumnFamilyStore cfs,
                                           List<SSTableReader> sstables)
     {
-        if (!DatabaseDescriptor.cursorReadsEnabled())
+        if (!tableSupportsCursor(cfs))
             return false;
 
         TableMetadata metadata = cfs.metadata();
-        if (CursorCompactor.unsupportedMetadata(metadata, false))
-            return false;
-        if (metadata.isView())
-            return false;
-        if (cfs.isRowCacheEnabled())
-            return false;
-
         ClusteringIndexFilter filter = command.clusteringIndexFilter();
         boolean sliceFilter = filter instanceof ClusteringIndexSliceFilter;
         boolean namesFilter = filter instanceof ClusteringIndexNamesFilter;
@@ -435,11 +446,42 @@ public final class CursorReads
         // per-sstable checks below still run for every candidate; an empty list skips the loop.
         for (SSTableReader sstable : sstables)
         {
-            if (!sstable.descriptor.version.isLatestVersion())
-                return false;
-            if (CursorCompactor.unsupportedHeaderColumns(metadata, sstable, false))
+            if (!sstableSupportsCursor(metadata, sstable))
                 return false;
         }
+        return true;
+    }
+
+    /**
+     * The table-level part of the cursor support gate, shared by {@link #isReadSupported} and
+     * {@link #isNamesReadSupported}: cursor reads must be enabled, and the table must not be one the
+     * cursor path cannot serve (unsupported metadata, view, or row-cache-enabled).
+     */
+    private static boolean tableSupportsCursor(ColumnFamilyStore cfs)
+    {
+        if (!DatabaseDescriptor.cursorReadsEnabled())
+            return false;
+        TableMetadata metadata = cfs.metadata();
+        if (CursorCompactor.unsupportedMetadata(metadata, false))
+            return false;
+        if (metadata.isView())
+            return false;
+        if (cfs.isRowCacheEnabled())
+            return false;
+        return true;
+    }
+
+    /**
+     * The per-sstable part of the cursor support gate, shared by {@link #isReadSupported} and
+     * {@link #isNamesReadSupported}: the sstable must be the latest on-disk version and must not
+     * carry header columns the cursor path cannot decode.
+     */
+    private static boolean sstableSupportsCursor(TableMetadata metadata, SSTableReader sstable)
+    {
+        if (!sstable.descriptor.version.isLatestVersion())
+            return false;
+        if (CursorCompactor.unsupportedHeaderColumns(metadata, sstable, false))
+            return false;
         return true;
     }
 
@@ -461,28 +503,28 @@ public final class CursorReads
                                                ColumnFamilyStore cfs,
                                                SSTableReader sstable)
     {
-        if (!DatabaseDescriptor.cursorReadsEnabled())
-            return false;
-
-        TableMetadata metadata = cfs.metadata();
-        if (CursorCompactor.unsupportedMetadata(metadata))
-            return false;
-        if (metadata.isCounter() || metadata.isView())
-            return false;
-        if (cfs.isRowCacheEnabled())
-            return false;
+        if (!tableSupportsCursor(cfs))
+            return declineNamesLeg();
+        if (cfs.metadata().isCounter())
+            return declineNamesLeg();
 
         ClusteringIndexFilter filter = command.clusteringIndexFilter();
         if (!(filter instanceof ClusteringIndexNamesFilter))
-            return false;
+            return declineNamesLeg();
         if (filter.isReversed())
-            return false;
+            return declineNamesLeg();
 
-        if (!sstable.descriptor.version.isLatestVersion())
-            return false;
-        if (CursorCompactor.unsupportedHeaderColumns(metadata, sstable))
-            return false;
+        if (!sstableSupportsCursor(cfs.metadata(), sstable))
+            return declineNamesLeg();
         return true;
+    }
+
+    /** Records that a names-read sstable leg fell back to the iterator path, then returns false so
+     *  it reads as a plain guard at each {@link #isNamesReadSupported} rejection. */
+    private static boolean declineNamesLeg()
+    {
+        SSTABLE_NAMES_LEGS_DECLINED.incrementAndGet();
+        return false;
     }
 
     /**
@@ -533,6 +575,9 @@ public final class CursorReads
      */
     private static UnfilteredRowIterator completeNamesLeg(PendingLeg leg, Slices pointSlices)
     {
+        // The cursor opened a leg for this names read, so this sstable's contribution is cursor-served
+        // (rather than iterator-served).  Attribute it for the silent-fallback accounting.
+        SSTABLE_NAMES_LEGS_SERVED.incrementAndGet();
         if (leg.namesSeekingApplicable())
             return completeNamesSeekingLeg(leg, pointSlices);
         return completeSingleLegEmitting(leg, pointSlices);
@@ -2822,6 +2867,13 @@ public final class CursorReads
          * unfiltered, reads on from the open state (a seek there would land in the partition header).
          * Then it materializes just up to the group's last slice end.  The seed is the block's
          * row-index open-deletion, exactly as {@link #readRows} seeds it.
+         *
+         * <p>Note on the per-group bound: only the TOMBSTONE_START branch of the walk checks
+         * {@code endBound}.  A requested-name ROW is never endBound-stopped; the two-pointer merge
+         * instead stops the row walk when the last requested name in the group has been consumed
+         * (nameIdx == nameCount).  So a group may read and skip gap rows past its own block until it
+         * reaches a row greater than its last name (or PARTITION_END).  The walk is therefore bounded
+         * per group, not strictly proportional to the number of matched names.
          */
         MaterializedPartition materializeSeekingGroup(long blockPosition, boolean doSeek, int noSeekState,
                                                       DeletionTime seed, ClusteringBound<?> endBound,
@@ -2911,7 +2963,7 @@ public final class CursorReads
                             {
                                 // gap row inside the covering span: never emitted, so skip its body on
                                 // disk rather than decode and discard it.
-                                state = cursor.skipRowFromClustering(false);
+                                state = cursor.skipRowFromClustering();
                                 break;
                             }
                             // nameCmp == 0: this row is a requested name.  Read the rest of the row,

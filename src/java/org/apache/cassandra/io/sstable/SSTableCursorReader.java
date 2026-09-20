@@ -1059,13 +1059,17 @@ public class SSTableCursorReader implements AutoCloseable
      * Skips a gap row's body after {@link #readRowClustering}. The clustering was compared and did
      * not match a requested name, so seek past the body without reading its liveness or columns.
      */
-    public int skipRowFromClustering(boolean autoContinue)
+    public int skipRowFromClustering()
     {
         if (state != ROW_CLUSTERING_START) throw new IllegalStateException();
         try
         {
             dataReader.seek(unfilteredEnd);
-            return checkNextFlagsAfterStaticRowOrUnfilteredStart(autoContinue);
+            // The row body has been skipped, so the descriptor's dataStart no longer describes
+            // anything current. Close the window instead of leaving that value reachable, the same
+            // way readTombstoneMarker does.
+            unfilteredEnd = NO_UNFILTERED_END;
+            return checkNextFlagsAfterStaticRowOrUnfilteredStart(false);
         }
         catch (IOException e)
         {
