@@ -695,9 +695,15 @@ public final class ArenaScratchPool
      * type allows more than one later.  AutoCloseable so every space it handed out is always released,
      * whether the operator closed it or not (cancel, timeout, and exception paths).
      *
+     * <p>A query's scratch is single-thread-confined: the same thread acquires it, fills it, and closes it
+     * (the whole {@code acquire} / fill / sort / materialize / close lifecycle runs synchronously on one
+     * query-serving thread; the admission wait blocks that same thread up to the deadline).  Each
+     * {@link ScratchSpace} enforces that with a confined {@link Arena}, so a stray cross-thread touch or
+     * close faults instead of corrupting silently.
+     *
      * <p>It also carries a cooperative cancellation flag.  {@link #cancel()} sets the flag; the operator
-     * path may check {@link #isCancelled()} and stop.  Cancellation does not close spaces across threads;
-     * the confined-arena model comes in a later step.
+     * path may check {@link #isCancelled()} and stop.  Cancellation only sets the flag on the owning
+     * thread; it does not close spaces from another thread.
      */
     public final class QueryScratch implements AutoCloseable
     {
@@ -808,10 +814,14 @@ public final class ArenaScratchPool
         private final int slot;
         private final long windowOffset;
         private final long capacityBytes;
-        // Per-acquire confined scope over the window.  It binds this space's reads to the acquiring
-        // (possibly virtual) thread, so a cross-thread read faults at the boundary instead of corrupting
-        // silently.  It allocates nothing and makes no syscall: it is a thin scope wrapper over a slice of
-        // the shared reservation.
+        // Per-acquire confined scope over the window.  It binds every access to this window -- fills,
+        // reads, and the zeroing on release -- to the acquiring (possibly virtual) thread, so a stray
+        // cross-thread touch faults at the boundary (WrongThreadException) instead of corrupting silently.
+        // It allocates nothing and makes no syscall: it is a thin scope wrapper over a slice of the shared
+        // reservation, and its reinterpret cleanup is null, so it owns no native memory.  It is therefore
+        // NOT closed explicitly (closing a confined Arena must run on its owner thread, and there is
+        // nothing native to release); the scope is reclaimed with this space.  Its role is to ENFORCE the
+        // single-thread contract on access, not to hold a resource.
         private final Arena confinement;
         private final MemorySegment window;
         // Two touched extents, so release zeroes only what was written and keeps lazy commit intact.  Zero
@@ -819,18 +829,16 @@ public final class ArenaScratchPool
         // never inferred from a midpoint: payload writes advance payloadHighWater (grows up from 0), sort
         // index writes lower indexLowWater (grows down from the top).
         //
-        // These three fields are volatile so a cross-thread close (cancel or timeout, see close()) sees the
-        // fill thread's latest values and zeroes and returns exactly what was written; a plain read could
-        // see stale values and leak a prior tenant's bytes.  Each field is written at most once per row or
-        // per index entry (not per byte), so the volatile cost is negligible against the sort.  Some writes
-        // are read-modify-write (for example advancing payloadHighWater only when the new end is higher);
-        // that is still correct because every ScratchSpace has a single filling thread, so no two threads
-        // race to update these while it fills.
-        private volatile long payloadHighWater;
-        private volatile long indexLowWater;
+        // These fields are plain (not volatile): a ScratchSpace is confined to a single thread for its whole
+        // lifetime.  One thread acquires it, fills it, sorts, and closes it (see the QueryScratch contract),
+        // so the close reads the same thread's latest values with no cross-thread publication needed.  The
+        // window's own confined Arena enforces that confinement: a touch from another thread faults rather
+        // than racing these fields.
+        private long payloadHighWater;
+        private long indexLowWater;
         // Coarse committed charge already reported to the pool for this window (touched extents rounded to
         // whole pages).  Grows as the query fills; returned in full on release.
-        private volatile long chargedBytes;
+        private long chargedBytes;
         private boolean released;
 
         private ScratchSpace(int slot)
@@ -990,11 +998,11 @@ public final class ArenaScratchPool
          * can observe the window while this thread zeroes it.  Zeroing before the free bit is set
          * preserves the invariant that a space never reads a prior tenant's bytes.
          *
-         * <p>Zeroing goes through the SHARED reservation ({@link #backingSegment}), not the confined
-         * {@link #window}.  Release can run on a thread other than the one that acquired (cancel,
-         * timeout), so it must not be gated on the confining thread; the shared reservation has no thread
-         * restriction.  The confined scope is dropped, not closed: closing a confined arena must run on
-         * its owner thread, so we let the scope become unreachable and be reclaimed instead.
+         * <p>A scratch space is single-thread-confined: one thread acquires it, fills it, and closes it
+         * (see {@link QueryScratch}).  Zeroing therefore goes through the confined {@link #window}, so a
+         * stray cross-thread close of a filled space faults (WrongThreadException) rather than corrupting
+         * silently.  The confined scope owns no native memory (its reinterpret cleanup is null), so it is
+         * not closed here; it is reclaimed with this space.
          */
         @Override
         public void close()
@@ -1006,11 +1014,12 @@ public final class ArenaScratchPool
             released = true;
 
             // Zero the two touched extents while the window is still privately owned (its free bit is
-            // clear).  Only touched pages are zeroed, so the untouched middle gap stays uncommitted.
+            // clear).  Only touched pages are zeroed, so the untouched middle gap stays uncommitted.  This
+            // goes through the confined window, so it runs on the acquiring thread by construction.
             if (payloadHighWater > 0)
-                backingSegment.asSlice(windowOffset, payloadHighWater).fill((byte) 0);
+                window.asSlice(0, payloadHighWater).fill((byte) 0);
             if (indexLowWater < capacityBytes)
-                backingSegment.asSlice(windowOffset + indexLowWater, capacityBytes - indexLowWater).fill((byte) 0);
+                window.asSlice(indexLowWater, capacityBytes - indexLowWater).fill((byte) 0);
 
             lock.lock();
             try
