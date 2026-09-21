@@ -45,6 +45,11 @@ public class RawSelector
      */
     public static List<Selectable> toSelectables(List<RawSelector> raws, final TableMetadata table)
     {
+        // Reject an over-nested projection expression before the recursive prepare below runs, so a
+        // pathologically deep expression cannot overflow the stack during preparation.
+        for (RawSelector raw : raws)
+            Selectable.Raw.checkNestingDepth(raw.selectable);
+
         return Lists.transform(raws, raw -> raw.prepare(table));
     }
 

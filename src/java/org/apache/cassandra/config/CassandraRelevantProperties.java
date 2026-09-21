@@ -262,6 +262,8 @@ public enum CassandraRelevantProperties
     CONSISTENT_SIMULTANEOUS_MOVES_ALLOW("cassandra.consistent.simultaneousmoves.allow"),
     /** Feature flag for CASE expressions in the SELECT projection list. ON by default. Research POC. */
     CQL_CASE_EXPRESSION_ENABLED("cassandra.cql.case_expression.enabled", "true"),
+    /** Maximum nesting depth of a SELECT projection expression, enforced at prepare time to stop a deep expression from overflowing the stack. */
+    CQL_EXPRESSION_MAX_DEPTH("cassandra.cql.expression.max_depth", "100"),
     /** Feature flag for the broadcast hash JOIN of two tables on a single equi-predicate. ON by default. Research POC. */
     CQL_JOIN_ENABLED("cassandra.cql.join.enabled", "true"),
     /** Row cap for a broadcast hash JOIN, enforced on the build side, the probe side, and the joined output. Default ON. Research POC. */

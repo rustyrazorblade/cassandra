@@ -18,9 +18,11 @@
  */
 package org.apache.cassandra.cql3.selection;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -160,6 +162,60 @@ public interface Selectable extends AssignmentTestable
     public interface Raw
     {
         public Selectable prepare(TableMetadata table);
+
+        /**
+         * The direct child expressions of this node in the raw (unprepared) selection tree.
+         * <p>Leaf nodes (columns, terms, window functions) return an empty list; only nodes that nest
+         * other {@code Selectable.Raw}s override this. It lets the nesting depth be measured before
+         * {@link #prepare} runs, since {@code prepare} is itself recursive and a pathologically deep
+         * expression would otherwise overflow the stack during preparation.</p>
+         */
+        default List<Raw> getRawChildren()
+        {
+            return Collections.emptyList();
+        }
+
+        /**
+         * Rejects a projection expression nested deeper than
+         * {@link CassandraRelevantProperties#CQL_EXPRESSION_MAX_DEPTH}.
+         * <p>The tree is walked iteratively with an explicit work stack, never by recursion, and the
+         * walk bails the moment the limit is exceeded. So the guard runs before — and cannot itself
+         * trigger — the {@link StackOverflowError} that a recursive {@code prepare} of a deep
+         * expression would cause.</p>
+         */
+        static void checkNestingDepth(Raw root)
+        {
+            if (root == null)
+                return;
+
+            int maxDepth = CassandraRelevantProperties.CQL_EXPRESSION_MAX_DEPTH.getInt();
+
+            // Each node is paired with its depth (the root is depth 1) on two parallel stacks.
+            Deque<Raw> nodes = new ArrayDeque<>();
+            Deque<Integer> depths = new ArrayDeque<>();
+            nodes.push(root);
+            depths.push(1);
+
+            while (!nodes.isEmpty())
+            {
+                Raw node = nodes.pop();
+                int depth = depths.pop();
+
+                if (depth > maxDepth)
+                    throw invalidRequest("SELECT expression is nested too deeply; the maximum nesting depth is %d " +
+                                         "(configurable with the %s system property).",
+                                         maxDepth, CassandraRelevantProperties.CQL_EXPRESSION_MAX_DEPTH.getKey());
+
+                for (Raw child : node.getRawChildren())
+                {
+                    if (child != null)
+                    {
+                        nodes.push(child);
+                        depths.push(depth + 1);
+                    }
+                }
+            }
+        }
     }
 
     public static class WithTerm implements Selectable
@@ -363,6 +419,12 @@ public interface Selectable extends AssignmentTestable
             {
                 return new WritetimeOrTTL((ColumnMetadata) column.prepare(table), selected.prepare(table), kind);
             }
+
+            @Override
+            public List<Selectable.Raw> getRawChildren()
+            {
+                return Arrays.asList(column, selected);
+            }
         }
     }
 
@@ -460,6 +522,12 @@ public interface Selectable extends AssignmentTestable
 
                 return new WithFunction(fun, preparedArgs);
             }
+
+            @Override
+            public List<Selectable.Raw> getRawChildren()
+            {
+                return args;
+            }
         }
     }
 
@@ -528,6 +596,12 @@ public interface Selectable extends AssignmentTestable
             public WithCast prepare(TableMetadata table)
             {
                 return new WithCast(arg.prepare(table), type);
+            }
+
+            @Override
+            public List<Selectable.Raw> getRawChildren()
+            {
+                return Collections.singletonList(arg);
             }
         }
     }
@@ -732,6 +806,24 @@ public interface Selectable extends AssignmentTestable
                 }
 
                 return new CaseExpression(branches, preparedElse, resultType);
+            }
+
+            @Override
+            public List<Selectable.Raw> getRawChildren()
+            {
+                List<Selectable.Raw> children = new ArrayList<>();
+                if (operand != null)
+                    children.add(operand);
+                for (RawWhen when : whens)
+                {
+                    children.add(when.value);
+                    if (when.right != null)
+                        children.add(when.right);
+                    children.add(when.result);
+                }
+                if (elseResult != null)
+                    children.add(elseResult);
+                return children;
             }
 
             private static AbstractType<?> typeOf(Selectable selectable, String keyspace)
@@ -991,6 +1083,12 @@ public interface Selectable extends AssignmentTestable
             {
                 return new WithFieldSelection(selected.prepare(table), field);
             }
+
+            @Override
+            public List<Selectable.Raw> getRawChildren()
+            {
+                return Collections.singletonList(selected);
+            }
         }
     }
 
@@ -1125,6 +1223,12 @@ public interface Selectable extends AssignmentTestable
             {
                 return new BetweenParenthesesOrWithTuple(raws.stream().map(p -> p.prepare(cfm)).collect(Collectors.toList()));
             }
+
+            @Override
+            public List<Selectable.Raw> getRawChildren()
+            {
+                return raws;
+            }
         }
     }
 
@@ -1215,6 +1319,12 @@ public interface Selectable extends AssignmentTestable
             public Selectable prepare(TableMetadata cfm)
             {
                 return new WithArrayLiteral(raws.stream().map(p -> p.prepare(cfm)).collect(Collectors.toList()));
+            }
+
+            @Override
+            public List<Selectable.Raw> getRawChildren()
+            {
+                return raws;
             }
         }
     }
@@ -1451,6 +1561,12 @@ public interface Selectable extends AssignmentTestable
             {
                 return new WithSet(raws.stream().map(p -> p.prepare(cfm)).collect(Collectors.toList()));
             }
+
+            @Override
+            public List<Selectable.Raw> getRawChildren()
+            {
+                return raws;
+            }
         }
     }
 
@@ -1638,6 +1754,18 @@ public interface Selectable extends AssignmentTestable
             {
                 return new WithMapOrUdt(cfm, raws);
             }
+
+            @Override
+            public List<Selectable.Raw> getRawChildren()
+            {
+                List<Selectable.Raw> children = new ArrayList<>(raws.size() * 2);
+                for (Pair<Selectable.Raw, Selectable.Raw> raw : raws)
+                {
+                    children.add(raw.left);
+                    children.add(raw.right);
+                }
+                return children;
+            }
         }
     }
 
@@ -1749,6 +1877,12 @@ public interface Selectable extends AssignmentTestable
                 if (type.isFreezable())
                     type = type.freeze();
                 return new WithTypeHint(typeRaw.toString(), type, selectable);
+            }
+
+            @Override
+            public List<Selectable.Raw> getRawChildren()
+            {
+                return Collections.singletonList(raw);
             }
         }
     }
@@ -1892,6 +2026,12 @@ public interface Selectable extends AssignmentTestable
             }
 
             @Override
+            public List<Selectable.Raw> getRawChildren()
+            {
+                return Collections.singletonList(selected);
+            }
+
+            @Override
             public String toString()
             {
                 return String.format("%s[%s]", selected, element);
@@ -1983,6 +2123,12 @@ public interface Selectable extends AssignmentTestable
             public WithSliceSelection prepare(TableMetadata cfm)
             {
                 return new WithSliceSelection(selected.prepare(cfm), from, to);
+            }
+
+            @Override
+            public List<Selectable.Raw> getRawChildren()
+            {
+                return Collections.singletonList(selected);
             }
 
             @Override
