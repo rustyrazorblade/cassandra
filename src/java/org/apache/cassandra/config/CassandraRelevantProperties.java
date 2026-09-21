@@ -717,6 +717,14 @@ public enum CassandraRelevantProperties
     TCM_USE_ATOMIC_LONG_PROCESSOR("cassandra.test.use_atomic_long_processor", "false"),
     TCM_USE_TEST_NO_OP_REPLICATOR("cassandra.test.use_no_op_replicator", "false"),
     TEST_ACCORD_STORE_THREAD_CHECKS_ENABLED("cassandra.test.accord.store.thread_checks_enabled", "true"),
+    /** Row count for the arena resident-sort burn test.  Raise it to sort a larger partition. */
+    TEST_ARENA_BURN_ROWS("cassandra.test.arena_burn_rows", "100000"),
+    /** Row count per schema for the arena sort property test. */
+    TEST_ARENA_PROPERTY_ROWS("cassandra.test.arena_property_rows", "300"),
+    /** Number of random schemas the arena sort property test generates. */
+    TEST_ARENA_PROPERTY_SCHEMAS("cassandra.test.arena_property_schemas", "60"),
+    /** Entropy seed for the arena sort property test, so a failure reproduces. */
+    TEST_ARENA_PROPERTY_SEED("cassandra.test.arena_property_seed", "44542312670"),
     TEST_BBFAILHELPER_ENABLED("test.bbfailhelper.enabled"),
     TEST_BLOB_SHARED_SEED("cassandra.test.blob.shared.seed", "42"),
     TEST_BYTEMAN_TRANSFORMATIONS_DEBUG("cassandra.test.byteman.transformations.debug"),

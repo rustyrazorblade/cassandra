@@ -68,7 +68,7 @@ public class ArenaResidentSortBurnTest extends CQLTester
     private static final Logger logger = LoggerFactory.getLogger(ArenaResidentSortBurnTest.class);
 
     // Row count knob.  Default 100_000 per the project rule; overridable on the command line.
-    private static final int ROWS = Integer.getInteger("cassandra.test.arena_burn_rows", 100_000);
+    private static final int ROWS = CassandraRelevantProperties.TEST_ARENA_BURN_ROWS.getInt();
 
     // 256 KiB placement granularity, mirrors ArenaScratchPool.BLOCK_SIZE; used only to round the window.
     private static final long BLOCK_SIZE = 256L * 1024L;
