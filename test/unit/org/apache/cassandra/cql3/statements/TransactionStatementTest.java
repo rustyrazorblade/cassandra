@@ -114,9 +114,14 @@ public class TransactionStatementTest
     public void shouldRejectReferenceUpdateOutsideTxn()
     {
         String query = "UPDATE ks.tbl1 SET v = row2.v WHERE k=1 AND c=2;";
+        // A row reference is only legal inside a transaction, gated by the
+        // {isParsingTxn}? predicate.  ANTLR 4 hoists that predicate into
+        // prediction, so outside a transaction the alternative is pruned and the
+        // parser rejects the reference with "no viable alternative".  ANTLR 3
+        // reported "failed predicate" here; the rejection is the same.
         Assertions.assertThatThrownBy(() -> prepare(query))
                   .isInstanceOf(SyntaxException.class)
-                  .hasMessageContaining("failed predicate");
+                  .hasMessageContaining("no viable alternative");
     }
 
     @Test
