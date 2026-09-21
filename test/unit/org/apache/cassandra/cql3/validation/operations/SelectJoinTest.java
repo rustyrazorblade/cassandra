@@ -30,9 +30,11 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.CqlTransformDeadline;
 
 import static org.junit.Assert.assertEquals;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CQL_JOIN_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CQL_JOIN_MAX_ROWS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CQL_SUBQUERY_ENABLED;
@@ -646,6 +648,56 @@ public class SelectJoinTest extends CQLTester
         finally
         {
             CQL_JOIN_MAX_ROWS.reset();
+        }
+    }
+
+    // --- Transform timeout (G4) --------------------------------------------------------------------
+
+    /**
+     * G4: the join hash build and probe run on the coordinator thread after the base rows are read, so
+     * the read timeout no longer bounds them.  With a positive transform timeout armed and forced to
+     * expire, a join fails fast with an InvalidRequestException naming the knob.  The forced expiry makes
+     * the trip deterministic no matter how fast the tiny join runs.
+     */
+    @Test
+    public void testJoinTransformTimeoutTrips() throws Throwable
+    {
+        CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS.setLong(100L); // armed; forced expiry below trips it
+        CqlTransformDeadline.forceExpiredForTest = true;
+        try
+        {
+            String[] t = seedBasic();
+            String q = "SELECT id, val FROM " + fqn(t[0]) + " JOIN " + fqn(t[1]) + " ON " + t[0] + ".id = " + t[1] + ".bid";
+            assertInvalidMessage("cassandra.cql.transform_timeout_ms", q);
+        }
+        finally
+        {
+            CqlTransformDeadline.forceExpiredForTest = false;
+            CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS.reset();
+        }
+    }
+
+    /**
+     * G4: with the transform timeout disabled (0), a normal join runs unaffected, even with the
+     * forced-expiry test hook set.  This pins that the disabled sentinel bypasses the deadline entirely.
+     */
+    @Test
+    public void testJoinTransformTimeoutDisabledRunsNormally() throws Throwable
+    {
+        CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS.setLong(0L); // disabled
+        CqlTransformDeadline.forceExpiredForTest = true; // must be ignored while disabled
+        try
+        {
+            String[] t = seedBasic();
+            String q = "SELECT id, val FROM " + fqn(t[0]) + " JOIN " + fqn(t[1]) + " ON " + t[0] + ".id = " + t[1] + ".bid";
+            assertRowsIgnoringOrder(execute(q),
+                                    row(1, "a", 1, "x"),
+                                    row(2, "b", 2, "y"));
+        }
+        finally
+        {
+            CqlTransformDeadline.forceExpiredForTest = false;
+            CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS.reset();
         }
     }
 

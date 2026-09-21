@@ -31,6 +31,7 @@ import org.junit.After;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.CqlTransformDeadline;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -42,6 +43,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -70,6 +72,8 @@ public class ArenaAggregationTest extends CQLTester
         CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS.reset();
         CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES.reset();
         CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.reset();
+        CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS.reset();
+        CqlTransformDeadline.forceExpiredForTest = false;
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -358,6 +362,55 @@ public class ArenaAggregationTest extends CQLTester
         ArenaScratchPool.PoolStats stats = ArenaScratchPool.getInstance().getStats();
         assertThat(stats.leasedBytes).isEqualTo(0L);
         assertThat(stats.freeBytes).isEqualTo(stats.totalBytes);
+    }
+
+    /**
+     * G4 transform timeout: when the arena in-memory transform (the sort and the materialize that run
+     * after the read) exceeds its wall-clock cap, the query fails fast with an InvalidRequestException
+     * naming the knob, and the scratch lease is returned so the pool is fully free.  The cap is armed
+     * with a positive value and forced to expire, so the trip is deterministic no matter how fast the
+     * small sort runs.
+     */
+    @Test
+    public void testTransformTimeoutTripsAndReleasesPool() throws Throwable
+    {
+        CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
+        CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS.setLong(100L); // armed; forced expiry below trips it
+        CqlTransformDeadline.forceExpiredForTest = true;
+
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        for (int i = 0; i < 8; i++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", i, 8 - i);
+
+        assertThatThrownBy(() -> execute("SELECT ck, v FROM %s WHERE pk = 1 ORDER BY v"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("cassandra.cql.transform_timeout_ms");
+
+        ArenaScratchPool.PoolStats stats = ArenaScratchPool.getInstance().getStats();
+        assertThat(stats.leasedBytes).isEqualTo(0L);
+        assertThat(stats.freeBytes).isEqualTo(stats.totalBytes);
+    }
+
+    /**
+     * When the transform timeout is disabled (0), a normal arena ORDER BY runs unaffected, even with the
+     * forced-expiry test hook set.  This pins that the disabled sentinel bypasses the deadline entirely.
+     */
+    @Test
+    public void testTransformTimeoutDisabledRunsNormally() throws Throwable
+    {
+        CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
+        CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS.setLong(0L); // disabled
+        CqlTransformDeadline.forceExpiredForTest = true; // must be ignored while disabled
+
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 30)");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, 10)");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 3, 20)");
+
+        assertRows(execute("SELECT ck, v FROM %s WHERE pk = 1 ORDER BY v"),
+                   row(2, 10),
+                   row(3, 20),
+                   row(1, 30));
     }
 
     /**

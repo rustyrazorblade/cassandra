@@ -57,6 +57,7 @@ import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.CqlBuilder;
+import org.apache.cassandra.cql3.CqlTransformDeadline;
 import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -760,8 +761,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             }
 
             rowCount = buildRows.rows.size();
+            // The build side is read; the hash build below is CPU-bound work on the request thread, no
+            // longer covered by the read timeout.  Arm the transform deadline so a slow build fails fast
+            // instead of holding the coordinator thread and the materialized rows.
+            CqlTransformDeadline buildDeadline = CqlTransformDeadline.arm();
+            int buildIndex = 0;
             for (List<byte[]> buildRow : buildRows.rows)
             {
+                if ((buildIndex++ & CqlTransformDeadline.CHECK_MASK) == 0)
+                    buildDeadline.check();
                 byte[] keyBytes = buildRow.get(joinSpec.buildKeyIndex);
                 // INNER JOIN: a null build key can never match a probe key, so drop it from the hash.
                 if (keyBytes == null)
@@ -1588,8 +1596,16 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         boolean primitiveKey = buildHash.isPrimitive();
         long outputCount = 0;
         ResultSet joined = new ResultSet(joinSpec.combinedMetadata);
+        // The build hash is ready; the probe cross-product below is CPU-bound work on the request thread,
+        // no longer covered by the read timeout.  Arm the transform deadline so a slow probe (a wide
+        // fan-out, or many unmatched probe rows) fails fast instead of holding the coordinator thread.
+        CqlTransformDeadline probeDeadline = CqlTransformDeadline.arm();
+        long probeChecks = 0;
         for (List<byte[]> probeRow : probeRows.rows)
         {
+            // Check per probe row so unmatched rows, which never reach the inner loop, still trip.
+            if ((probeChecks++ & CqlTransformDeadline.CHECK_MASK) == 0)
+                probeDeadline.check();
             byte[] probeKeyBytes = probeRow.get(joinSpec.probeKeyIndex);
             // INNER JOIN: a null equi-join key matches nothing.
             if (probeKeyBytes == null)
@@ -1605,6 +1621,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             List<byte[]> probeShippedValues = probeRow.subList(0, probeShipped);
             for (List<byte[]> buildRow : matches)
             {
+                // Check inside the fan-out so a single hot key matching many build rows still trips.
+                if ((probeChecks++ & CqlTransformDeadline.CHECK_MASK) == 0)
+                    probeDeadline.check();
                 // Fail loudly before the cross-product output grows past the cap, naming the threshold.
                 if (maxRows > 0 && ++outputCount > maxRows)
                     throw invalidRequest("JOIN of %s and %s produces more than %d output rows " +

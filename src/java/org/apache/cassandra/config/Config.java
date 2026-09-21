@@ -175,6 +175,11 @@ public class Config
     public volatile long cql_arena_aggregation_max_rows = 1000000L;
     // Maximum rows for a CQL join (build, probe, and joined output).  A value of 0 or less disables the cap.
     public volatile long cql_join_max_rows = 1000000L;
+    // Wall-clock cap, in milliseconds, on the CQL in-memory transform (the arena sort and materialize, and
+    // the join build and probe) that runs AFTER the base rows are read.  This is separate from the read RPC
+    // timeout: it bounds only the CPU-bound transform so a slow transform fails fast instead of holding
+    // scratch open.  A value of 0 or less disables the cap.
+    public volatile long cql_transform_timeout_ms = 0L;
     // Maximum input document size for JSONB operations, in bytes.  Must be > 0.
     public volatile long jsonb_max_input_bytes = 10485760L;
     // Maximum nesting depth for JSONB documents.  Must be > 0.

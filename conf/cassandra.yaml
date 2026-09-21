@@ -1420,6 +1420,11 @@ request_timeout: 1800000ms
 # Maximum rows for a CQL join, applied to the build side, the probe side, and the joined output.
 # A value of 0 or less disables the cap.
 # cql_join_max_rows: 1000000
+# Wall-clock cap, in milliseconds, on the CQL in-memory transform (the arena sort and materialize, and the
+# join build and probe) that runs after the base rows are read.  Separate from read_request_timeout; it
+# bounds only the CPU-bound transform so a slow one fails fast instead of holding scratch open.  0 or less
+# disables the cap.
+# cql_transform_timeout_ms: 0
 # Maximum input document size for JSONB operations, in bytes.  Must be > 0.
 # jsonb_max_input_bytes: 10485760
 # Maximum nesting depth for JSONB documents.  Must be > 0.

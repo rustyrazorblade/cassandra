@@ -2815,6 +2815,23 @@ public class DatabaseDescriptor
                : conf.cql_arena_aggregation_max_rows;
     }
 
+    /**
+     * Wall-clock cap on the CQL in-memory transform (arena sort/materialize and join build/probe), in the
+     * requested unit.  The property overrides the yaml value.  A configured value of 0 or less means the cap
+     * is disabled, in which case this returns 0 regardless of the requested unit.
+     */
+    public static long getCqlTransformTimeout(TimeUnit unit)
+    {
+        long millis;
+        if (CassandraRelevantProperties.CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS.isPresent())
+            millis = CassandraRelevantProperties.CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS.getLong();
+        else
+            millis = conf == null
+                     ? CassandraRelevantProperties.CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS.getLong()
+                     : conf.cql_transform_timeout_ms;
+        return millis <= 0 ? 0 : unit.convert(millis, TimeUnit.MILLISECONDS);
+    }
+
     /** Maximum rows for a CQL join.  A value of 0 or less disables the cap (historic sentinel). */
     public static long getCqlJoinMaxRows()
     {

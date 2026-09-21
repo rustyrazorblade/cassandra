@@ -29,6 +29,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.CqlTransformDeadline;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.cql3.selection.Selection;
@@ -62,6 +63,10 @@ public final class ArenaAggregationOperator implements AutoCloseable
     private final ArenaRowComparator comparator;
     private final int maxRows;
     private final int columnCount;
+
+    // The wall-clock deadline for the in-memory transform (sort + materialize).  Armed by beginTransform;
+    // when the cap is disabled, its check() never throws.  Null before the first beginTransform call.
+    private CqlTransformDeadline transformDeadline;
 
     private ArenaAggregationOperator(ArenaOperatorPlan plan, int columnCount, long deadlineNanos) throws ArenaCapacityException
     {
@@ -107,6 +112,9 @@ public final class ArenaAggregationOperator implements AutoCloseable
         try (ArenaAggregationOperator operator = new ArenaAggregationOperator(plan, columnCount, deadlineNanos))
         {
             operator.bufferPartition(partition, selection, options, table, nowInSec);
+            // Arm the transform timeout now: the partition is read, so the cap measures only the
+            // CPU-bound sort and materialize that follow, not the read.
+            operator.beginTransform();
             // A window (ROW_NUMBER) query ranks every row by its position in the FULL sorted buffer,
             // so it must sort the whole buffer; pass limit 0 to force the full sort.  A plain ORDER BY
             // ... LIMIT k passes the user limit so a small k routes through the bounded top-K path.
@@ -127,6 +135,13 @@ public final class ArenaAggregationOperator implements AutoCloseable
         catch (OverloadedException e)
         {
             // Transient backpressure, not a defect: let it propagate so the driver backs off.
+            throw e;
+        }
+        catch (InvalidRequestException e)
+        {
+            // A user-facing limit (transform timeout, row cap) surfaced by the transform itself; the
+            // try-with-resources close has already returned the scratch lease.  Propagate it as-is rather
+            // than log it as an internal error.
             throw e;
         }
         catch (RuntimeException e)
@@ -178,6 +193,9 @@ public final class ArenaAggregationOperator implements AutoCloseable
                 operator.buffer.appendRow(row, nullFlags, groupHash);
             }
 
+            // Drive the same path the query path drives, including arming the transform deadline.  A bench
+            // run leaves the timeout disabled by default, so this is a no-op unless a test sets the knob.
+            operator.beginTransform();
             operator.sortRows(limit);
 
             // Materialize the top rows in sorted order, mirroring the non-window branch of materialize.
@@ -190,8 +208,9 @@ public final class ArenaAggregationOperator implements AutoCloseable
         }
         catch (ArenaCapacityException e)
         {
-            // A synthetic run that overruns the per-query lease or row cap is a bench misconfiguration,
-            // not a user request; surface it directly.
+            // A synthetic run that overruns the per-query lease or the row cap is a bench misconfiguration,
+            // not a user request; surface it directly.  A transform-timeout overrun surfaces as an
+            // (unchecked) InvalidRequestException and propagates on its own.
             throw new RuntimeException(e);
         }
     }
@@ -302,8 +321,19 @@ public final class ArenaAggregationOperator implements AutoCloseable
      * @param limit the number of leading rows the caller needs, or {@code <= 0} to order the whole
      *              buffer
      */
+    /**
+     * Arm the transform deadline.  Call this once the partition is read, just before the sort, so the cap
+     * measures only the CPU-bound transform (sort + materialize) and not the read.  When the cap is
+     * disabled (0 or less), the armed deadline never expires and every check is a no-op.
+     */
+    private void beginTransform()
+    {
+        this.transformDeadline = CqlTransformDeadline.arm();
+    }
+
     private void sortRows(int limit)
     {
+        transformDeadline.check();
         // Neither strategy is stable, so rows that compare equal on the sort key keep an arena-defined
         // order.  ROW_NUMBER therefore assigns distinct, contiguous ranks over a tie group, but the
         // order within the group is not specified.  This matches SQL ROW_NUMBER, whose result is
@@ -352,6 +382,8 @@ public final class ArenaAggregationOperator implements AutoCloseable
         // [k, n) still hold their append-order entries, so position r maps to row r here.
         for (int r = k; r < n; r++)
         {
+            if (((r - k) & CqlTransformDeadline.CHECK_MASK) == 0)
+                transformDeadline.check();
             if (comparator.compare(r, 0) < 0)
             {
                 buffer.copyIndex(0, r);
@@ -391,6 +423,8 @@ public final class ArenaAggregationOperator implements AutoCloseable
     {
         while (high - low >= INSERTION_SORT_THRESHOLD)
         {
+            // One clock read per partition step (each does O(range) work), off the per-compare hot path.
+            transformDeadline.check();
             if (depthLimit == 0)
             {
                 heapSort(low, high);
@@ -468,11 +502,17 @@ public final class ArenaAggregationOperator implements AutoCloseable
 
         // Build a max-heap over [low, high].
         for (int start = (n >>> 1) - 1; start >= 0; start--)
+        {
+            if ((start & CqlTransformDeadline.CHECK_MASK) == 0)
+                transformDeadline.check();
             siftDown(low, start, n);
+        }
 
         // Repeatedly move the max to the end and shrink the heap.
         for (int end = n - 1; end > 0; end--)
         {
+            if ((end & CqlTransformDeadline.CHECK_MASK) == 0)
+                transformDeadline.check();
             swap(low, low + end);
             siftDown(low, 0, end);
         }
@@ -519,6 +559,8 @@ public final class ArenaAggregationOperator implements AutoCloseable
             int requested = resultMetadata.getColumnCount() - 1;
             for (int i = 0; i < limit; i++)
             {
+                if ((i & CqlTransformDeadline.CHECK_MASK) == 0)
+                    transformDeadline.check();
                 List<byte[]> full = buffer.extractRow(i);
                 List<byte[]> out = new ArrayList<>(requested + 1);
                 for (int j = 0; j < requested; j++)
@@ -532,6 +574,8 @@ public final class ArenaAggregationOperator implements AutoCloseable
             // Extract in sorted order: position i maps to its row through the off-heap index pointer.
             for (int i = 0; i < limit; i++)
             {
+                if ((i & CqlTransformDeadline.CHECK_MASK) == 0)
+                    transformDeadline.check();
                 rows.add(buffer.extractRow(i));
             }
         }
