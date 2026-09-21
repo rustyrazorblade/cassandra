@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.cql3.functions;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
 
@@ -31,6 +32,7 @@ import org.apache.cassandra.db.marshal.jsonb.JsonbNative;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.JsonUtils;
 
 /**
  * JSONB functions that operate on binary JSONB values.
@@ -177,6 +179,35 @@ public class JsonbFcts
     };
 
     /**
+     * Render an extracted JSONB node as text with Postgres {@code ->>} semantics.
+     *
+     * <p>A JSON string returns its unquoted, de-escaped content ({@code fruit}, not {@code "fruit"}); a
+     * number, boolean, object, or array returns its JSON text unchanged ({@code 5}, {@code true},
+     * {@code {"a":1}}); a JSON null returns SQL {@code NULL}.  The node's serialization tells the type
+     * without a second native call: only a JSON string starts with a double quote, and only the JSON null
+     * literal is the bare text {@code null}.  Numbers pass through verbatim, so their precision and form are
+     * never reformatted.
+     */
+    private static ByteBuffer postgresText(ByteBuffer node) throws MarshalException
+    {
+        String text = JsonbNative.getInstance().toText(node);
+        if (text.equals("null"))
+            return null;
+        if (!text.isEmpty() && text.charAt(0) == '"')
+        {
+            try
+            {
+                text = JsonUtils.JSON_OBJECT_MAPPER.readValue(text, String.class);
+            }
+            catch (IOException e)
+            {
+                throw new MarshalException("Failed to decode JSONB string value: " + e.getMessage());
+            }
+        }
+        return UTF8Type.instance.decompose(text);
+    }
+
+    /**
      * Polymorphic accessor returning text: get a value by key from a JSONB object as text (text overload).
      */
     public static final NativeScalarFunction jsonbGetText_text = new NativeScalarFunction("jsonb_get_text", UTF8Type.instance, JsonbType.instance, UTF8Type.instance)
@@ -204,8 +235,7 @@ public class JsonbFcts
                 if (result == null)
                     return null;
 
-                String text = JsonbNative.getInstance().toText(result);
-                return UTF8Type.instance.decompose(text);
+                return postgresText(result);
             }
             catch (MarshalException e)
             {
@@ -242,8 +272,7 @@ public class JsonbFcts
                 if (result == null)
                     return null;
 
-                String text = JsonbNative.getInstance().toText(result);
-                return UTF8Type.instance.decompose(text);
+                return postgresText(result);
             }
             catch (MarshalException e)
             {

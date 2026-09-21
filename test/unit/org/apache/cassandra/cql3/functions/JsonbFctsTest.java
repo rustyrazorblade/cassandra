@@ -497,7 +497,41 @@ public class JsonbFctsTest
         assertNotNull(result);
 
         String text = UTF8Type.instance.compose(result);
-        assertEquals("\"Alice\"", text);
+        assertEquals("Alice", text);
+    }
+
+    /**
+     * jsonb_get_text follows Postgres {@code ->>}: a string value comes back unquoted and de-escaped;
+     * a number or boolean comes back as its text; an object or array comes back as its JSON text; a
+     * JSON null value comes back as SQL NULL.
+     */
+    @Test
+    public void testJsonbGetText_postgresScalarSemantics()
+    {
+        ByteBuffer jsonb = parseJson("{\"s\":\"fru\\\"it\",\"n\":5,\"f\":3.14,\"b\":true,\"z\":null,\"o\":{\"a\":1},\"arr\":[1,2]}");
+
+        assertEquals("fru\"it", getText(jsonb, "s"));   // string: unquoted and de-escaped
+        assertEquals("5", getText(jsonb, "n"));          // number: verbatim text
+        assertEquals("3.14", getText(jsonb, "f"));       // number: precision preserved
+        assertEquals("true", getText(jsonb, "b"));       // boolean: bare true/false
+        assertNull(getTextResult(jsonb, "z"));            // JSON null: SQL NULL
+
+        // object and array: the JSON text, no surrounding quotes stripped
+        assertEquals("{\"a\":1}", getText(jsonb, "o"));
+        assertEquals("[1,2]", getText(jsonb, "arr"));
+    }
+
+    private ByteBuffer getTextResult(ByteBuffer jsonb, String key)
+    {
+        Arguments args = makeNoopArguments(JsonbFcts.jsonbGetText_text, jsonb, key);
+        return JsonbFcts.jsonbGetText_text.execute(args);
+    }
+
+    private String getText(ByteBuffer jsonb, String key)
+    {
+        ByteBuffer result = getTextResult(jsonb, key);
+        assertNotNull(result);
+        return UTF8Type.instance.compose(result);
     }
 
     @Test

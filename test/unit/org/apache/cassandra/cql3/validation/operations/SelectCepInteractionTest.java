@@ -43,11 +43,9 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.CQL_WINDOW
  * previously untested.  Any REAL correctness bug discovered while building this matrix is left as
  * an {@code @Ignore}d, precisely-documented test rather than being papered over.</p>
  *
- * <p>Note on JSONB: {@code jsonb_get_text} returns the value's JSON serialization, so a string
- * value {@code fruit} comes back as the seven-character text {@code "fruit"} (the double quotes
- * are part of the returned text).  That is a single-feature JSONB semantics choice, not an
- * interaction defect, so the JSONB interaction tests either route through {@code jsonb_exists}
- * (a clean boolean) or assert the quoted text explicitly.</p>
+ * <p>Note on JSONB: {@code jsonb_get_text} follows Postgres {@code ->>}, so a string value
+ * {@code fruit} comes back unquoted as the five-character text {@code fruit}; a number or boolean
+ * comes back as its text.  The JSONB interaction tests assert the unquoted value.</p>
  */
 public class SelectCepInteractionTest extends CQLTester
 {
@@ -199,8 +197,8 @@ public class SelectCepInteractionTest extends CQLTester
 
     /**
      * A JSONB scalar projected through a ROW_NUMBER window.  The projected text must be buffered in
-     * the arena alongside the sort key and shipped in window (v) order.  jsonb_get_text returns the
-     * JSON serialization, so the value text carries its quotes.
+     * the arena alongside the sort key and shipped in window (v) order.  jsonb_get_text follows Postgres
+     * {@code ->>}, so the string value comes back unquoted.
      */
     @Test
     public void testJsonbProjectedThroughWindow() throws Throwable
@@ -211,9 +209,9 @@ public class SelectCepInteractionTest extends CQLTester
         execute("INSERT INTO %s (pk, ck, v, data) VALUES (1, 3, 20, jsonb_from_text('{\"name\":\"b\"}'))");
 
         assertRows(execute("SELECT ck, jsonb_get_text(data, 'name'), ROW_NUMBER() OVER (ORDER BY v) FROM %s WHERE pk = 1"),
-                   row(2, "\"a\"", 1L),
-                   row(3, "\"b\"", 2L),
-                   row(1, "\"c\"", 3L));
+                   row(2, "a", 1L),
+                   row(3, "b", 2L),
+                   row(1, "c", 3L));
     }
 
     /**
@@ -229,9 +227,9 @@ public class SelectCepInteractionTest extends CQLTester
         execute("INSERT INTO %s (pk, ck, v, data) VALUES (1, 3, 20, jsonb_from_text('{\"name\":\"b\"}'))");
 
         assertRows(execute("SELECT ck, jsonb_get_text(data, 'name') FROM %s WHERE pk = 1 ORDER BY v"),
-                   row(2, "\"a\""),
-                   row(3, "\"b\""),
-                   row(1, "\"c\""));
+                   row(2, "a"),
+                   row(3, "b"),
+                   row(1, "c"));
     }
 
     // =============================================================================================
