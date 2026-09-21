@@ -252,6 +252,11 @@ public final class ArenaScratchPool
     // path (charge grows) and decremented under the lock on release (charge returns).  Admission reads it.
     private final AtomicLong committedBytes;
     private final AtomicLong committedHighWater;
+    // Sum of the per-query reservations of all admitted queries, guarded by {@link #lock}.  A query
+    // reserves its whole per-query cap at admission, BEFORE it commits a byte, so the total reserved --
+    // and therefore the most those queries can ever commit -- can never exceed the ceiling, however many
+    // queries race.  This is the admission bound; committedBytes stays for observability.
+    private long reservedBytes;
     private long overloadRejections;
 
     private ArenaScratchPool()
@@ -298,6 +303,7 @@ public final class ArenaScratchPool
         this.waiters = new ArrayList<>();
         this.committedBytes = new AtomicLong(0);
         this.committedHighWater = new AtomicLong(0);
+        this.reservedBytes = 0;
         this.overloadRejections = 0;
 
         logger.info("ArenaScratchPool initialized: committed ceiling {} bytes, {} windows of {} bytes " +
@@ -413,8 +419,9 @@ public final class ArenaScratchPool
      * @param deadlineNanos wait no later than this instant on the {@link MonotonicClock.Global#preciseTime}
      *                      timeline (typically the query's read-timeout deadline)
      * @return query-scratch handle
-     * @throws ArenaCapacityException never thrown today (one window always fits); kept for the seam
-     * @throws OverloadedException    if no window frees before the deadline
+     * @throws ArenaCapacityException if the query's per-query reservation could never fit the ceiling
+     *                                (a misconfigured {@code max_bytes} < {@code max_query_bytes})
+     * @throws OverloadedException    if the ceiling cannot reserve the query before the deadline
      */
     public QueryScratch acquire(long maxQueryBytes, long deadlineNanos) throws ArenaCapacityException, OverloadedException
     {
@@ -444,16 +451,66 @@ public final class ArenaScratchPool
     }
 
     /**
-     * True when the committed-scratch ceiling has headroom right now.  A newly admitted query starts at
-     * zero committed charge and grows as it fills, so admission is optimistic against the current committed
-     * total: it admits while committed bytes are below the ceiling.  The overshoot is not bounded by a
-     * single per-query cap: several queries can each pass this check while committed is still below the
-     * ceiling, then all fill, so the worst-case overshoot is (number of concurrently admitted queries x
-     * per-query cap).  The deferred pressure ladder (Step 4, wait then spill) handles a mid-fill breach.
+     * True when the committed-scratch ceiling can admit a query reserving {@code reservation} bytes right
+     * now.  Admission RESERVES the query's whole per-query cap up front, before it commits a byte, and only
+     * admits when the running reservation total plus this reservation still fits the ceiling.  Because the
+     * bound is on reservations, not on the current committed total, the sum of all admitted reservations --
+     * and therefore the most those queries can ever commit -- can never exceed the ceiling, however many
+     * queries race.  This closes the old optimistic-gate hole, where several queries each passed a
+     * {@code committed < ceiling} check while committed was still low, then all filled and overshot by
+     * (number of concurrently admitted queries x per-query cap).  Caller holds {@link #lock}.
      */
-    private boolean committedHeadroomAvailable()
+    private boolean reservationAvailable(long reservation)
     {
-        return committedBytes.get() < committedCeiling;
+        return reservedBytes + reservation <= committedCeiling;
+    }
+
+    /**
+     * The reservation a query with the given per-query byte cap holds against the ceiling: the requested
+     * cap rounded up to a whole {@code BLOCK_SIZE} block (the fill path's payload placement granularity)
+     * and clamped to the physical {@code window_bytes} (a query can never use more than one window).  This
+     * is exactly the {@code perQueryCapBytes} the fill path enforces as the payload limit, so the reserved
+     * bytes bound the committed payload bytes.
+     */
+    private long perQueryReservation(long maxQueryBytes)
+    {
+        long rounded = ((Math.max(maxQueryBytes, 1L) + BLOCK_SIZE - 1) / BLOCK_SIZE) * BLOCK_SIZE;
+        return Math.min(rounded, windowBytes);
+    }
+
+    /**
+     * Fail fast when a single query's own reservation could never fit the whole ceiling.  Such a query can
+     * never be admitted, so it must be rejected at acquire with a clear error naming both values rather
+     * than blocking uselessly until its deadline.  In normal config a reservation clamps to
+     * {@code window_bytes}, which always fits the ceiling; this only arises for a misconfigured ceiling
+     * smaller than a single block ({@code max_bytes} < {@code max_query_bytes}).
+     */
+    @VisibleForTesting
+    static void checkReservationFitsCeiling(long reservation, long ceiling) throws ArenaCapacityException
+    {
+        if (reservation > ceiling)
+            throw new ArenaCapacityException(String.format(
+                "Arena aggregation per-query reservation of %d bytes exceeds the committed ceiling of %d " +
+                "bytes; the query can never be admitted. Raise cassandra.cql.arena_aggregation.max_bytes " +
+                "or lower the per-query cap.", reservation, ceiling));
+    }
+
+    /** Return a query's reservation on release and wake waiters.  Takes {@link #lock}. */
+    private void releaseReservation(long reservation)
+    {
+        if (reservation == 0)
+            return;
+        lock.lock();
+        try
+        {
+            reservedBytes -= reservation;
+            // Freed reservation may admit a waiter, oldest aged first.
+            capacityChanged.signalAll();
+        }
+        finally
+        {
+            lock.unlock();
+        }
     }
 
     /** Charge a delta of freshly committed bytes and advance the high-water.  Called lock-free from fill. */
@@ -558,7 +615,7 @@ public final class ArenaScratchPool
      * Acquire one free window, blocking until one is free (and admission is allowed) or the deadline
      * passes.  Caller does NOT hold the lock.
      */
-    private int acquireWindow(long deadlineNanos) throws OverloadedException
+    private int acquireWindow(long deadlineNanos, long reservation) throws OverloadedException
     {
         lock.lock();
         try
@@ -566,9 +623,13 @@ public final class ArenaScratchPool
             long now = MonotonicClock.Global.preciseTime.now();
             trimIdleWindows(now);
 
-            // Fast path: committed RAM has headroom, a window slot is free, and no aged waiter is reserved.
-            if (committedHeadroomAvailable() && freeWindowCount() >= 1 && oldestAgedWaiter(now) == null)
+            // Fast path: the ceiling can hold this reservation, a window slot is free, and no aged waiter
+            // is reserved.  Reserve BEFORE granting the window so the bound holds no matter who races.
+            if (reservationAvailable(reservation) && freeWindowCount() >= 1 && oldestAgedWaiter(now) == null)
+            {
+                reservedBytes += reservation;
                 return takeWindow();
+            }
 
             // Cannot admit right now: join the waiter set and block, anchoring aging at this first failure.
             Waiter me = new Waiter(now);
@@ -579,8 +640,9 @@ public final class ArenaScratchPool
                 {
                     now = MonotonicClock.Global.preciseTime.now();
                     Waiter aged = oldestAgedWaiter(now);
-                    if (committedHeadroomAvailable() && freeWindowCount() >= 1 && (aged == null || aged == me))
+                    if (reservationAvailable(reservation) && freeWindowCount() >= 1 && (aged == null || aged == me))
                     {
+                        reservedBytes += reservation;
                         int slot = takeWindow();
                         // Admitting me changes the admission picture: wake the rest to re-evaluate.
                         capacityChanged.signalAll();
@@ -592,10 +654,10 @@ public final class ArenaScratchPool
                     {
                         overloadRejections++;
                         throw new OverloadedException(
-                            String.format("Arena aggregation scratch admission timed out: committed bytes " +
-                                          "did not fall below the ceiling within the read timeout " +
-                                          "(%d committed of %d ceiling, %d of %d windows free)",
-                                          committedBytes.get(), committedCeiling,
+                            String.format("Arena aggregation scratch admission timed out: the committed " +
+                                          "ceiling could not reserve %d bytes within the read timeout " +
+                                          "(%d reserved of %d ceiling, %d committed, %d of %d windows free)",
+                                          reservation, reservedBytes, committedCeiling, committedBytes.get(),
                                           freeWindowCount(), windowCount));
                     }
 
@@ -651,16 +713,19 @@ public final class ArenaScratchPool
         {
             this.maxQueryBytes = maxQueryBytes;
             // The physical window is fixed; the per-query cap is the logical ceiling on how much of it a
-            // query may fill.  Round up to a whole block (so a tiny cap still allows one block) and clamp
-            // to the physical window (a query can never use more than one window).
-            long rounded = ((Math.max(maxQueryBytes, 1L) + BLOCK_SIZE - 1) / BLOCK_SIZE) * BLOCK_SIZE;
-            this.perQueryCapBytes = Math.min(rounded, windowBytes);
+            // query may fill.  This is also the query's admission reservation against the ceiling: round up
+            // to a whole block (so a tiny cap still allows one block) and clamp to the physical window.
+            this.perQueryCapBytes = perQueryReservation(maxQueryBytes);
+            // Fail fast on a reservation that could never fit the ceiling, instead of blocking to the
+            // deadline for RAM that will never free.
+            checkReservationFitsCeiling(perQueryCapBytes, committedCeiling);
             this.spillHandler = spillHandler;
             this.spaces = new ArrayList<>(1);
             this.cancelled = false;
             this.closed = false;
 
-            int slot = acquireWindow(deadlineNanos);
+            // Reserve the per-query cap and take a window atomically; may wait for a holder to release.
+            int slot = acquireWindow(deadlineNanos, perQueryCapBytes);
             this.spaces.add(new ScratchSpace(slot));
         }
 
@@ -727,6 +792,8 @@ public final class ArenaScratchPool
             closed = true;
             for (ScratchSpace space : spaces)
                 space.close();
+            // Return the admission reservation last, once every window is back, and wake waiters.
+            releaseReservation(perQueryCapBytes);
         }
     }
 
@@ -1026,7 +1093,7 @@ public final class ArenaScratchPool
             return new PoolStats(committedCeiling, committed, committedCeiling - committed,
                                  committedHighWater.get(), waiters.size(), overloadRejections,
                                  windowBytes, windowCount, freeWindows.cardinality(),
-                                 committed, committedCeiling);
+                                 committed, committedCeiling, reservedBytes);
         }
         finally
         {
@@ -1047,10 +1114,11 @@ public final class ArenaScratchPool
         public final int freeWindows;
         public final long committedBytes;
         public final long committedCeiling;
+        public final long reservedBytes;
 
         PoolStats(long totalBytes, long leasedBytes, long freeBytes, long leasedBytesHighWater,
                   int waiterCount, long overloadRejections, long windowBytes, int windowCount, int freeWindows,
-                  long committedBytes, long committedCeiling)
+                  long committedBytes, long committedCeiling, long reservedBytes)
         {
             this.totalBytes = totalBytes;
             this.leasedBytes = leasedBytes;
@@ -1063,6 +1131,7 @@ public final class ArenaScratchPool
             this.freeWindows = freeWindows;
             this.committedBytes = committedBytes;
             this.committedCeiling = committedCeiling;
+            this.reservedBytes = reservedBytes;
         }
     }
 }

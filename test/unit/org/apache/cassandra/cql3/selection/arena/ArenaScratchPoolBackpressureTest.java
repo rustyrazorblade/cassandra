@@ -44,7 +44,7 @@ import static org.junit.Assert.fail;
  * <ul>
  *   <li>Many small queries, each far smaller than {@code window_bytes}, all admit concurrently even
  *       though there are only {@code ceiling / window_bytes} full-size windows.  Concurrency is
- *       RAM-bound, not slot-bound.</li>
+ *       reservation-bound ({@code ceiling / block} small queries), not full-window-slot-bound.</li>
  *   <li>Admission blocks, then rejects with {@link OverloadedException}, when a new query's admission
  *       would run with committed bytes already at the ceiling.  Releasing a holder frees RAM and admits
  *       the next.</li>
@@ -61,7 +61,6 @@ public class ArenaScratchPoolBackpressureTest
     private static final long MIB = 1024 * 1024;
     private static final long WINDOW = 4 * MIB;       // window_bytes: largest single resident op
     private static final long CEILING = 16 * MIB;     // committed-scratch ceiling (max_bytes)
-    private static final int CONCURRENT = 200;         // small queries admitted at once
     private static final long SMALL_FILL = 64 * 1024;  // per small query; 64 KiB rounds to a whole page
 
     @BeforeClass
@@ -84,10 +83,18 @@ public class ArenaScratchPoolBackpressureTest
     }
 
     /**
-     * Concurrency is RAM-bound, not slot-bound.  200 small queries, each committing only 64 KiB, all
-     * admit at once even though only four full-size windows fit the ceiling.  If admission gated on
-     * {@code ceiling / window_bytes} full-size slots, the fifth acquire would block; it must not.  This
-     * is the property whose absence was the defect: many small queries share the committed ceiling.
+     * Concurrency is reservation-bound, not full-window-slot-bound.  Many small queries, each reserving
+     * only one placement block, all admit at once even though only four full-size windows fit the ceiling.
+     * If admission gated on {@code ceiling / window_bytes} full-size slots, the fifth acquire would block;
+     * it must not.  Far more small queries ({@code ceiling / block}) share the committed ceiling than
+     * there are full-size windows.
+     *
+     * <p>Arena Step 4 made the ceiling a REAL bound: a query reserves its per-query cap (rounded up to one
+     * block) at admission, before it commits a byte, so the sum of reservations -- the most those queries
+     * can ever commit -- never exceeds the ceiling.  A small query therefore shares the ceiling by its
+     * RESERVATION (one block), not by its actual fill; {@code ceiling / block} small queries fit, not the
+     * old (unsafe) {@code ceiling / actual-fill}, whose caps could have summed to several times the
+     * ceiling had every query filled to its cap.
      */
     @Test
     public void manySmallQueriesAdmitConcurrently() throws Exception
@@ -96,37 +103,49 @@ public class ArenaScratchPoolBackpressureTest
         long ceiling = pool.getStats().committedCeiling;
         long windowBytes = pool.getStats().windowBytes;
         int windows = pool.getStats().windowCount;
+        assertEquals("pool must start idle", 0, pool.getStats().committedBytes);
+
+        // A small query reserves its per-query cap rounded up to one placement block; probe the block
+        // size so the test sizes its concurrency off the reservation, not the actual 64 KiB fill.
+        int block;
+        try (ArenaScratchPool.QueryScratch probe = pool.acquire(SMALL_FILL, deadlineIn(5_000)))
+        {
+            block = probe.space().blockSize();
+        }
 
         int fullSizeSlots = (int) (ceiling / windowBytes);
+        int concurrent = (int) (ceiling / block); // small queries that fill the ceiling by reservation
         assertTrue("test needs far more small queries than full-size slots",
-                   CONCURRENT > fullSizeSlots * 10);
-        assertTrue("pool must reserve enough windows for this test", windows >= CONCURRENT);
+                   concurrent > fullSizeSlots * 10);
+        assertTrue("pool must reserve enough windows for this test", windows >= concurrent);
         assertTrue("the small fills must total below the ceiling",
-                   (long) CONCURRENT * SMALL_FILL < ceiling);
-        assertEquals("pool must start idle", 0, pool.getStats().committedBytes);
+                   (long) concurrent * SMALL_FILL < ceiling);
 
         List<ArenaScratchPool.QueryScratch> held = new ArrayList<>();
         try
         {
-            for (int i = 0; i < CONCURRENT; i++)
+            for (int i = 0; i < concurrent; i++)
             {
                 // A tight deadline: if admission were slot-bound at ceiling/window_bytes, the fifth
-                // acquire would block here and time out, failing the test.  RAM-bound admission returns
-                // at once because committed bytes stay well below the ceiling.
+                // acquire would block here and time out, failing the test.  Reservation-bound admission
+                // returns at once because the reservations still fit the ceiling.
                 ArenaScratchPool.QueryScratch scratch = pool.acquire(SMALL_FILL, deadlineIn(5_000));
                 held.add(scratch);
                 // Touch 64 KiB so the query actually commits something against the ceiling.
                 scratch.space().slice(0, SMALL_FILL).fill((byte) 0x5A);
             }
 
-            // All 200 committed together, far below the ceiling: proof it is the RAM total, not the slot
-            // count (only 4 full-size windows fit the ceiling), that governs concurrency.
-            long expectedCommitted = (long) CONCURRENT * SMALL_FILL; // 64 KiB rounds to a whole page
+            // Every small query committed only 64 KiB, so committed stays far below the ceiling even
+            // though the reservations fill it exactly: proof it is the reservation total, not the
+            // full-window slot count (only 4 fit the ceiling), that governs concurrency.
+            long expectedCommitted = (long) concurrent * SMALL_FILL; // 64 KiB rounds to a whole page
             assertEquals("committed bytes must equal the sum of the small fills",
                          expectedCommitted, pool.getStats().committedBytes);
             assertTrue("committed bytes must stay below the ceiling",
                        pool.getStats().committedBytes < ceiling);
-            assertEquals("no query may be rejected while RAM has headroom",
+            assertEquals("reservations must fill the ceiling exactly",
+                         ceiling, pool.getStats().reservedBytes);
+            assertEquals("no query may be rejected while the ceiling can still reserve",
                          0, pool.getStats().waiterCount);
         }
         finally
@@ -136,6 +155,7 @@ public class ArenaScratchPoolBackpressureTest
         }
 
         assertEquals("committed bytes must return to zero", 0, pool.getStats().committedBytes);
+        assertEquals("reserved bytes must return to zero", 0, pool.getStats().reservedBytes);
     }
 
     /**
