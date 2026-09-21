@@ -1497,6 +1497,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             // ships the augmented metadata (the requested columns plus a trailing rank column) and
             // asks the operator to append the rank; every other query ships its normal metadata.
             // The admission gate waits at most until the query's remaining read timeout.
+            //
+            // Materialization limits (G3): there is no up-front partition-size eligibility gate here.
+            // The arena reads a streaming RowIterator, which exposes no row count or byte size before
+            // iteration, so partition size is not cheaply known at this point; a size probe would cost
+            // an extra read, which is not worth it.  The transform is instead bounded AS ROWS ARE
+            // ADMITTED: ArenaRowBuffer.appendRow checks cassandra.cql.arena_aggregation.max_rows and the
+            // per-query byte cap (max_query_bytes) BEFORE each row's bytes are written, so an over-cap
+            // query fails fast with an InvalidRequestException naming the knob, before it commits the
+            // offending row's scratch.  The row cap also bounds the on-heap materialized result.
             long deadlineNanos = requestTime.computeDeadline(DatabaseDescriptor.getReadRpcTimeout(TimeUnit.NANOSECONDS));
             try (RowIterator partition = partitions.next())
             {

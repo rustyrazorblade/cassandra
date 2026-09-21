@@ -281,6 +281,86 @@ public class ArenaAggregationTest extends CQLTester
     }
 
     /**
+     * G3 row-cap boundary, passing half: a partition of EXACTLY max_rows rows must materialize, not
+     * breach.  The guard rejects the (max_rows + 1)th admitted row, so max_rows rows fit exactly.  This
+     * pins the boundary that must NOT throw, the complement of {@link #testRowCapOneOverBoundaryFailsFastAndReleases}.
+     */
+    @Test
+    public void testRowCapExactBoundaryPasses() throws Throwable
+    {
+        CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
+        final int maxRows = 12;
+        CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS.setInt(maxRows);
+
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+
+        // Exactly max_rows rows in the single partition, values shuffled so the sort really orders them.
+        List<Object> values = Arrays.asList(50, 10, 90, 30, 70, 15, 80, 20, 60, 40, 25, 5);
+        assertThat(values).hasSize(maxRows); // guard the fixture: the partition must be exactly at the cap
+        insertValues(values);
+
+        List<Object> actual = orderByColumn("SELECT ck, v FROM %s WHERE pk = 1 ORDER BY v", 1);
+        assertThat(actual).isEqualTo(referenceSort(Int32Type.instance, values, false));
+    }
+
+    /**
+     * G3 row-cap boundary, failing half: one row past max_rows breaches AT ADMISSION, before the sort or
+     * materialize stage.  The breach must surface an InvalidRequestException naming max_rows AND leave the
+     * scratch pool fully free -- proving the over-cap query failed fast without committing (then leaking)
+     * scratch.  This is the exact +1 boundary; {@link #testCapacityBreachRowLimitNamesKnob} only proves a
+     * far-over partition breaches.
+     */
+    @Test
+    public void testRowCapOneOverBoundaryFailsFastAndReleases() throws Throwable
+    {
+        CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
+        final int maxRows = 12;
+        CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS.setInt(maxRows);
+
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+
+        // One row past the cap: the (max_rows + 1)th admitted row trips the guard.
+        for (int i = 0; i < maxRows + 1; i++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", i, i);
+
+        assertThatThrownBy(() -> execute("SELECT ck, v FROM %s WHERE pk = 1 ORDER BY v"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("cassandra.cql.arena_aggregation.max_rows");
+
+        // Fail-fast, not leak: the lease taken for the breached query is back in the pool.
+        ArenaScratchPool.PoolStats stats = ArenaScratchPool.getInstance().getStats();
+        assertThat(stats.leasedBytes).isEqualTo(0L);
+        assertThat(stats.freeBytes).isEqualTo(stats.totalBytes);
+    }
+
+    /**
+     * G3 byte-cap release: a per-query byte-cap breach must also fail fast and return its lease.  The
+     * byte guard, like the row guard, fires BEFORE the over-cap row is written, so no scratch is committed
+     * for it; the pool must be fully free afterwards.  Complements
+     * {@link #testCapacityBreachByteLimitNamesKnob} (which proves the knob name) with the release invariant.
+     */
+    @Test
+    public void testByteCapBreachReleasesPool() throws Throwable
+    {
+        CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
+        CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.setLong(1L); // rounds up to one 256 KiB block
+
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck))");
+
+        String wide = repeat('x', 2000);
+        for (int i = 0; i < 1000; i++) // ~2 MB payload, exceeds the 256 KiB lease
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, ?)", i, wide);
+
+        assertThatThrownBy(() -> execute("SELECT ck, v FROM %s WHERE pk = 1 ORDER BY v"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("cassandra.cql.arena_aggregation.max_query_bytes");
+
+        ArenaScratchPool.PoolStats stats = ArenaScratchPool.getInstance().getStats();
+        assertThat(stats.leasedBytes).isEqualTo(0L);
+        assertThat(stats.freeBytes).isEqualTo(stats.totalBytes);
+    }
+
+    /**
      * A max_rows greater than Integer.MAX_VALUE must saturate to Integer.MAX_VALUE, not wrap to a
      * negative int.  A negative cap would size the group-hash array negatively (NegativeArraySizeException)
      * or reject the very first row; instead a small ORDER BY must run normally.
