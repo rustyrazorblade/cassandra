@@ -34,6 +34,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -229,6 +231,10 @@ public final class ArenaScratchPool
     // it, so the window count is set by max_concurrent_windows, not clamped here.
     private static final long MAX_RESERVATION_BYTES = 64L * 1024 * 1024 * 1024;
 
+    // Hard ceiling on a single window.  The off-heap sort index stores each row pointer as a 4-byte value,
+    // so a window can address at most 4 GiB; a resident operation larger than this spills.
+    private static final long MAX_WINDOW_BYTES = 4L * 1024 * 1024 * 1024;
+
     private final Arena arena;
     private final MemorySegment backingSegment;
     private final long windowBytes;
@@ -262,7 +268,10 @@ public final class ArenaScratchPool
         // the largest single resident operation; it is NOT the concurrency divisor.
         long configuredWindow = CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_WINDOW_BYTES.getLong();
         long roundedWindow = ((Math.max(configuredWindow, BLOCK_SIZE) + BLOCK_SIZE - 1) / BLOCK_SIZE) * BLOCK_SIZE;
-        this.windowBytes = Math.min(roundedWindow, Math.max(committedCeiling, BLOCK_SIZE));
+        long cappedWindow = Math.min(roundedWindow, Math.max(committedCeiling, BLOCK_SIZE));
+        // The off-heap sort index stores each row's pointer as a 4-byte value, so a window can address at
+        // most 4 GiB.  Clamp window_bytes to that hard ceiling; a larger resident operation spills.
+        this.windowBytes = Math.min(cappedWindow, MAX_WINDOW_BYTES);
 
         // Concurrency backstop: reserve max_concurrent_windows windows of address space, clamped so the
         // startup reservation never exceeds MAX_RESERVATION_BYTES.  This is set high (default 256) so it
@@ -437,8 +446,10 @@ public final class ArenaScratchPool
     /**
      * True when the committed-scratch ceiling has headroom right now.  A newly admitted query starts at
      * zero committed charge and grows as it fills, so admission is optimistic against the current committed
-     * total: it admits while committed bytes are below the ceiling.  A single admitted query can overshoot
-     * the ceiling by at most its per-query cap; the pressure ladder (Step 4) handles a mid-fill breach.
+     * total: it admits while committed bytes are below the ceiling.  The overshoot is not bounded by a
+     * single per-query cap: several queries can each pass this check while committed is still below the
+     * ceiling, then all fill, so the worst-case overshoot is (number of concurrently admitted queries x
+     * per-query cap).  The deferred pressure ladder (Step 4, wait then spill) handles a mid-fill breach.
      */
     private boolean committedHeadroomAvailable()
     {
@@ -521,6 +532,25 @@ public final class ArenaScratchPool
                 madviseDecommit(windowOffset(slot), windowBytes);
                 trimmed[slot] = true;
             }
+        }
+    }
+
+    /**
+     * Run the idle-window trim as if the clock were at {@code now}.  Test-only hook so a test can drive
+     * the real time-gated {@link #trimIdleWindows} deterministically, passing a {@code now} past the idle
+     * threshold, instead of waiting out the idle interval in real time.
+     */
+    @VisibleForTesting
+    void runIdleTrimForTest(long now)
+    {
+        lock.lock();
+        try
+        {
+            trimIdleWindows(now);
+        }
+        finally
+        {
+            lock.unlock();
         }
     }
 
@@ -721,11 +751,19 @@ public final class ArenaScratchPool
         // [0, payloadHighWater) and [indexLowWater, capacity).  Direction is set explicitly by the writer,
         // never inferred from a midpoint: payload writes advance payloadHighWater (grows up from 0), sort
         // index writes lower indexLowWater (grows down from the top).
-        private long payloadHighWater;
-        private long indexLowWater;
+        //
+        // These three fields are volatile so a cross-thread close (cancel or timeout, see close()) sees the
+        // fill thread's latest values and zeroes and returns exactly what was written; a plain read could
+        // see stale values and leak a prior tenant's bytes.  Each field is written at most once per row or
+        // per index entry (not per byte), so the volatile cost is negligible against the sort.  Some writes
+        // are read-modify-write (for example advancing payloadHighWater only when the new end is higher);
+        // that is still correct because every ScratchSpace has a single filling thread, so no two threads
+        // race to update these while it fills.
+        private volatile long payloadHighWater;
+        private volatile long indexLowWater;
         // Coarse committed charge already reported to the pool for this window (touched extents rounded to
         // whole pages).  Grows as the query fills; returned in full on release.
-        private long chargedBytes;
+        private volatile long chargedBytes;
         private boolean released;
 
         private ScratchSpace(int slot)
@@ -826,7 +864,10 @@ public final class ArenaScratchPool
         {
             if (released)
                 throw new IllegalStateException("Scratch space already released");
-            if (offset < 0 || size < 0 || offset + size > capacityBytes)
+            // Compare as offset > capacityBytes - size rather than offset + size > capacityBytes: once
+            // both are non-negative, capacityBytes - size cannot overflow, but offset + size could wrap
+            // past Long.MAX_VALUE and pass a naive check.
+            if (offset < 0 || size < 0 || offset > capacityBytes - size)
                 throw new IllegalArgumentException(
                     String.format("Slice [%d, %d) exceeds window capacity %d", offset, offset + size, capacityBytes));
         }

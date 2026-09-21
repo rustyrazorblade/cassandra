@@ -32,6 +32,12 @@ interface SpillHandler
      * React to an overflow.  The default rethrows, so a query that runs out of budget fails with the
      * same message as before.
      *
+     * <p>Contract: this method must NOT return normally.  It must either throw (the default) or, in a
+     * later spill step, divert the row somewhere other than the current window and stop the caller from
+     * writing it.  {@link ArenaRowBuffer#appendRow} calls this at each capacity guard and treats a normal
+     * return as a defect (it throws {@link IllegalStateException}) rather than falling through and writing
+     * into the sort-index region, which would corrupt the window.
+     *
      * @param overflow the fully-built capacity error for the limit that was hit
      */
     void onOverflow(ArenaCapacityException overflow) throws ArenaCapacityException;

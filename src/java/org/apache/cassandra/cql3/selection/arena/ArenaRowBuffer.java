@@ -146,10 +146,13 @@ final class ArenaRowBuffer
         if (rowCount >= maxRows)
         {
             // The buffer cannot hold more rows resident; route it through the spill seam.  The default
-            // handler throws, so behaviour is unchanged.
+            // handler throws, so behaviour is unchanged.  onOverflow must not return normally (see
+            // SpillHandler): if a future handler ever does, fail loudly here rather than fall through and
+            // write the record, which would corrupt the window.  Every guard below follows the same rule.
             spillHandler.onOverflow(new ArenaCapacityException(
                 String.format("Arena row limit exceeded: %d rows (max %d, adjust cassandra.cql.arena_aggregation.max_rows)",
                               rowCount + 1, maxRows)));
+            throw new IllegalStateException("SpillHandler.onOverflow returned without diverting the row");
         }
 
         // A record = per column (4-byte length prefix + data bytes); null columns carry no data.
@@ -171,36 +174,43 @@ final class ArenaRowBuffer
                 String.format("Arena row too large: row %d needs %d bytes but a single row must fit one %d-byte block " +
                               "(arena buffer places rows straddle-free)",
                               rowCount + 1, recordSize, blockSize)));
+            throw new IllegalStateException("SpillHandler.onOverflow returned without diverting the row");
         }
 
-        // If the record would cross the current block tail, bump it to the start of the next block.
-        long offsetInBlock = payloadUsed & (blockSize - 1L);
+        // If the record would cross the current block tail, bump it to the start of the next block.  Work
+        // out the placement in a LOCAL and leave payloadUsed alone until the record is actually written, so
+        // a guard that trips below does not leave payloadUsed advanced past the last stored row.
+        long placement = payloadUsed;
+        long offsetInBlock = placement & (blockSize - 1L);
         if (offsetInBlock + recordSize > blockSize)
-            payloadUsed += (blockSize - offsetInBlock);
+            placement += (blockSize - offsetInBlock);
 
         // The per-query cap is the LOGICAL fill limit; hitting it names the tunable to raise.
-        if (payloadUsed + recordSize > perQueryCapBytes)
+        if (placement + recordSize > perQueryCapBytes)
         {
             spillHandler.onOverflow(new ArenaCapacityException(
                 String.format("Query arena limit exceeded: row %d needs %d bytes but only %d remain under the per-query cap " +
                               "(adjust cassandra.cql.arena_aggregation.max_query_bytes)",
-                              rowCount + 1, recordSize, perQueryCapBytes - payloadUsed)));
+                              rowCount + 1, recordSize, perQueryCapBytes - placement)));
+            throw new IllegalStateException("SpillHandler.onOverflow returned without diverting the row");
         }
 
         // The PHYSICAL limit is where the payload would meet the sort index growing down from the top.
         // One more row adds one 12-byte index entry, so reserve (rowCount + 1) entries.
         long indexBytes = (long) (rowCount + 1) * INDEX_ENTRY_BYTES;
-        if (payloadUsed + recordSize > capacity - indexBytes)
+        if (placement + recordSize > capacity - indexBytes)
         {
             spillHandler.onOverflow(new ArenaCapacityException(
                 String.format("Arena window full: row %d needs %d bytes but the payload would meet the sort index " +
                               "(%d index bytes in a %d-byte window; adjust cassandra.cql.arena_aggregation.window_bytes " +
                               "or cassandra.cql.arena_aggregation.max_rows)",
                               rowCount + 1, recordSize, indexBytes, capacity)));
+            throw new IllegalStateException("SpillHandler.onOverflow returned without diverting the row");
         }
 
-        long recordStart = payloadUsed;
-        long writePos = payloadUsed;
+        // All guards passed: commit the placement now.
+        long recordStart = placement;
+        long writePos = placement;
 
         for (int i = 0; i < columnCount; i++)
         {

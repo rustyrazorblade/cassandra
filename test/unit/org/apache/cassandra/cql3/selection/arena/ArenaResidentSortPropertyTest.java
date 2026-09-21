@@ -19,11 +19,15 @@ package org.apache.cassandra.cql3.selection.arena;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -75,10 +79,28 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>Counts are modest by default so the normal suite stays fast; raise them from the command line:
  * {@code -Dcassandra.test.arena_property_schemas=N -Dcassandra.test.arena_property_rows=M}.
+ *
+ * <p>The whole corpus is run at three inlined-prefix widths: 1, 4, and 8 bytes
+ * ({@code cassandra.cql.arena_aggregation.sort_prefix_bytes}).  At width 8 the packer's left-align shift
+ * is a no-op; the narrow widths 1 and 4 exercise the shift, so a wrong narrow-width pack that silently
+ * mis-orders is caught here.  The comparator re-reads the knob when it is constructed (once per sort), so
+ * setting the property before the run applies the width.
  */
+@RunWith(Parameterized.class)
 public class ArenaResidentSortPropertyTest
 {
     private static final Logger logger = LoggerFactory.getLogger(ArenaResidentSortPropertyTest.class);
+
+    // Inlined-prefix widths to run the whole property corpus at.  8 is the default (shift is a no-op); 1
+    // and 4 exercise packPrefix's left-align shift path, which the 8-byte-only runs never touched.
+    @Parameterized.Parameters(name = "sort_prefix_bytes={0}")
+    public static Collection<Object[]> prefixWidths()
+    {
+        return Arrays.asList(new Object[][]{ { 1 }, { 4 }, { 8 } });
+    }
+
+    @Parameterized.Parameter
+    public int prefixBytes;
 
     private static final int SCHEMAS = CassandraRelevantProperties.TEST_ARENA_PROPERTY_SCHEMAS.getInt();
     private static final int ROWS = CassandraRelevantProperties.TEST_ARENA_PROPERTY_ROWS.getInt();
@@ -134,6 +156,14 @@ public class ArenaResidentSortPropertyTest
     @Test
     public void generatedSchemasSortLikeTheTypeComparator()
     {
+        // Apply this run's prefix width and confirm the knob the comparator reads holds the value; a
+        // fresh comparator (built once per sort) picks it up.
+        CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_SORT_PREFIX_BYTES.setInt(prefixBytes);
+        assertThat(CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_SORT_PREFIX_BYTES.getInt())
+            .as("effective sort_prefix_bytes for this run")
+            .isEqualTo(prefixBytes);
+        logger.info("Arena property test running at sort_prefix_bytes={}", prefixBytes);
+
         for (int schema = 0; schema < SCHEMAS; schema++)
         {
             EntropySource rng = new PcgRSUFast(SEED + schema, 0x51D57EA1L);
