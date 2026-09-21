@@ -56,7 +56,7 @@ public final class ArenaAggregationOperator implements AutoCloseable
     // Ranges at or below this width sort faster with insertion sort than with recursive partitioning.
     private static final int INSERTION_SORT_THRESHOLD = 16;
 
-    private final ArenaScratchPool.Lease lease;
+    private final ArenaScratchPool.QueryScratch queryScratch;
     private final ArenaOperatorPlan plan;
     private final ArenaRowBuffer buffer;
     private final ArenaRowComparator comparator;
@@ -72,12 +72,16 @@ public final class ArenaAggregationOperator implements AutoCloseable
         long maxQueryBytes = CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.getLong();
 
         ArenaScratchPool pool = ArenaScratchPool.getInstance();
-        this.lease = pool.lease(maxQueryBytes, deadlineNanos);
-        this.buffer = new ArenaRowBuffer(lease, columnCount, maxRows);
+        this.queryScratch = pool.acquire(maxQueryBytes, deadlineNanos);
+        this.buffer = new ArenaRowBuffer(queryScratch.space(), queryScratch.spillHandler(), columnCount, maxRows,
+                                         queryScratch.perQueryCapBytes());
         this.comparator = new ArenaRowComparator(buffer,
                                                   plan.getKeyColumnIndices(),
                                                   plan.getKeyColumnTypes(),
                                                   plan.getKeyColumnReversed());
+        // The comparator encodes each row's packed prefix into the buffer's off-heap sort index on
+        // append, so bind it before any row is buffered.
+        this.buffer.bindIndex(comparator);
     }
 
     /**
@@ -106,7 +110,7 @@ public final class ArenaAggregationOperator implements AutoCloseable
             ResultSet result = operator.materialize(resultMetadata, userLimit, appendWindowRank);
             if (logger.isDebugEnabled())
                 logger.debug("Arena aggregation path taken: {} rows buffered, {} bytes leased, key columns {}",
-                             operator.buffer.getRowCount(), operator.lease.capacity(), plan.getKeyColumnIndices());
+                             operator.buffer.getRowCount(), operator.queryScratch.space().capacity(), plan.getKeyColumnIndices());
             return result;
         }
         catch (ArenaCapacityException e)
@@ -177,7 +181,7 @@ public final class ArenaAggregationOperator implements AutoCloseable
             int effectiveLimit = (limit > 0 && limit < count) ? limit : count;
             List<List<byte[]>> out = new ArrayList<>(effectiveLimit);
             for (int i = 0; i < effectiveLimit; i++)
-                out.add(operator.buffer.extractRow(operator.buffer.orderAt(i)));
+                out.add(operator.buffer.extractRow(i));
             return out;
         }
         catch (ArenaCapacityException e)
@@ -324,13 +328,13 @@ public final class ArenaAggregationOperator implements AutoCloseable
      * Select the {@code k} smallest rows (by the plan's key columns) out of {@code n} buffered rows
      * and leave them in the first {@code k} sort positions in ascending order.  O(n log k).
      *
-     * <p>Reuses the on-heap {@code order} permutation as the working array: positions {@code [0, k)}
-     * hold a max-heap of row indices, so the root (position 0) is the LARGEST of the {@code k} smallest
-     * rows seen so far.  Every comparison goes through the SAME {@link ArenaRowComparator} the full
-     * sort uses -- via {@link #cmp} (heap-internal compares) and one direct
-     * {@link ArenaRowComparator#compare} per scanned row -- which reads key columns off the backing
-     * segment into reusable scratch, so no comparison allocates.  Heap moves are O(1) integer swaps on
-     * {@code order}; the off-heap payload never moves.
+     * <p>Uses the off-heap sort index as the working array: positions {@code [0, k)} hold a max-heap of
+     * index entries, so the root (position 0) is the LARGEST of the {@code k} smallest rows seen so far.
+     * Every comparison goes through the SAME {@link ArenaRowComparator} the full sort uses -- via
+     * {@link #cmp} (heap-internal compares) and one direct {@link ArenaRowComparator#compare} per
+     * scanned row -- which reads the packed prefix and only on a tie the key columns.  Heap moves are
+     * 12-byte off-heap entry swaps (see {@link ArenaRowBuffer#swapIndex}) and one entry copy on eviction
+     * (see {@link ArenaRowBuffer#copyIndex}); the payload never moves.
      */
     private void selectTopK(int k, int n)
     {
@@ -340,12 +344,13 @@ public final class ArenaAggregationOperator implements AutoCloseable
             siftDown(0, start, k);
 
         // Scan the remaining rows.  A row smaller than the current largest kept row (the root) evicts
-        // the root; the heap then re-settles so the root is again the largest of the kept k.
+        // the root; the heap then re-settles so the root is again the largest of the kept k.  Positions
+        // [k, n) still hold their append-order entries, so position r maps to row r here.
         for (int r = k; r < n; r++)
         {
-            if (comparator.compare(r, buffer.orderAt(0)) < 0)
+            if (comparator.compare(r, 0) < 0)
             {
-                buffer.setOrder(0, r);
+                buffer.copyIndex(0, r);
                 siftDown(0, 0, k);
             }
         }
@@ -361,21 +366,21 @@ public final class ArenaAggregationOperator implements AutoCloseable
     }
 
     /**
-     * Compare the rows at two sort positions.  The positions index the on-heap {@code order}
-     * permutation; the comparison reads the underlying rows' key columns off-heap.
+     * Compare the rows at two sort positions.  The positions index the off-heap sort index; the compare
+     * reads each entry's packed prefix and, only on a tie, the underlying rows' key columns.
      */
     private int cmp(int positionA, int positionB)
     {
-        return comparator.compare(buffer.orderAt(positionA), buffer.orderAt(positionB));
+        return comparator.compare(positionA, positionB);
     }
 
     /**
-     * Swap two sort positions.  This is an O(1) integer swap on the on-heap {@code order}
-     * permutation; the off-heap payload never moves.
+     * Swap two sort positions.  This swaps their 12-byte entries in the off-heap sort index; the
+     * payload never moves.
      */
     private void swap(int positionA, int positionB)
     {
-        buffer.swapOrder(positionA, positionB);
+        buffer.swapIndex(positionA, positionB);
     }
 
     private void introSort(int low, int high, int depthLimit)
@@ -510,7 +515,7 @@ public final class ArenaAggregationOperator implements AutoCloseable
             int requested = resultMetadata.getColumnCount() - 1;
             for (int i = 0; i < limit; i++)
             {
-                List<byte[]> full = buffer.extractRow(buffer.orderAt(i));
+                List<byte[]> full = buffer.extractRow(i);
                 List<byte[]> out = new ArrayList<>(requested + 1);
                 for (int j = 0; j < requested; j++)
                     out.add(full.get(j));
@@ -520,10 +525,10 @@ public final class ArenaAggregationOperator implements AutoCloseable
         }
         else
         {
-            // Extract in sorted order: position i maps to its row through the on-heap permutation.
+            // Extract in sorted order: position i maps to its row through the off-heap index pointer.
             for (int i = 0; i < limit; i++)
             {
-                rows.add(buffer.extractRow(buffer.orderAt(i)));
+                rows.add(buffer.extractRow(i));
             }
         }
 
@@ -533,11 +538,11 @@ public final class ArenaAggregationOperator implements AutoCloseable
     @Override
     public void close()
     {
-        if (lease != null)
+        if (queryScratch != null)
         {
             try
             {
-                lease.close();
+                queryScratch.close();
             }
             catch (Exception e)
             {

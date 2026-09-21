@@ -17,7 +17,11 @@
  */
 package org.apache.cassandra.cql3.selection.arena;
 
+import java.lang.reflect.Method;
+
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.ValueAccessor;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
  * Maps AbstractType to encoding information for off-heap storage.
@@ -26,17 +30,52 @@ import org.apache.cassandra.db.marshal.AbstractType;
 final class ArenaEncoding
 {
     /**
-     * Determine if a column type can be encoded for off-heap comparison.
-     * All standard CQL types except collections, UDTs, and tuples are encodable.
+     * Determine if a column type can be stored (as opaque payload) in the arena.
+     * All standard CQL types except collections, UDTs, and tuples are storable.
      *
      * @param type the column type to check
-     * @return true if the type can be stored and compared in the arena
+     * @return true if the type can be stored in the arena
      */
     static boolean isEncodable(AbstractType<?> type)
     {
         // For research POC, accept all non-collection types.
         // Collections, UDTs, and tuples would need special handling.
         return !type.isCollection() && !type.isUDT() && !type.isTuple();
+    }
+
+    /**
+     * Determine if a type can be a SORT KEY, i.e. produces an order-preserving {@link ByteComparable}
+     * encoding whose unsigned byte comparison matches {@link AbstractType#compare}.  The arena sort
+     * compares keys as bytes, never through {@link AbstractType#compare}, so a type with no
+     * byte-comparable encoding cannot be a sort key.  When this returns false the whole ORDER BY
+     * declines the arena path (see {@link ArenaOrdering#canEncode}); it never falls back to a typed
+     * compare inside the arena sort.
+     *
+     * <p>A type supports byte-comparable encoding when it is byte-order comparable on its own, or when
+     * its concrete class overrides {@code asComparableBytes}.  {@code ReversedType} is unwrapped so the
+     * decision follows the base type.  The check runs at prepare time, not in a hot path.
+     *
+     * @param type the ordering column type to check
+     * @return true if the type can be encoded and compared byte-comparably in the arena
+     */
+    static boolean supportsByteComparableSortKey(AbstractType<?> type)
+    {
+        AbstractType<?> base = type.unwrap(); // strip ReversedType; reversal is applied over the base encoding
+        if (base.isByteOrderComparable)
+            return true;
+
+        try
+        {
+            Method m = base.getClass().getMethod("asComparableBytes",
+                                                 ValueAccessor.class, Object.class, ByteComparable.Version.class);
+            // A type that does not override the base method has no byte-comparable encoding and the
+            // base implementation throws for it, so it cannot be a sort key.
+            return m.getDeclaringClass() != AbstractType.class;
+        }
+        catch (NoSuchMethodException e)
+        {
+            return false;
+        }
     }
 
     private ArenaEncoding()

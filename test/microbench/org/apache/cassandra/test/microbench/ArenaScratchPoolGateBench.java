@@ -73,9 +73,9 @@ public class ArenaScratchPoolGateBench
     @Threads(1)
     public long leaseCloseUncontended() throws Exception
     {
-        ArenaScratchPool.Lease lease = pool.lease(leaseBytes);
-        long cap = lease.capacity();
-        lease.close();
+        ArenaScratchPool.QueryScratch scratch = pool.acquire(leaseBytes);
+        long cap = scratch.space().capacity();
+        scratch.close();
         return cap;
     }
 
@@ -84,9 +84,9 @@ public class ArenaScratchPoolGateBench
     @Threads(8)
     public long leaseCloseContended() throws Exception
     {
-        ArenaScratchPool.Lease lease = pool.lease(leaseBytes);
-        long cap = lease.capacity();
-        lease.close();
+        ArenaScratchPool.QueryScratch scratch = pool.acquire(leaseBytes);
+        long cap = scratch.space().capacity();
+        scratch.close();
         return cap;
     }
 }

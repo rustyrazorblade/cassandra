@@ -38,15 +38,15 @@ import static org.junit.Assert.assertTrue;
 /**
  * Correctness tests for the segmented (layout B) {@link ArenaRowBuffer}.
  *
- * <p>These tests drive the buffer directly over a real lease, not through the SQL path, so they can
+ * <p>These tests drive the buffer directly over a real query scratch, not through the SQL path, so they can
  * force the exact placement conditions the design must hold:
  * <ul>
  *   <li>Straddle-free placement: a row that does not fit the current block tail bumps whole to the
  *       next block boundary, so no column read ever crosses a block edge.</li>
  *   <li>The per-block slice path: a distinct byte pattern per row round-trips through
  *       {@code extractRow}, proving every column read lands in the right block.</li>
- *   <li>The on-heap order index: {@code swapOrder} / {@code orderAt} permute a row order without
- *       touching the off-heap payload.</li>
+ *   <li>The off-heap sort index: {@code swapIndex} / {@code pointerAt} permute a row order without
+ *       touching the payload.</li>
  *   <li>The group-hash cache round-trips per row.</li>
  *   <li>Null columns encode with the NULL_LEN sentinel and read back as null.</li>
  * </ul>
@@ -97,10 +97,11 @@ public class ArenaRowBufferSegmentedTest
     {
         ArenaScratchPool pool = ArenaScratchPool.getInstance();
         // Two blocks give room for the bumped third row.
-        try (ArenaScratchPool.Lease lease = pool.lease(400_000, deadline()))
+        try (ArenaScratchPool.QueryScratch scratch = pool.acquire(400_000, deadline()))
         {
-            int blockSize = lease.blockSize();
-            ArenaRowBuffer buffer = new ArenaRowBuffer(lease, 1, 100);
+            int blockSize = scratch.space().blockSize();
+            ArenaRowBuffer buffer = new ArenaRowBuffer(scratch.space(), scratch.spillHandler(), 1, 100,
+                                                       scratch.space().capacity());
 
             byte[] a = pattern(100_000, 1);
             byte[] b = pattern(100_000, 2);
@@ -131,10 +132,11 @@ public class ArenaRowBufferSegmentedTest
     public void perBlockSliceRoundTripsAcrossBlocks() throws Exception
     {
         ArenaScratchPool pool = ArenaScratchPool.getInstance();
-        try (ArenaScratchPool.Lease lease = pool.lease(1_000_000, deadline()))
+        try (ArenaScratchPool.QueryScratch scratch = pool.acquire(1_000_000, deadline()))
         {
             int columnCount = 3;
-            ArenaRowBuffer buffer = new ArenaRowBuffer(lease, columnCount, 10_000);
+            ArenaRowBuffer buffer = new ArenaRowBuffer(scratch.space(), scratch.spillHandler(), columnCount, 10_000,
+                                                       scratch.space().capacity());
 
             int rows = 200; // ~3 KB each -> spills past one 256 KiB block
             List<byte[][]> expected = new ArrayList<>(rows);
@@ -159,33 +161,45 @@ public class ArenaRowBufferSegmentedTest
     }
 
     /**
-     * The on-heap order index permutes a row order with O(1) integer swaps; the payload never moves.
+     * The off-heap sort index permutes a row order with O(1) 12-byte entry swaps; the payload never
+     * moves.  After a swap the entry at a position carries the pointer of the row placed there, and
+     * reading through the position returns that row's unchanged bytes.
      */
     @Test
     public void orderIndexSwapPermutesWithoutMovingPayload() throws Exception
     {
         ArenaScratchPool pool = ArenaScratchPool.getInstance();
-        try (ArenaScratchPool.Lease lease = pool.lease(256 * 1024, deadline()))
+        try (ArenaScratchPool.QueryScratch scratch = pool.acquire(256 * 1024, deadline()))
         {
-            ArenaRowBuffer buffer = new ArenaRowBuffer(lease, 1, 100);
+            ArenaRowBuffer buffer = new ArenaRowBuffer(scratch.space(), scratch.spillHandler(), 1, 100,
+                                                       scratch.space().capacity());
             for (int r = 0; r < 5; r++)
                 buffer.appendRow(row(pattern(16, r)), noNulls(1), r);
 
-            // Identity before any swap.
+            // Identity before any swap: position p holds row p, and each row reads back its pattern.
+            long[] origPointer = new long[5];
             for (int p = 0; p < 5; p++)
-                assertEquals(p, buffer.orderAt(p));
+            {
+                origPointer[p] = buffer.pointerAt(p);
+                assertArrayEquals(pattern(16, p), buffer.extractRow(p).get(0));
+            }
 
-            buffer.swapOrder(0, 4);
-            buffer.swapOrder(1, 3);
-            assertEquals(4, buffer.orderAt(0));
-            assertEquals(3, buffer.orderAt(1));
-            assertEquals(2, buffer.orderAt(2));
-            assertEquals(1, buffer.orderAt(3));
-            assertEquals(0, buffer.orderAt(4));
+            buffer.swapIndex(0, 4);
+            buffer.swapIndex(1, 3);
+
+            // The entries permuted: each position now carries the pointer it was swapped to.
+            assertEquals(origPointer[4], buffer.pointerAt(0));
+            assertEquals(origPointer[3], buffer.pointerAt(1));
+            assertEquals(origPointer[2], buffer.pointerAt(2));
+            assertEquals(origPointer[1], buffer.pointerAt(3));
+            assertEquals(origPointer[0], buffer.pointerAt(4));
 
             // The payload did not move: reading through the permutation returns the original rows.
-            assertArrayEquals(pattern(16, 4), buffer.extractRow(buffer.orderAt(0)).get(0));
-            assertArrayEquals(pattern(16, 0), buffer.extractRow(buffer.orderAt(4)).get(0));
+            assertArrayEquals(pattern(16, 4), buffer.extractRow(0).get(0));
+            assertArrayEquals(pattern(16, 3), buffer.extractRow(1).get(0));
+            assertArrayEquals(pattern(16, 2), buffer.extractRow(2).get(0));
+            assertArrayEquals(pattern(16, 1), buffer.extractRow(3).get(0));
+            assertArrayEquals(pattern(16, 0), buffer.extractRow(4).get(0));
         }
     }
 
@@ -196,9 +210,10 @@ public class ArenaRowBufferSegmentedTest
     public void groupHashRoundTrips() throws Exception
     {
         ArenaScratchPool pool = ArenaScratchPool.getInstance();
-        try (ArenaScratchPool.Lease lease = pool.lease(256 * 1024, deadline()))
+        try (ArenaScratchPool.QueryScratch scratch = pool.acquire(256 * 1024, deadline()))
         {
-            ArenaRowBuffer buffer = new ArenaRowBuffer(lease, 1, 100);
+            ArenaRowBuffer buffer = new ArenaRowBuffer(scratch.space(), scratch.spillHandler(), 1, 100,
+                                                       scratch.space().capacity());
             buffer.appendRow(row(pattern(8, 0)), noNulls(1), 111);
             buffer.appendRow(row(pattern(8, 1)), noNulls(1), 222);
             buffer.appendRow(row(pattern(8, 2)), noNulls(1), 333);
@@ -207,8 +222,8 @@ public class ArenaRowBufferSegmentedTest
             assertEquals(222, buffer.getGroupHash(1));
             assertEquals(333, buffer.getGroupHash(2));
 
-            // A sort swap permutes order, not the row-keyed group hash.
-            buffer.swapOrder(0, 2);
+            // A sort swap permutes the off-heap index, not the row-keyed group hash.
+            buffer.swapIndex(0, 2);
             assertEquals(111, buffer.getGroupHash(0));
             assertEquals(333, buffer.getGroupHash(2));
         }
@@ -222,10 +237,11 @@ public class ArenaRowBufferSegmentedTest
     public void nullAndEmptyColumnsEncodeDistinctly() throws Exception
     {
         ArenaScratchPool pool = ArenaScratchPool.getInstance();
-        try (ArenaScratchPool.Lease lease = pool.lease(256 * 1024, deadline()))
+        try (ArenaScratchPool.QueryScratch scratch = pool.acquire(256 * 1024, deadline()))
         {
             int columnCount = 3;
-            ArenaRowBuffer buffer = new ArenaRowBuffer(lease, columnCount, 100);
+            ArenaRowBuffer buffer = new ArenaRowBuffer(scratch.space(), scratch.spillHandler(), columnCount, 100,
+                                                       scratch.space().capacity());
 
             byte[] present = pattern(20, 5);
             byte[] empty = new byte[0];

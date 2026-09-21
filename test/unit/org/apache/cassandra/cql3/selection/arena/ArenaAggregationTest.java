@@ -165,6 +165,28 @@ public class ArenaAggregationTest extends CQLTester
     }
 
     /**
+     * Signed ints spanning zero.  A naive unsigned-byte compare of the raw 4-byte value would sort the
+     * negatives (high bit set) ABOVE the positives; the byte-comparable encoding flips the sign bit so
+     * the arena order matches Int32Type.compare (negatives first), ascending and descending.
+     */
+    @Test
+    public void testArenaOrderBySignedIntsSpanningZero() throws Throwable
+    {
+        CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
+
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+
+        List<Object> values = Arrays.asList(3, -1, Integer.MIN_VALUE, 0, -128, Integer.MAX_VALUE, -5, 7);
+        insertValues(values);
+
+        List<Object> actualAsc = orderByColumn("SELECT ck, v FROM %s WHERE pk = 1 ORDER BY v", 1);
+        assertThat(actualAsc).isEqualTo(referenceSort(Int32Type.instance, values, false));
+
+        List<Object> actualDesc = orderByColumn("SELECT ck, v FROM %s WHERE pk = 1 ORDER BY v DESC", 1);
+        assertThat(actualDesc).isEqualTo(referenceSort(Int32Type.instance, values, true));
+    }
+
+    /**
      * A column with NULLs.  NULL ordering must match the reference (null-first regardless of direction).
      */
     @Test

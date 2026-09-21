@@ -18,12 +18,19 @@
 package org.apache.cassandra.cql3.selection.arena;
 
 import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.StructLayout;
 import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -33,53 +40,168 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.OverloadedException;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MonotonicClock;
 
 /**
  * Program-lifetime scratch pool for arena aggregation.
- * Holds ONE shared backing segment and sub-allocates fixed 256 KiB blocks via thread-safe lease/release.
+ * Reserves ONE backing region with an anonymous {@code mmap} and carves it into UNIFORM, interchangeable
+ * WINDOWS.  The reservation costs address space, not RAM: the kernel commits a page only on first touch,
+ * so the pool never pre-commits its whole budget.
  *
- * <p>Each lease reserves ANY set of free blocks, sized to the per-query cap; the blocks need not be
- * contiguous.  A lease presents its blocks as a single flat logical space: a logical offset {@code k}
- * maps to {@code blockIndices[k >>> SHIFT]} at in-block offset {@code k & MASK}.  This is a composite
- * (scatter-gather) view over fixed power-of-two blocks; FFM gives no join of segments, so the lease
- * builds the addressing itself.  The one hazard is a read that straddles a block boundary, so
- * {@link ArenaRowBuffer} places every row straddle-free and {@link Lease#slice} rejects a straddling
- * request.
+ * <p>A query acquires a {@link QueryScratch}, the per-query owner.  It hands out one {@link ScratchSpace},
+ * the allocation unit.  Every acquire draws exactly ONE window from a recycled free list, whatever the
+ * per-query cap: there are no size classes and no promotion path.  A tiny query reserves a full window but
+ * commits almost nothing; a large query commits up to the cap in the same shape.  Recycled windows keep
+ * their pages warm; a window left idle longer than {@code idle_trim_seconds} is decommitted (madvise, not
+ * unmap), so it refaults on next use.
  *
- * <p>Because the lease no longer needs a contiguous run, layout fragmentation of the free list can
- * never block a lease that the total free bytes could satisfy.  This is the segmentation payoff: it
- * removes fragmentation as a source of starvation for a large query.
- *
- * <p>All leases round to whole blocks, so the pool never fragments at the block level: it holds
- * {@code floor(totalBytes / BLOCK_SIZE)} interchangeable blocks.  Blocks are zeroed on release, so a
- * lease never observes a prior tenant's bytes.
- *
- * <p>Enforces the atomic invariant: sum(live leased bytes) &lt;= totalBytes.
+ * <p>A window is a single CONTIGUOUS run of the reservation, sized to {@code window_bytes}, so a slice at
+ * any offset maps to real contiguous memory: there is no scatter-gather and no straddle hazard.  Windows
+ * are zeroed on release (only the touched extents, off the pool lock) so a window never observes a prior
+ * tenant's bytes and lazy commit is preserved.
  *
  * <h2>Admission gate</h2>
- * The pool is bounded by BYTES, not by a thread count.  When too few blocks are free, a caller WAITS
- * on the pool instead of failing immediately or spinning.  A caller that cannot be admitted by its
- * deadline (the query's remaining read timeout) is rejected with {@link OverloadedException} so
- * drivers back off.
+ * The pool is bounded by COMMITTED RAM, not by a count of windows.  It reserves {@code max_concurrent_windows}
+ * windows at startup with MAP_NORESERVE; the reservation costs virtual address space, not RAM, because pages
+ * commit lazily on first touch.  Admission gates on COMMITTED bytes against the {@code max_bytes} ceiling: a
+ * query is charged for the pages it actually touches (rounded to whole pages, tracked as it fills), so many
+ * small queries run concurrently until their committed pages approach the ceiling, while a few large queries
+ * reach it sooner.  {@code window_bytes} bounds only the largest single resident operation and the per-window
+ * address reservation; it is deliberately NOT the concurrency divisor.  The window count is a high
+ * address-space backstop: it only binds if concurrency exceeds {@code max_concurrent_windows}, which is set
+ * well above {@code max_bytes / window_bytes}.
+ *
+ * <p>When admission cannot proceed (committed bytes at the ceiling, or no window slot free), a caller WAITS
+ * instead of failing immediately or spinning.  A caller that cannot be admitted by its deadline (the query's
+ * remaining read timeout) is rejected with {@link OverloadedException} so drivers back off.
  *
  * <h2>Anti-starvation aging</h2>
- * A large query needs many blocks; a stream of small queries can keep the free block count below its
- * need and starve it forever.  To bound that, each waiting query records the time of its FIRST
- * admission failure.  Small queries may bypass a waiting large query (better throughput) only until
- * the large query's wait passes the aging threshold
- * ({@link DatabaseDescriptor#getAggregationScratchAgingThreshold}).  Past the threshold the pool
- * reserves freed blocks for the oldest aged query and admits no new query until that one runs.  The
- * threshold is an ABSOLUTE duration measured from the first failure, not a fraction of the timeout
- * and not a bypass count.  Admission is by block COUNT; the contiguous-run requirement is gone, so
- * aging is the only remaining ordering concern.
+ * Each waiting query records the time of its FIRST admission failure.  Once that wait passes the aging
+ * threshold ({@link DatabaseDescriptor#getAggregationScratchAgingThreshold}) the pool serves the OLDEST aged
+ * waiter first as RAM (or a window slot) frees, and admits no newer query ahead of it.  The threshold is an
+ * ABSOLUTE duration measured from the first failure.
  */
 public final class ArenaScratchPool
 {
     private static final Logger logger = LoggerFactory.getLogger(ArenaScratchPool.class);
-    private static final int BLOCK_SIZE = 256 * 1024; // 256 KiB blocks
-    private static final int SHIFT = Integer.numberOfTrailingZeros(BLOCK_SIZE); // log2(BLOCK_SIZE)
-    private static final long MASK = BLOCK_SIZE - 1L;
+    private static final int BLOCK_SIZE = 256 * 1024; // 256 KiB placement granularity (row bump unit)
+
+    // ---- Native reservation via mmap (built ONCE, reused; never per request) ----
+    // The pool reserves its whole address range with one anonymous mmap.  Reservation is free: the
+    // kernel commits a page only on first touch (demand paging), so a query that writes 20 MiB commits
+    // ~20 MiB even though the reservation may be gigabytes.  This replaces Arena.allocate, whose zeroing
+    // touched every page and so committed the whole budget at startup.  macOS commits the same
+    // MAP_ANON region lazily too, so the mechanism holds on the dev box.
+    private static final Linker NATIVE_LINKER = Linker.nativeLinker();
+
+    // mmap protection and flags.
+    private static final int PROT_READ = 0x1;
+    private static final int PROT_WRITE = 0x2;
+    private static final int MAP_PRIVATE = 0x02;
+    // MAP_ANONYMOUS differs by platform: Linux uses 0x20, macOS (darwin) uses 0x1000.
+    private static final int MAP_ANONYMOUS = mapAnonymousFlag();
+    // MAP_NORESERVE: reserve address space with no swap/commit accounting, so a large sparse reservation
+    // costs virtual address space only.  Linux uses 0x4000, macOS (darwin) uses 0x40.
+    private static final int MAP_NORESERVE = mapNoReserveFlag();
+    // mmap returns MAP_FAILED, (void *) -1, on error.
+    private static final long MAP_FAILED = -1L;
+    // Anonymous mappings take no file descriptor and no offset.
+    private static final int NO_FD = -1;
+    private static final long NO_OFFSET = 0L;
+    // madvise advice to decommit an idle window: drop its committed pages but keep the reservation.
+    // Linux MADV_DONTNEED (4) refaults as zero; macOS MADV_FREE (5) reclaims lazily.  Either is safe
+    // because a released window is already zeroed over its touched extents before it goes free.
+    private static final int MADV_ADVICE = madviseDecommitAdvice();
+
+    // errno capture, so a failed mmap reports the OS error code rather than a bare failure.
+    private static final StructLayout CAPTURED_STATE_LAYOUT = Linker.Option.captureStateLayout();
+    private static final VarHandle ERRNO_HANDLE =
+        CAPTURED_STATE_LAYOUT.varHandle(MemoryLayout.PathElement.groupElement("errno"));
+
+    // void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset).  The capture
+    // option prepends a leading MemorySegment (the errno slot) to the handle's parameter list.
+    private static final MethodHandle MMAP_HANDLE = NATIVE_LINKER.downcallHandle(
+        NATIVE_LINKER.defaultLookup().find("mmap").orElseThrow(() -> new IllegalStateException("mmap not found")),
+        FunctionDescriptor.of(ValueLayout.ADDRESS,    // returns void*
+                              ValueLayout.ADDRESS,    // void *addr
+                              ValueLayout.JAVA_LONG,  // size_t length
+                              ValueLayout.JAVA_INT,   // int prot
+                              ValueLayout.JAVA_INT,   // int flags
+                              ValueLayout.JAVA_INT,   // int fd
+                              ValueLayout.JAVA_LONG), // off_t offset
+        Linker.Option.captureCallState("errno"));
+
+    // int munmap(void *addr, size_t length).  Runs only through the reservation's lifetime-arena
+    // cleanup, which never fires on the hot path because that arena is never closed.
+    private static final MethodHandle MUNMAP_HANDLE = NATIVE_LINKER.downcallHandle(
+        NATIVE_LINKER.defaultLookup().find("munmap").orElseThrow(() -> new IllegalStateException("munmap not found")),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT,   // returns int
+                              ValueLayout.ADDRESS,    // void *addr
+                              ValueLayout.JAVA_LONG));// size_t length
+
+    // int madvise(void *addr, size_t length, int advice).  Used to decommit an idle window's pages.
+    private static final MethodHandle MADVISE_HANDLE = NATIVE_LINKER.downcallHandle(
+        NATIVE_LINKER.defaultLookup().find("madvise").orElseThrow(() -> new IllegalStateException("madvise not found")),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT,   // returns int
+                              ValueLayout.ADDRESS,    // void *addr
+                              ValueLayout.JAVA_LONG,  // size_t length
+                              ValueLayout.JAVA_INT)); // int advice
+
+    // int mincore(void *addr, size_t length, char *vec).  Reports which pages of a range are resident
+    // (committed) in RAM.  Used ONLY by the test hook committedBytes() to prove lazy first-touch
+    // commit: a small query touches a few pages, not the whole reserved window.
+    private static final MethodHandle MINCORE_HANDLE = NATIVE_LINKER.downcallHandle(
+        NATIVE_LINKER.defaultLookup().find("mincore").orElseThrow(() -> new IllegalStateException("mincore not found")),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT,   // returns int
+                              ValueLayout.ADDRESS,    // void *addr
+                              ValueLayout.JAVA_LONG,  // size_t length
+                              ValueLayout.ADDRESS));  // char *vec
+
+    // int getpagesize(void).  The OS page size, so the mincore vector is sized in pages.
+    private static final MethodHandle GETPAGESIZE_HANDLE = NATIVE_LINKER.downcallHandle(
+        NATIVE_LINKER.defaultLookup().find("getpagesize").orElseThrow(() -> new IllegalStateException("getpagesize not found")),
+        FunctionDescriptor.of(ValueLayout.JAVA_INT));
+
+    private static long pageSize()
+    {
+        try
+        {
+            return (int) GETPAGESIZE_HANDLE.invokeExact();
+        }
+        catch (Throwable t)
+        {
+            throw new IllegalStateException("getpagesize downcall failed", t);
+        }
+    }
+
+    private static int mapAnonymousFlag()
+    {
+        return FBUtilities.isLinux ? 0x20 : 0x1000;
+    }
+
+    private static int mapNoReserveFlag()
+    {
+        return FBUtilities.isLinux ? 0x4000 : 0x40;
+    }
+
+    // OS page size, resolved once.  The committed-bytes charge rounds touched extents up to whole pages,
+    // matching first-touch commit granularity.
+    private static final long PAGE_SIZE = pageSize();
+
+    private static long roundUpToPage(long bytes)
+    {
+        if (bytes <= 0)
+            return 0;
+        return ((bytes + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    }
+
+    private static int madviseDecommitAdvice()
+    {
+        // macOS has no MADV_DONTNEED with drop semantics; MADV_FREE (5) is the reclaim advice.  Linux
+        // MADV_DONTNEED (4) drops the pages and refaults as zero.
+        return FBUtilities.isLinux ? 4 : 5;
+    }
 
     // Lazy initialization holder idiom (matches JsonbNative)
     private static class Holder
@@ -100,42 +222,158 @@ public final class ArenaScratchPool
         }
     }
 
+    // Hard cap on the startup address-space reservation, so a large window_bytes times a high
+    // max_concurrent_windows can never ask the OS for an absurd mapping.  64 GiB of MAP_NORESERVE virtual
+    // address space is free RAM-wise (nothing is committed until a page is touched) but keeps the mapping
+    // sane.  This is only a safety backstop: the default 256 windows of 64 MiB reserve 16 GiB, well under
+    // it, so the window count is set by max_concurrent_windows, not clamped here.
+    private static final long MAX_RESERVATION_BYTES = 64L * 1024 * 1024 * 1024;
+
     private final Arena arena;
     private final MemorySegment backingSegment;
-    private final long totalBytes;
-    private final int blockCount;
-    private final BitSet freeBlocks;
+    private final long windowBytes;
+    private final int windowCount;
+    private final long reservationBytes;   // total virtual address space reserved (windowCount * windowBytes)
+    private final long committedCeiling;    // the RAM budget; admission gates committed bytes against this
+    private final long idleTrimNanos;
+    private final BitSet freeWindows;
+    private final long[] freeSinceNanos;
+    private final boolean[] trimmed;
     private final ReentrantLock lock;
     private final Condition capacityChanged;
     private final List<Waiter> waiters;
-    private long leasedBytes;
-    private long leasedBytesHighWater;
+    // Live committed charge summed across all windows, and its high-water.  Written lock-free from the fill
+    // path (charge grows) and decremented under the lock on release (charge returns).  Admission reads it.
+    private final AtomicLong committedBytes;
+    private final AtomicLong committedHighWater;
     private long overloadRejections;
 
     private ArenaScratchPool()
     {
-        this.arena = Arena.ofShared(); // Never closed
-        // The byte budget defaults to a heap-fraction, grounded on native_transport_max_request_data_in_flight
-        // (maxMemory()/10).  An explicit cassandra.cql.arena_aggregation.max_bytes overrides it verbatim.
-        this.totalBytes = CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES.getLong(groundedMaxBytes());
-        this.blockCount = (int) ((totalBytes + BLOCK_SIZE - 1) / BLOCK_SIZE);
-        this.backingSegment = arena.allocate((long) blockCount * BLOCK_SIZE);
-        this.freeBlocks = new BitSet(blockCount);
-        this.freeBlocks.set(0, blockCount); // All blocks start free
+        this.arena = Arena.ofShared(); // Lifetime scope only; never closed.  We do NOT allocate from it.
+        // The committed-scratch ceiling defaults to a heap-fraction, grounded on
+        // native_transport_max_request_data_in_flight (maxMemory()/10).  An explicit
+        // cassandra.cql.arena_aggregation.max_bytes overrides it verbatim.  This is the RAM budget:
+        // admission gates COMMITTED bytes against it, NOT a count of windows.
+        this.committedCeiling = CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES.getLong(groundedMaxBytes());
+
+        // Window size: round the configured value to a whole BLOCK_SIZE and clamp to [BLOCK_SIZE, ceiling]
+        // so one window always fits the ceiling and placement granularity stays clean.  window_bytes bounds
+        // the largest single resident operation; it is NOT the concurrency divisor.
+        long configuredWindow = CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_WINDOW_BYTES.getLong();
+        long roundedWindow = ((Math.max(configuredWindow, BLOCK_SIZE) + BLOCK_SIZE - 1) / BLOCK_SIZE) * BLOCK_SIZE;
+        this.windowBytes = Math.min(roundedWindow, Math.max(committedCeiling, BLOCK_SIZE));
+
+        // Concurrency backstop: reserve max_concurrent_windows windows of address space, clamped so the
+        // startup reservation never exceeds MAX_RESERVATION_BYTES.  This is set high (default 256) so it
+        // rarely binds; RAM is bounded by committedCeiling, reached first for any non-trivial workload.  The
+        // window count is NOT committedCeiling / windowBytes: many small queries share the ceiling.
+        int configuredWindows = CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_CONCURRENT_WINDOWS.getInt();
+        int reservationCap = (int) Math.max(1, MAX_RESERVATION_BYTES / windowBytes);
+        this.windowCount = Math.max(1, Math.min(configuredWindows, reservationCap));
+        this.reservationBytes = (long) windowCount * windowBytes;
+
+        long trimSeconds = CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_IDLE_TRIM_SECONDS.getLong();
+        this.idleTrimNanos = trimSeconds <= 0 ? 0 : TimeUnit.SECONDS.toNanos(trimSeconds);
+
+        // Reserve the whole range with one anonymous MAP_NORESERVE mmap.  Pages commit lazily on first
+        // touch, so this costs virtual address space, not RAM.  A fresh MAP_ANON region reads back as zero,
+        // which preserves the prior all-zero-at-startup semantics without touching a single page here.
+        this.backingSegment = reserveLazy(reservationBytes);
+        this.freeWindows = new BitSet(windowCount);
+        this.freeWindows.set(0, windowCount); // all windows start free
+        this.freeSinceNanos = new long[windowCount];
+        this.trimmed = new boolean[windowCount];
         this.lock = new ReentrantLock();
         this.capacityChanged = lock.newCondition();
         this.waiters = new ArrayList<>();
-        this.leasedBytes = 0;
-        this.leasedBytesHighWater = 0;
+        this.committedBytes = new AtomicLong(0);
+        this.committedHighWater = new AtomicLong(0);
         this.overloadRejections = 0;
 
-        logger.info("ArenaScratchPool initialized: {} bytes ({} blocks of {} bytes)",
-                    totalBytes, blockCount, BLOCK_SIZE);
+        logger.info("ArenaScratchPool initialized: committed ceiling {} bytes, {} windows of {} bytes " +
+                    "reserved ({} bytes address space, MAP_NORESERVE)",
+                    committedCeiling, windowCount, windowBytes, reservationBytes);
     }
 
     public static ArenaScratchPool getInstance()
     {
         return Holder.INSTANCE;
+    }
+
+    /**
+     * Reserve {@code size} bytes of address space with one anonymous {@code mmap} and wrap it as a
+     * usable segment.  The kernel commits a page only when it is first written, so this reserves
+     * cheaply and pays RAM only for the pages a query touches.  The segment binds to the pool's
+     * lifetime {@link #arena}; if that arena ever closed it would {@code munmap} the reservation, but
+     * it never closes, so the mapping lives for the whole process.
+     */
+    private MemorySegment reserveLazy(long size)
+    {
+        // The errno slot lives in the lifetime arena: it is tiny and this runs once at startup.
+        MemorySegment errno = arena.allocate(CAPTURED_STATE_LAYOUT);
+        MemorySegment addr;
+        try
+        {
+            addr = (MemorySegment) MMAP_HANDLE.invokeExact(errno,
+                                                           MemorySegment.NULL,
+                                                           size,
+                                                           PROT_READ | PROT_WRITE,
+                                                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                                                           NO_FD,
+                                                           NO_OFFSET);
+        }
+        catch (Throwable t)
+        {
+            throw new IllegalStateException("mmap downcall failed reserving " + size + " bytes", t);
+        }
+
+        if (addr.address() == MAP_FAILED)
+        {
+            int code = (int) ERRNO_HANDLE.get(errno, 0L);
+            throw new IllegalStateException("mmap failed reserving " + size + " bytes (errno=" + code + ')');
+        }
+
+        // reinterpret gives the raw address a length and a scope.  Binding to the lifetime arena means
+        // the mapping is released only if that arena closes, which never happens on the hot path.
+        return addr.reinterpret(size, arena, seg -> unmap(seg, size));
+    }
+
+    /**
+     * Return a reservation to the OS.  Wired as the lifetime arena's cleanup; it does not run on the
+     * hot path because the arena is never closed.
+     */
+    private static void unmap(MemorySegment seg, long size)
+    {
+        try
+        {
+            int result = (int) MUNMAP_HANDLE.invokeExact(seg, size);
+            if (result != 0)
+                logger.warn("munmap of {} bytes returned {}", size, result);
+        }
+        catch (Throwable t)
+        {
+            logger.warn("munmap of {} bytes failed", size, t);
+        }
+    }
+
+    /**
+     * Decommit an idle window's pages with {@code madvise}.  Best effort: a failure is logged and the
+     * window stays committed, which is harmless.  Caller holds {@link #lock}.
+     */
+    private void madviseDecommit(long windowOffset, long size)
+    {
+        try
+        {
+            MemorySegment addr = MemorySegment.ofAddress(backingSegment.address() + windowOffset);
+            int result = (int) MADVISE_HANDLE.invokeExact(addr, size, MADV_ADVICE);
+            if (result != 0)
+                logger.debug("madvise decommit of {} bytes at {} returned {}", size, windowOffset, result);
+        }
+        catch (Throwable t)
+        {
+            logger.debug("madvise decommit of {} bytes at {} failed", size, windowOffset, t);
+        }
     }
 
     // Ceiling and floor for the grounded byte-budget default.  The ceiling keeps permanently-reserved
@@ -157,30 +395,32 @@ public final class ArenaScratchPool
     }
 
     /**
-     * Lease scratch space for one query, waiting up to the given deadline for capacity.  The lease
-     * takes any free blocks; they need not be contiguous.
+     * Acquire scratch for one query, waiting up to the given deadline for a free window.  Returns a
+     * {@link QueryScratch} that owns one {@link ScratchSpace} the size of {@code window_bytes}.  Uses the
+     * default {@link SpillHandler}, which throws on overflow.
      *
-     * @param maxQueryBytes per-query cap; rounded up to whole 256 KiB blocks
+     * @param maxQueryBytes per-query payload cap; the physical window is always {@code window_bytes}, and
+     *                      this caps how much of it a query may fill (rounded up to a whole 256 KiB block)
      * @param deadlineNanos wait no later than this instant on the {@link MonotonicClock.Global#preciseTime}
      *                      timeline (typically the query's read-timeout deadline)
-     * @return lease handle
-     * @throws ArenaCapacityException if the request can never fit, even in an empty pool
-     * @throws OverloadedException    if capacity does not free up before the deadline
+     * @return query-scratch handle
+     * @throws ArenaCapacityException never thrown today (one window always fits); kept for the seam
+     * @throws OverloadedException    if no window frees before the deadline
      */
-    public Lease lease(long maxQueryBytes, long deadlineNanos) throws ArenaCapacityException, OverloadedException
+    public QueryScratch acquire(long maxQueryBytes, long deadlineNanos) throws ArenaCapacityException, OverloadedException
     {
-        return new Lease(maxQueryBytes, deadlineNanos);
+        return new QueryScratch(maxQueryBytes, deadlineNanos, SpillHandler.THROW);
     }
 
     /**
-     * Lease scratch space with the default deadline (now plus the read RPC timeout).  Kept for
-     * callers and tests that do not carry a per-query deadline.
+     * Acquire scratch with the default deadline (now plus the read RPC timeout).  Kept for callers and
+     * tests that do not carry a per-query deadline.
      */
-    public Lease lease(long maxQueryBytes) throws ArenaCapacityException, OverloadedException
+    public QueryScratch acquire(long maxQueryBytes) throws ArenaCapacityException, OverloadedException
     {
         long deadlineNanos = MonotonicClock.Global.preciseTime.now()
                              + DatabaseDescriptor.getReadRpcTimeout(TimeUnit.NANOSECONDS);
-        return new Lease(maxQueryBytes, deadlineNanos);
+        return new QueryScratch(maxQueryBytes, deadlineNanos, SpillHandler.THROW);
     }
 
     private long agingThresholdNanos()
@@ -188,19 +428,47 @@ public final class ArenaScratchPool
         return DatabaseDescriptor.getAggregationScratchAgingThreshold(TimeUnit.NANOSECONDS);
     }
 
-    /**
-     * The number of free blocks.  Caller must hold {@link #lock}.  A request of {@code runBlocks}
-     * can be admitted when this is at least {@code runBlocks}; the blocks need not be contiguous.
-     */
-    private int freeBlockCount()
+    /** The number of free windows.  Caller must hold {@link #lock}. */
+    private int freeWindowCount()
     {
-        return freeBlocks.cardinality();
+        return freeWindows.cardinality();
     }
 
     /**
-     * The oldest waiter whose wait has passed the aging threshold, or null if none has.  Caller
-     * must hold {@link #lock}.  While an aged waiter exists, only that waiter may be admitted; this
-     * reserves freed capacity for it and blocks new admissions until it runs.
+     * True when the committed-scratch ceiling has headroom right now.  A newly admitted query starts at
+     * zero committed charge and grows as it fills, so admission is optimistic against the current committed
+     * total: it admits while committed bytes are below the ceiling.  A single admitted query can overshoot
+     * the ceiling by at most its per-query cap; the pressure ladder (Step 4) handles a mid-fill breach.
+     */
+    private boolean committedHeadroomAvailable()
+    {
+        return committedBytes.get() < committedCeiling;
+    }
+
+    /** Charge a delta of freshly committed bytes and advance the high-water.  Called lock-free from fill. */
+    private void chargeCommitted(long delta)
+    {
+        if (delta == 0)
+            return;
+        long total = committedBytes.addAndGet(delta);
+        long prev;
+        while (total > (prev = committedHighWater.get()) && !committedHighWater.compareAndSet(prev, total))
+        {
+            // retry until the high-water reflects at least this total
+        }
+    }
+
+    /** Return committed bytes on release.  Caller holds {@link #lock} and signals waiters afterwards. */
+    private void releaseCommitted(long charge)
+    {
+        if (charge != 0)
+            committedBytes.addAndGet(-charge);
+    }
+
+    /**
+     * The oldest waiter whose wait has passed the aging threshold, or null if none has.  Caller must
+     * hold {@link #lock}.  While an aged waiter exists, only that waiter may be admitted; this reserves a
+     * freed window for it and blocks newer admissions until it runs.
      */
     private Waiter oldestAgedWaiter(long now)
     {
@@ -217,58 +485,63 @@ public final class ArenaScratchPool
         return best;
     }
 
-    /**
-     * Take {@code runBlocks} free blocks (any indices, not necessarily contiguous) and mark them
-     * occupied.  Caller must hold {@link #lock} and must have checked {@link #freeBlockCount} first.
-     *
-     * @return the taken block indices, in ascending order
-     */
-    private int[] takeBlocks(int runBlocks, long capacityBytes)
+    private long windowOffset(int slot)
     {
-        int[] indices = new int[runBlocks];
-        int b = freeBlocks.nextSetBit(0);
-        for (int i = 0; i < runBlocks; i++)
-        {
-            indices[i] = b;
-            freeBlocks.clear(b);
-            b = freeBlocks.nextSetBit(b + 1);
-        }
-        leasedBytes += capacityBytes;
-        if (leasedBytes > leasedBytesHighWater)
-            leasedBytesHighWater = leasedBytes;
-        return indices;
+        return (long) slot * windowBytes;
     }
 
     /**
-     * Acquire {@code runBlocks} free blocks, blocking until enough are free (and admission is
-     * allowed) or the deadline passes.  The blocks need not be contiguous.  Caller does NOT hold the
-     * lock.
+     * Take the lowest-indexed free window and mark it occupied.  Caller must hold {@link #lock} and must
+     * have checked {@link #freeWindowCount} first.
+     *
+     * @return the taken window slot index
      */
-    private int[] acquireBlocks(int runBlocks, long capacityBytes, long deadlineNanos)
-        throws ArenaCapacityException, OverloadedException
+    private int takeWindow()
     {
-        // A request larger than the whole pool can never be satisfied, no matter how long we wait.
-        // Surface it as a capacity error naming the knob, not as transient overload.
-        if (runBlocks > blockCount)
-        {
-            throw new ArenaCapacityException(
-                String.format("Arena pool too small: request of %d bytes exceeds the whole pool of %d bytes " +
-                              "(adjust cassandra.cql.arena_aggregation.max_bytes)",
-                              capacityBytes, totalBytes));
-        }
+        int slot = freeWindows.nextSetBit(0);
+        freeWindows.clear(slot);
+        trimmed[slot] = false;
+        // Taking a window commits nothing: the charge accrues as the query touches pages (chargeCommitted).
+        return slot;
+    }
 
+    /**
+     * Decommit any free window idle longer than the trim interval.  Caller must hold {@link #lock}.  A
+     * trimmed window keeps its reservation; its pages return to the OS and refault on next use.
+     */
+    private void trimIdleWindows(long now)
+    {
+        if (idleTrimNanos <= 0)
+            return;
+
+        for (int slot = freeWindows.nextSetBit(0); slot >= 0; slot = freeWindows.nextSetBit(slot + 1))
+        {
+            if (!trimmed[slot] && now - freeSinceNanos[slot] >= idleTrimNanos)
+            {
+                madviseDecommit(windowOffset(slot), windowBytes);
+                trimmed[slot] = true;
+            }
+        }
+    }
+
+    /**
+     * Acquire one free window, blocking until one is free (and admission is allowed) or the deadline
+     * passes.  Caller does NOT hold the lock.
+     */
+    private int acquireWindow(long deadlineNanos) throws OverloadedException
+    {
         lock.lock();
         try
         {
-            // Fast path: enough blocks are free and no aged query has reserved capacity.
             long now = MonotonicClock.Global.preciseTime.now();
-            if (freeBlockCount() >= runBlocks && oldestAgedWaiter(now) == null)
-            {
-                return takeBlocks(runBlocks, capacityBytes);
-            }
+            trimIdleWindows(now);
+
+            // Fast path: committed RAM has headroom, a window slot is free, and no aged waiter is reserved.
+            if (committedHeadroomAvailable() && freeWindowCount() >= 1 && oldestAgedWaiter(now) == null)
+                return takeWindow();
 
             // Cannot admit right now: join the waiter set and block, anchoring aging at this first failure.
-            Waiter me = new Waiter(runBlocks, now);
+            Waiter me = new Waiter(now);
             waiters.add(me);
             try
             {
@@ -276,12 +549,12 @@ public final class ArenaScratchPool
                 {
                     now = MonotonicClock.Global.preciseTime.now();
                     Waiter aged = oldestAgedWaiter(now);
-                    if (freeBlockCount() >= runBlocks && (aged == null || aged == me))
+                    if (committedHeadroomAvailable() && freeWindowCount() >= 1 && (aged == null || aged == me))
                     {
-                        int[] indices = takeBlocks(runBlocks, capacityBytes);
-                        // Admitting me changes the reservation picture: wake the rest to re-evaluate.
+                        int slot = takeWindow();
+                        // Admitting me changes the admission picture: wake the rest to re-evaluate.
                         capacityChanged.signalAll();
-                        return indices;
+                        return slot;
                     }
 
                     long remaining = deadlineNanos - now;
@@ -289,9 +562,11 @@ public final class ArenaScratchPool
                     {
                         overloadRejections++;
                         throw new OverloadedException(
-                            String.format("Arena aggregation scratch admission timed out: could not reserve %d bytes " +
-                                          "within the read timeout (%d bytes in use of %d total)",
-                                          capacityBytes, leasedBytes, totalBytes));
+                            String.format("Arena aggregation scratch admission timed out: committed bytes " +
+                                          "did not fall below the ceiling within the read timeout " +
+                                          "(%d committed of %d ceiling, %d of %d windows free)",
+                                          committedBytes.get(), committedCeiling,
+                                          freeWindowCount(), windowCount));
                     }
 
                     // Wake no later than the deadline; if not yet aged, also wake exactly when I age
@@ -323,29 +598,152 @@ public final class ArenaScratchPool
     }
 
     /**
-     * Lease handle for one query's arena scratch allocation.
-     * Owns a set of blocks (any indices, not necessarily contiguous) and presents them as one flat
-     * logical space.  A logical offset {@code k} maps to logical block {@code k >>> SHIFT} at in-block
-     * offset {@code k & MASK}; logical block {@code i} is physical block {@code blockIndices[i]}.
-     * AutoCloseable so the blocks are always released.
+     * The per-query owner of arena scratch.  It holds the per-query payload cap, the spill handler, and
+     * the set of {@link ScratchSpace}s it has handed out.  Today a query owns exactly one space, but the
+     * type allows more than one later.  AutoCloseable so every space it handed out is always released,
+     * whether the operator closed it or not (cancel, timeout, and exception paths).
+     *
+     * <p>It also carries a cooperative cancellation flag.  {@link #cancel()} sets the flag; the operator
+     * path may check {@link #isCancelled()} and stop.  Cancellation does not close spaces across threads;
+     * the confined-arena model comes in a later step.
      */
-    public final class Lease implements AutoCloseable
+    public final class QueryScratch implements AutoCloseable
     {
-        private final long capacityBytes;
-        private final int[] blockIndices;
-        private final int runBlocks;
-        private boolean released;
+        private final long maxQueryBytes;
+        private final long perQueryCapBytes;
+        private final SpillHandler spillHandler;
+        private final List<ScratchSpace> spaces;
+        private volatile boolean cancelled;
+        private boolean closed;
 
-        private Lease(long maxQueryBytes, long deadlineNanos) throws ArenaCapacityException, OverloadedException
+        private QueryScratch(long maxQueryBytes, long deadlineNanos, SpillHandler spillHandler)
+            throws ArenaCapacityException, OverloadedException
         {
-            this.runBlocks = (int) ((maxQueryBytes + BLOCK_SIZE - 1) / BLOCK_SIZE);
-            this.capacityBytes = (long) runBlocks * BLOCK_SIZE;
-            this.blockIndices = acquireBlocks(runBlocks, capacityBytes, deadlineNanos);
-            this.released = false;
+            this.maxQueryBytes = maxQueryBytes;
+            // The physical window is fixed; the per-query cap is the logical ceiling on how much of it a
+            // query may fill.  Round up to a whole block (so a tiny cap still allows one block) and clamp
+            // to the physical window (a query can never use more than one window).
+            long rounded = ((Math.max(maxQueryBytes, 1L) + BLOCK_SIZE - 1) / BLOCK_SIZE) * BLOCK_SIZE;
+            this.perQueryCapBytes = Math.min(rounded, windowBytes);
+            this.spillHandler = spillHandler;
+            this.spaces = new ArrayList<>(1);
+            this.cancelled = false;
+            this.closed = false;
+
+            int slot = acquireWindow(deadlineNanos);
+            this.spaces.add(new ScratchSpace(slot));
         }
 
         /**
-         * The total addressable size of this lease, in bytes.
+         * The single space this query owns today.  A later step may hand out more than one.
+         */
+        public ScratchSpace space()
+        {
+            return spaces.get(0);
+        }
+
+        /**
+         * The per-query byte cap the query asked for (un-rounded).
+         */
+        long maxQueryBytes()
+        {
+            return maxQueryBytes;
+        }
+
+        /**
+         * The logical per-query payload ceiling: the requested cap rounded up to a whole block and clamped
+         * to the physical window.  {@link ArenaRowBuffer} treats this as the max_query_bytes limit.
+         */
+        long perQueryCapBytes()
+        {
+            return perQueryCapBytes;
+        }
+
+        /**
+         * The spill handler invoked when one of this query's spaces would overflow its budget.
+         */
+        SpillHandler spillHandler()
+        {
+            return spillHandler;
+        }
+
+        /**
+         * True once {@link #cancel()} has run.  The operator path may check this and stop early.
+         */
+        public boolean isCancelled()
+        {
+            return cancelled;
+        }
+
+        /**
+         * Set the cooperative cancellation flag.  Does not close any space; a caller still closes the
+         * query scratch to release the window.
+         */
+        public void cancel()
+        {
+            cancelled = true;
+        }
+
+        /**
+         * Close every space this query handed out, releasing its window.  Safe and idempotent: a second
+         * call is a no-op.  MUST be called on every path (success, cancel, timeout, exception).
+         */
+        @Override
+        public void close()
+        {
+            if (closed)
+                return;
+
+            closed = true;
+            for (ScratchSpace space : spaces)
+                space.close();
+        }
+    }
+
+    /**
+     * The allocation unit handed out by a {@link QueryScratch}.
+     * Owns ONE window: a single contiguous run of the reservation.  A logical offset {@code k} maps
+     * straight to reservation offset {@code windowOffset + k}, so a slice at any offset is real
+     * contiguous memory and no read can straddle.  AutoCloseable so the window is always released.
+     */
+    public final class ScratchSpace implements AutoCloseable
+    {
+        private final int slot;
+        private final long windowOffset;
+        private final long capacityBytes;
+        // Per-acquire confined scope over the window.  It binds this space's reads to the acquiring
+        // (possibly virtual) thread, so a cross-thread read faults at the boundary instead of corrupting
+        // silently.  It allocates nothing and makes no syscall: it is a thin scope wrapper over a slice of
+        // the shared reservation.
+        private final Arena confinement;
+        private final MemorySegment window;
+        // Two touched extents, so release zeroes only what was written and keeps lazy commit intact.  Zero
+        // [0, payloadHighWater) and [indexLowWater, capacity).  Direction is set explicitly by the writer,
+        // never inferred from a midpoint: payload writes advance payloadHighWater (grows up from 0), sort
+        // index writes lower indexLowWater (grows down from the top).
+        private long payloadHighWater;
+        private long indexLowWater;
+        // Coarse committed charge already reported to the pool for this window (touched extents rounded to
+        // whole pages).  Grows as the query fills; returned in full on release.
+        private long chargedBytes;
+        private boolean released;
+
+        private ScratchSpace(int slot)
+        {
+            this.slot = slot;
+            this.windowOffset = windowOffset(slot);
+            this.capacityBytes = windowBytes;
+            this.payloadHighWater = 0;
+            this.indexLowWater = capacityBytes;
+            this.chargedBytes = 0;
+            this.released = false;
+            this.confinement = Arena.ofConfined();
+            long base = backingSegment.address() + windowOffset;
+            this.window = MemorySegment.ofAddress(base).reinterpret(capacityBytes, confinement, null);
+        }
+
+        /**
+         * The total addressable size of this space, in bytes (the physical window size).
          */
         public long capacity()
         {
@@ -353,8 +751,8 @@ public final class ArenaScratchPool
         }
 
         /**
-         * The fixed block size of the pool, in bytes.  A caller uses this to place data straddle-free
-         * so every slice stays inside one block.
+         * The placement granularity, in bytes.  {@link ArenaRowBuffer} bumps a row that would cross this
+         * boundary to the next boundary, so a row's record stays contiguous and cache-friendly.
          */
         public int blockSize()
         {
@@ -362,76 +760,133 @@ public final class ArenaScratchPool
         }
 
         /**
-         * Get a slice of this lease's logical space.  The slice must lie inside a single block; a
-         * request that would straddle a block boundary is rejected.  {@link ArenaRowBuffer} places
-         * rows straddle-free, so every legitimate read maps to one block.
-         *
-         * @param offset logical offset within this lease, in bytes
-         * @param size length of the slice, in bytes
-         * @return memory segment slice backed by one of this lease's blocks
+         * Get a slice of this window at {@code offset}.  The window is contiguous, so any in-bounds range
+         * is valid; there is no straddle restriction.  The whole slice is marked touched.
          */
         public MemorySegment slice(long offset, long size)
         {
-            return backingSegment.asSlice(absoluteOffset(offset, size), size);
+            checkBounds(offset, size);
+            markPayload(offset, size);
+            return window.asSlice(offset, size);
         }
 
         /**
-         * Read a native, unaligned 4-byte int at logical {@code offset} straight off the backing
-         * segment, without allocating a slice.  Used on the hot sort-compare path for the per-column
-         * length prefixes, where a {@link #slice} would allocate a {@code NativeMemorySegmentImpl}
-         * on every read.  The bytes read are identical to
-         * {@code slice(offset, 4).get(JAVA_INT_UNALIGNED, 0)}.
+         * Read a native, unaligned 4-byte int at {@code offset}.  Used on the hot sort-compare path for
+         * per-column length prefixes, where a {@link #slice} would allocate.
          */
         public int getInt(long offset)
         {
-            return backingSegment.get(ValueLayout.JAVA_INT_UNALIGNED, absoluteOffset(offset, Integer.BYTES));
+            checkBounds(offset, Integer.BYTES);
+            return window.get(ValueLayout.JAVA_INT_UNALIGNED, offset);
         }
 
         /**
-         * Copy {@code size} bytes at logical {@code offset} into {@code dst} at {@code dstOffset},
-         * reading straight off the backing segment with no slice allocation.  Used on the hot
-         * sort-compare path to pull a column's value bytes into reusable on-heap scratch.
+         * Read a native, unaligned 8-byte long at {@code offset}.  Used by the off-heap sort index for
+         * the inlined key prefix.
+         */
+        public long getLong(long offset)
+        {
+            checkBounds(offset, Long.BYTES);
+            return window.get(ValueLayout.JAVA_LONG_UNALIGNED, offset);
+        }
+
+        /**
+         * Write a native, unaligned 4-byte int at {@code offset}.  Used by the off-heap sort index for
+         * the row pointer.
+         */
+        public void setInt(long offset, int value)
+        {
+            checkBounds(offset, Integer.BYTES);
+            markIndex(offset);
+            window.set(ValueLayout.JAVA_INT_UNALIGNED, offset, value);
+        }
+
+        /**
+         * Write a native, unaligned 8-byte long at {@code offset}.  Used by the off-heap sort index for
+         * the inlined key prefix.
+         */
+        public void setLong(long offset, long value)
+        {
+            checkBounds(offset, Long.BYTES);
+            markIndex(offset);
+            window.set(ValueLayout.JAVA_LONG_UNALIGNED, offset, value);
+        }
+
+        /**
+         * Copy {@code size} bytes at {@code offset} into {@code dst} at {@code dstOffset}.  Read-only, so
+         * it does not mark the range touched.
          */
         public void copyTo(long offset, int size, byte[] dst, int dstOffset)
         {
-            MemorySegment.copy(backingSegment, ValueLayout.JAVA_BYTE, absoluteOffset(offset, size), dst, dstOffset, size);
+            checkBounds(offset, size);
+            MemorySegment.copy(window, ValueLayout.JAVA_BYTE, offset, dst, dstOffset, size);
         }
 
-        /**
-         * Map a logical {@code [offset, offset + size)} range to an absolute offset in the backing
-         * segment, validating lease bounds and the single-block (straddle-free) invariant.  Shared by
-         * {@link #slice}, {@link #getInt} and {@link #copyTo}.
-         */
-        private long absoluteOffset(long offset, long size)
+        private void checkBounds(long offset, long size)
         {
             if (released)
-                throw new IllegalStateException("Lease already released");
-
+                throw new IllegalStateException("Scratch space already released");
             if (offset < 0 || size < 0 || offset + size > capacityBytes)
                 throw new IllegalArgumentException(
-                    String.format("Slice [%d, %d) exceeds lease capacity %d", offset, offset + size, capacityBytes));
-
-            int logicalBlock = (int) (offset >>> SHIFT);
-            long offsetInBlock = offset & MASK;
-            if (offsetInBlock + size > BLOCK_SIZE)
-                throw new IllegalArgumentException(
-                    String.format("Slice [%d, %d) straddles a block boundary (block size %d)",
-                                  offset, offset + size, BLOCK_SIZE));
-
-            return (long) blockIndices[logicalBlock] * BLOCK_SIZE + offsetInBlock;
+                    String.format("Slice [%d, %d) exceeds window capacity %d", offset, offset + size, capacityBytes));
         }
 
         /**
-         * Release the blocks back to the pool.  Zeroes each block first so no residual data can leak
-         * to the next tenant.  MUST be called on every path (success and exception).
+         * Record a payload write so release zeroes it.  Payload grows up from 0, so a write extends the
+         * payload high-water to its end.  The writer knows this is payload (it comes through slice), so
+         * direction is explicit, never inferred from a midpoint.
+         */
+        private void markPayload(long offset, long size)
+        {
+            long end = offset + size;
+            if (end > payloadHighWater)
+                payloadHighWater = end;
+            recharge();
+        }
+
+        /**
+         * Record a sort-index write so release zeroes it.  The index grows down from the top, so a write
+         * lowers the index low-water to its start.  The writer knows this is index (it comes through
+         * setInt/setLong), so direction is explicit, never inferred from a midpoint.
+         */
+        private void markIndex(long offset)
+        {
+            if (offset < indexLowWater)
+                indexLowWater = offset;
+            recharge();
+        }
+
+        /**
+         * Recompute this window's coarse committed charge from its two touched extents (payload up from 0,
+         * sort index down from the top), rounded to whole pages, and report any INCREASE to the pool.
+         * Cheap: integer math, and it touches the shared counter only when the charge crosses a page
+         * boundary.
+         */
+        private void recharge()
+        {
+            long newCharge = roundUpToPage(payloadHighWater) + roundUpToPage(capacityBytes - indexLowWater);
+            if (newCharge > chargedBytes)
+            {
+                chargeCommitted(newCharge - chargedBytes);
+                chargedBytes = newCharge;
+            }
+        }
+
+        /**
+         * Release the window back to the pool.  Zeroes only the touched extents first, so no residual
+         * data can leak to the next tenant and untouched pages stay uncommitted.  MUST be called on every
+         * path (success and exception).
          *
-         * <p>The zeroing runs OFF the pool lock.  A block stays owned by this lease until the locked
-         * section below sets its free bit; {@link #acquireBlocks} only hands out set (free) bits, so
-         * no other lease can observe a block while this thread zeroes it.  Zeroing before the free bit
-         * is set preserves the invariant that a lease never reads a prior tenant's bytes, yet keeps
-         * the lock hold time down to the bit-set loop rather than a full-capacity memset.  This stops
-         * every release from serializing behind a wipe, which is the main throughput limit under
-         * concurrent-query contention.
+         * <p>The zeroing runs OFF the pool lock.  The window stays owned by this space until the locked
+         * section sets its free bit; {@link #acquireWindow} only hands out free bits, so no other space
+         * can observe the window while this thread zeroes it.  Zeroing before the free bit is set
+         * preserves the invariant that a space never reads a prior tenant's bytes.
+         *
+         * <p>Zeroing goes through the SHARED reservation ({@link #backingSegment}), not the confined
+         * {@link #window}.  Release can run on a thread other than the one that acquired (cancel,
+         * timeout), so it must not be gated on the confining thread; the shared reservation has no thread
+         * restriction.  The confined scope is dropped, not closed: closing a confined arena must run on
+         * its owner thread, so we let the scope become unreachable and be reclaimed instead.
          */
         @Override
         public void close()
@@ -439,21 +894,26 @@ public final class ArenaScratchPool
             if (released)
                 return;
 
-            // Guard against a double close before any work; a lease is closed by its single owner.
+            // Guard against a double close before any work; a space is closed by its single owner.
             released = true;
 
-            // Zero every block while it is still privately owned (its free bit is clear), off the lock.
-            for (int block : blockIndices)
-                backingSegment.asSlice((long) block * BLOCK_SIZE, BLOCK_SIZE).fill((byte) 0);
+            // Zero the two touched extents while the window is still privately owned (its free bit is
+            // clear).  Only touched pages are zeroed, so the untouched middle gap stays uncommitted.
+            if (payloadHighWater > 0)
+                backingSegment.asSlice(windowOffset, payloadHighWater).fill((byte) 0);
+            if (indexLowWater < capacityBytes)
+                backingSegment.asSlice(windowOffset + indexLowWater, capacityBytes - indexLowWater).fill((byte) 0);
 
             lock.lock();
             try
             {
-                // Only now, after zeroing, publish the blocks as free.
-                for (int block : blockIndices)
-                    freeBlocks.set(block);
-                leasedBytes -= capacityBytes;
-                // Freed capacity may admit a waiter (or the reserved aged query).
+                // Only now, after zeroing, publish the window as free and return its committed charge.
+                freeWindows.set(slot);
+                freeSinceNanos[slot] = MonotonicClock.Global.preciseTime.now();
+                trimmed[slot] = false;
+                releaseCommitted(chargedBytes);
+                chargedBytes = 0;
+                // Freed RAM (and the freed window slot) may admit a waiter, oldest aged first.
                 capacityChanged.signalAll();
             }
             finally
@@ -461,20 +921,50 @@ public final class ArenaScratchPool
                 lock.unlock();
             }
         }
+
+        /**
+         * The number of bytes of this window RESIDENT in RAM, rounded to whole pages.  Test-only hook
+         * that proves lazy first-touch commit: a small query touches a few pages, so this stays far
+         * below {@link #capacity()} even though the whole window is reserved.  Returns {@code -1} if the
+         * platform rejects {@code mincore}.
+         */
+        long committedBytes()
+        {
+            long pageCount = (capacityBytes + PAGE_SIZE - 1) / PAGE_SIZE;
+            try (Arena scratch = Arena.ofConfined())
+            {
+                MemorySegment vec = scratch.allocate(pageCount);
+                MemorySegment base = MemorySegment.ofAddress(backingSegment.address() + windowOffset);
+                int rc = (int) MINCORE_HANDLE.invokeExact(base, capacityBytes, vec);
+                if (rc != 0)
+                    return -1;
+
+                long resident = 0;
+                for (long i = 0; i < pageCount; i++)
+                {
+                    // Bit 0 of each vector byte is set when the page is resident.
+                    if ((vec.get(ValueLayout.JAVA_BYTE, i) & 0x1) != 0)
+                        resident++;
+                }
+                return resident * PAGE_SIZE;
+            }
+            catch (Throwable t)
+            {
+                throw new IllegalStateException("mincore downcall failed", t);
+            }
+        }
     }
 
     /**
-     * A pending lease request that has failed admission at least once.  Its first-failure time
-     * anchors the aging clock.
+     * A pending window request that has failed admission at least once.  Its first-failure time anchors
+     * the aging clock.
      */
     private static final class Waiter
     {
-        final int runBlocks;
         final long firstFailureNanos;
 
-        Waiter(int runBlocks, long firstFailureNanos)
+        Waiter(long firstFailureNanos)
         {
-            this.runBlocks = runBlocks;
             this.firstFailureNanos = firstFailureNanos;
         }
     }
@@ -487,8 +977,15 @@ public final class ArenaScratchPool
         lock.lock();
         try
         {
-            return new PoolStats(totalBytes, leasedBytes, totalBytes - leasedBytes,
-                                 leasedBytesHighWater, waiters.size(), overloadRejections);
+            long committed = committedBytes.get();
+            // Admission budgets against COMMITTED bytes, not window count.  totalBytes/leasedBytes/
+            // freeBytes report the committed-scratch ceiling and its use, so existing callers that
+            // read those fields see the RAM budget.  When the pool is idle, leasedBytes is 0 and
+            // freeBytes equals totalBytes.
+            return new PoolStats(committedCeiling, committed, committedCeiling - committed,
+                                 committedHighWater.get(), waiters.size(), overloadRejections,
+                                 windowBytes, windowCount, freeWindows.cardinality(),
+                                 committed, committedCeiling);
         }
         finally
         {
@@ -504,9 +1001,15 @@ public final class ArenaScratchPool
         public final long leasedBytesHighWater;
         public final int waiterCount;
         public final long overloadRejections;
+        public final long windowBytes;
+        public final int windowCount;
+        public final int freeWindows;
+        public final long committedBytes;
+        public final long committedCeiling;
 
         PoolStats(long totalBytes, long leasedBytes, long freeBytes, long leasedBytesHighWater,
-                  int waiterCount, long overloadRejections)
+                  int waiterCount, long overloadRejections, long windowBytes, int windowCount, int freeWindows,
+                  long committedBytes, long committedCeiling)
         {
             this.totalBytes = totalBytes;
             this.leasedBytes = leasedBytes;
@@ -514,6 +1017,11 @@ public final class ArenaScratchPool
             this.leasedBytesHighWater = leasedBytesHighWater;
             this.waiterCount = waiterCount;
             this.overloadRejections = overloadRejections;
+            this.windowBytes = windowBytes;
+            this.windowCount = windowCount;
+            this.freeWindows = freeWindows;
+            this.committedBytes = committedBytes;
+            this.committedCeiling = committedCeiling;
         }
     }
 }

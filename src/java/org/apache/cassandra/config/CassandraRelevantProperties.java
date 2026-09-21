@@ -110,15 +110,49 @@ public enum CassandraRelevantProperties
     /** Enable arena-based aggregation for ORDER BY/DISTINCT on arbitrary columns (ON by default) */
     CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED("cassandra.cql.arena_aggregation.enabled", "true"),
     /**
-     * Maximum bytes for the arena aggregation pool - total global bound.  When unset, the pool
-     * computes a grounded default of min(maxMemory()/10, 256 MiB) floored at 64 MiB
-     * (see ArenaScratchPool.groundedMaxBytes).  An explicit value here overrides that verbatim.
+     * Idle-window trim interval, in seconds, for the arena aggregation pool.  A free window untouched
+     * for longer than this is DECOMMITTED (madvise, not unmap): its committed pages return to the OS
+     * while the reservation stays, so a later acquire refaults the pages.  Steady-state traffic keeps
+     * windows warm and never trims.  Default 60 s.  Zero disables trimming.
+     */
+    CASSANDRA_CQL_ARENA_AGGREGATION_IDLE_TRIM_SECONDS("cassandra.cql.arena_aggregation.idle_trim_seconds", "60"),
+    /**
+     * The committed-scratch ceiling for arena aggregation, in bytes - the node RAM budget.  Admission
+     * gates on COMMITTED bytes against this ceiling, not on a count of windows: many small queries run
+     * concurrently until their committed pages approach it.  When unset, the pool computes a grounded
+     * default of min(maxMemory()/10, 256 MiB) floored at 64 MiB (see ArenaScratchPool.groundedMaxBytes).
+     * An explicit value here overrides that verbatim.
      */
     CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES("cassandra.cql.arena_aggregation.max_bytes", "268435456"),
+    /**
+     * The address-space cap on concurrent windows for the arena aggregation pool.  Each window is a
+     * lazily-committed reservation of {@code window_bytes}; the pool reserves {@code max_concurrent_windows}
+     * of them at startup with MAP_NORESERVE, so the reservation costs virtual address space, not RAM.
+     * This is a backstop, NOT the concurrency divisor: RAM is bounded by {@code max_bytes} (committed
+     * ceiling).  Set well above {@code max_bytes / window_bytes} so small queries stay RAM-bound, not
+     * slot-bound; it should rarely bind.  Read ONCE at pool construction.  Default 256.
+     */
+    CASSANDRA_CQL_ARENA_AGGREGATION_MAX_CONCURRENT_WINDOWS("cassandra.cql.arena_aggregation.max_concurrent_windows", "256"),
     /** Maximum bytes per query for arena aggregation (default 64MB) */
     CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES("cassandra.cql.arena_aggregation.max_query_bytes", "67108864"),
     /** Maximum rows for arena aggregation (default 1000000) */
     CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS("cassandra.cql.arena_aggregation.max_rows", "1000000"),
+    /**
+     * Inlined normalized-key prefix width, in bytes, for the arena sort index.  The comparator packs
+     * the first bytes of each row's ByteComparable sort key into a single unsigned long and compares
+     * that before it falls back to the full key.  Default 8 (Graefe's proven sweet spot); clamped to
+     * the 1..8 range a long can hold.
+     */
+    CASSANDRA_CQL_ARENA_AGGREGATION_SORT_PREFIX_BYTES("cassandra.cql.arena_aggregation.sort_prefix_bytes", "8"),
+    /**
+     * Physical window size, in bytes, for the arena aggregation pool.  Every acquire draws exactly one
+     * window of this size from a recycled free list, committed lazily on first touch.  It bounds the
+     * largest single resident operation and the per-window address reservation; it is NOT the concurrency
+     * divisor (admission gates on committed bytes against {@code max_bytes}).  Clamped to {@code max_bytes}
+     * so one window always fits the ceiling.  Read ONCE at pool construction.  Default 64 MiB (matches the
+     * per-query cap default).
+     */
+    CASSANDRA_CQL_ARENA_AGGREGATION_WINDOW_BYTES("cassandra.cql.arena_aggregation.window_bytes", "67108864"),
     /**
      * The cassandra-foreground option will tell CassandraDaemon whether
      * to close stdout/stderr, but it's up to us not to background.

@@ -18,8 +18,9 @@
 package org.apache.cassandra.cql3.selection.arena;
 
 import java.lang.foreign.MemorySegment;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -30,34 +31,51 @@ import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.utils.MonotonicClock;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 /**
- * Burn test for the ArenaScratchPool admission gate and anti-starvation aging.
+ * Admission-gate test for the ArenaScratchPool committed-bytes model.
  *
- * <p>These tests exercise the pool directly, not the SQL path, so they can drive contention and
- * deadlines precisely.  They prove two behaviours the design requires:
+ * <p>Admission gates on COMMITTED bytes against the node committed-scratch ceiling, NOT on a count of
+ * windows.  A window is a cheap address-space reservation, committed lazily as the query fills it, so
+ * the pool hands out far more concurrent windows than {@code ceiling / window_bytes}.  Concurrency is
+ * bounded by RAM, not by slots.  These tests prove:
  * <ul>
- *   <li>A caller that cannot be admitted by its deadline is rejected with {@link OverloadedException}.</li>
- *   <li>Once a large waiter ages past the threshold, the pool reserves freed capacity for it and
- *       blocks new small admissions until it runs.</li>
+ *   <li>Many small queries, each far smaller than {@code window_bytes}, all admit concurrently even
+ *       though there are only {@code ceiling / window_bytes} full-size windows.  Concurrency is
+ *       RAM-bound, not slot-bound.</li>
+ *   <li>Admission blocks, then rejects with {@link OverloadedException}, when a new query's admission
+ *       would run with committed bytes already at the ceiling.  Releasing a holder frees RAM and admits
+ *       the next.</li>
+ *   <li>A released window is zeroed before reuse, so no query ever reads a prior tenant's bytes.</li>
  * </ul>
+ *
+ * <p>Config: {@code window_bytes} = 4 MiB, ceiling ({@code max_bytes}) = 16 MiB, and a high
+ * {@code max_concurrent_windows} = 256.  So only four full-size windows fill the ceiling, but 256
+ * windows are reserved.  The wide gap between 256 slots and four ceiling-fulls is what proves
+ * concurrency is RAM-bound: far more than four small queries run at once.
  */
 public class ArenaScratchPoolBackpressureTest
 {
-    private static final long BLOCK = 256 * 1024; // must match ArenaScratchPool.BLOCK_SIZE
+    private static final long MIB = 1024 * 1024;
+    private static final long WINDOW = 4 * MIB;       // window_bytes: largest single resident op
+    private static final long CEILING = 16 * MIB;     // committed-scratch ceiling (max_bytes)
+    private static final int CONCURRENT = 200;         // small queries admitted at once
+    private static final long SMALL_FILL = 64 * 1024;  // per small query; 64 KiB rounds to a whole page
 
     @BeforeClass
     public static void setUpClass()
     {
         // Load config so DatabaseDescriptor.getReadRpcTimeout and the aging-threshold accessor work.
         DatabaseDescriptor.daemonInitialization();
-        // Keep the pool small and cheap when this class runs in isolation.  If another test already
-        // initialized the singleton, this is a no-op and the tests size themselves off the real pool.
-        CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES.setLong(16 * BLOCK);
+        // A large window, a small ceiling, and MANY reservable windows.  Four 4 MiB windows fill the
+        // 16 MiB ceiling, but 256 windows are reserved, so the concurrency test can hold ~200 small
+        // queries at once against the same ceiling.  If another test already initialized the singleton,
+        // these are a no-op and the tests size themselves off the real pool.
+        CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_WINDOW_BYTES.setLong(WINDOW);
+        CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES.setLong(CEILING);
+        CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_CONCURRENT_WINDOWS.setInt(256);
     }
 
     private static long deadlineIn(long millis)
@@ -65,175 +83,174 @@ public class ArenaScratchPoolBackpressureTest
         return MonotonicClock.Global.preciseTime.now() + TimeUnit.MILLISECONDS.toNanos(millis);
     }
 
-    /** Block until the pool has at least the expected number of waiters, or the budget runs out. */
-    private static void awaitWaiters(ArenaScratchPool pool, int expected, long budgetMillis) throws InterruptedException
+    /**
+     * Concurrency is RAM-bound, not slot-bound.  200 small queries, each committing only 64 KiB, all
+     * admit at once even though only four full-size windows fit the ceiling.  If admission gated on
+     * {@code ceiling / window_bytes} full-size slots, the fifth acquire would block; it must not.  This
+     * is the property whose absence was the defect: many small queries share the committed ceiling.
+     */
+    @Test
+    public void manySmallQueriesAdmitConcurrently() throws Exception
     {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis);
-        while (pool.getStats().waiterCount < expected)
+        ArenaScratchPool pool = ArenaScratchPool.getInstance();
+        long ceiling = pool.getStats().committedCeiling;
+        long windowBytes = pool.getStats().windowBytes;
+        int windows = pool.getStats().windowCount;
+
+        int fullSizeSlots = (int) (ceiling / windowBytes);
+        assertTrue("test needs far more small queries than full-size slots",
+                   CONCURRENT > fullSizeSlots * 10);
+        assertTrue("pool must reserve enough windows for this test", windows >= CONCURRENT);
+        assertTrue("the small fills must total below the ceiling",
+                   (long) CONCURRENT * SMALL_FILL < ceiling);
+        assertEquals("pool must start idle", 0, pool.getStats().committedBytes);
+
+        List<ArenaScratchPool.QueryScratch> held = new ArrayList<>();
+        try
         {
-            if (System.nanoTime() > deadline)
-                fail("Timed out waiting for " + expected + " waiter(s); saw " + pool.getStats().waiterCount);
-            Thread.sleep(2);
+            for (int i = 0; i < CONCURRENT; i++)
+            {
+                // A tight deadline: if admission were slot-bound at ceiling/window_bytes, the fifth
+                // acquire would block here and time out, failing the test.  RAM-bound admission returns
+                // at once because committed bytes stay well below the ceiling.
+                ArenaScratchPool.QueryScratch scratch = pool.acquire(SMALL_FILL, deadlineIn(5_000));
+                held.add(scratch);
+                // Touch 64 KiB so the query actually commits something against the ceiling.
+                scratch.space().slice(0, SMALL_FILL).fill((byte) 0x5A);
+            }
+
+            // All 200 committed together, far below the ceiling: proof it is the RAM total, not the slot
+            // count (only 4 full-size windows fit the ceiling), that governs concurrency.
+            long expectedCommitted = (long) CONCURRENT * SMALL_FILL; // 64 KiB rounds to a whole page
+            assertEquals("committed bytes must equal the sum of the small fills",
+                         expectedCommitted, pool.getStats().committedBytes);
+            assertTrue("committed bytes must stay below the ceiling",
+                       pool.getStats().committedBytes < ceiling);
+            assertEquals("no query may be rejected while RAM has headroom",
+                         0, pool.getStats().waiterCount);
         }
+        finally
+        {
+            for (ArenaScratchPool.QueryScratch scratch : held)
+                scratch.close();
+        }
+
+        assertEquals("committed bytes must return to zero", 0, pool.getStats().committedBytes);
     }
 
     /**
-     * A caller that cannot get its run before the deadline is rejected with OverloadedException, and
-     * the rejection is counted.  Releasing the holder restores the pool to full.
+     * Admission blocks and then rejects when committed bytes reach the ceiling.  Four 1 MiB queries
+     * fill the 4 MiB ceiling; the fifth waits for its deadline and is rejected with
+     * {@link OverloadedException}.  Releasing one holder frees RAM and admits a new query.
      */
     @Test
-    public void overloadFiresAtDeadline() throws Exception
+    public void admissionBlocksWhenCommittedReachesCeiling() throws Exception
     {
         ArenaScratchPool pool = ArenaScratchPool.getInstance();
-        long total = pool.getStats().totalBytes;
-        int blocks = (int) (total / BLOCK);
-        assertTrue("pool must hold at least 2 blocks for this test", blocks >= 2);
+        long ceiling = pool.getStats().committedCeiling;
+        long windowBytes = pool.getStats().windowBytes;
 
-        // Occupy everything but one block, so a two-block request cannot fit.
-        long holderBytes = (long) (blocks - 1) * BLOCK;
+        int fullSizeSlots = (int) (ceiling / windowBytes);
+        assertTrue("test needs at least two full-size windows", fullSizeSlots >= 2);
+        assertEquals("pool must start idle", 0, pool.getStats().committedBytes);
+
         long rejectionsBefore = pool.getStats().overloadRejections;
 
-        try (ArenaScratchPool.Lease holder = pool.lease(holderBytes, deadlineIn(60_000)))
+        List<ArenaScratchPool.QueryScratch> held = new ArrayList<>();
+        try
         {
-            assertEquals(BLOCK, pool.getStats().freeBytes);
+            // Fill the ceiling: each query commits a whole window.
+            for (int i = 0; i < fullSizeSlots; i++)
+            {
+                ArenaScratchPool.QueryScratch scratch = pool.acquire(windowBytes, deadlineIn(60_000));
+                held.add(scratch);
+                scratch.space().slice(0, windowBytes).fill((byte) 0xAB);
+            }
 
+            assertEquals("committed bytes must reach the ceiling", ceiling, pool.getStats().committedBytes);
+
+            // No headroom: the next acquire must wait for its deadline, then be rejected.
             long start = System.nanoTime();
             try
             {
-                pool.lease(2 * BLOCK, deadlineIn(200));
-                fail("Expected OverloadedException when no run can free before the deadline");
+                pool.acquire(windowBytes, deadlineIn(200));
+                fail("Expected OverloadedException when committed bytes are at the ceiling");
             }
             catch (OverloadedException expected)
             {
                 long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-                // It must actually wait for the deadline, not fail instantly.
                 assertTrue("rejected too early: " + elapsedMillis + "ms", elapsedMillis >= 150);
             }
 
             assertEquals(rejectionsBefore + 1, pool.getStats().overloadRejections);
             assertEquals("waiter set must drain after rejection", 0, pool.getStats().waiterCount);
-        }
 
-        assertEquals("pool must be fully free after the holder releases", total, pool.getStats().freeBytes);
-    }
-
-    /**
-     * A small query bypasses a large waiter before the aging threshold, but once the large waiter
-     * ages the pool reserves for it: new small queries are refused, and the large query runs as soon
-     * as capacity frees.
-     */
-    @Test
-    public void agingReservesForLargeQuery() throws Exception
-    {
-        ArenaScratchPool pool = ArenaScratchPool.getInstance();
-        long total = pool.getStats().totalBytes;
-        int blocks = (int) (total / BLOCK);
-        assertTrue("pool must hold at least 3 blocks for this test", blocks >= 3);
-
-        // A generous threshold keeps the "before aging" phase robust against scheduling jitter.
-        DatabaseDescriptor.setAggregationScratchAgingThreshold(1000);
-
-        // Occupy all but one block; the large query wants the whole pool and cannot fit yet.
-        long holderBytes = (long) (blocks - 1) * BLOCK;
-        ArenaScratchPool.Lease holder = pool.lease(holderBytes, deadlineIn(60_000));
-        assertEquals(BLOCK, pool.getStats().freeBytes);
-
-        AtomicReference<ArenaScratchPool.Lease> largeLease = new AtomicReference<>();
-        AtomicReference<Throwable> largeError = new AtomicReference<>();
-        Thread large = new Thread(() -> {
-            try
-            {
-                largeLease.set(pool.lease(total, deadlineIn(30_000)));
-            }
-            catch (Throwable t)
-            {
-                largeError.set(t);
-            }
-        }, "large-waiter");
-        large.start();
-
-        try
-        {
-            // The large query fails admission once and registers as a waiter.
-            awaitWaiters(pool, 1, 2_000);
-
-            // Phase 1: before the threshold, a small query bypasses the large waiter.
-            try (ArenaScratchPool.Lease small = pool.lease(BLOCK, deadlineIn(2_000)))
-            {
-                assertNotNull("small query must bypass the large waiter before aging", small);
-            }
-
-            // Let the large waiter age past the 1000ms threshold.
-            Thread.sleep(1_200);
-
-            // Phase 2: past the threshold, the reservation refuses a new small query even though a
-            // block is free.
-            try
-            {
-                pool.lease(BLOCK, deadlineIn(300));
-                fail("Expected OverloadedException: reservation must refuse a small query after aging");
-            }
-            catch (OverloadedException expected)
-            {
-                // Correct: the aged large waiter has reserved freed capacity.
-            }
-
-            // The large query has not been admitted yet; it is still the sole waiter.
-            assertNull(largeError.get());
-            assertNull(largeLease.get());
-
-            // Release the holder; the reserved large query must now acquire the whole pool.
-            holder.close();
-            large.join(TimeUnit.SECONDS.toMillis(10));
-
-            assertNull("large query must not error", largeError.get());
-            assertNotNull("large query must acquire once capacity frees", largeLease.get());
-            assertEquals(total, largeLease.get().capacity());
+            // Release one holder: RAM frees, and a new query admits.
+            held.remove(0).close();
+            assertEquals("committed bytes must drop by one window",
+                         ceiling - windowBytes, pool.getStats().committedBytes);
+            ArenaScratchPool.QueryScratch admitted = pool.acquire(windowBytes, deadlineIn(2_000));
+            held.add(admitted);
         }
         finally
         {
-            large.join(TimeUnit.SECONDS.toMillis(10));
-            if (largeLease.get() != null)
-                largeLease.get().close();
-            // holder is closed on the success path; close again is a no-op guard for failure paths.
-            holder.close();
-            DatabaseDescriptor.setAggregationScratchAgingThreshold(500);
+            for (ArenaScratchPool.QueryScratch scratch : held)
+                scratch.close();
         }
 
-        assertEquals("pool must be fully free at the end", total, pool.getStats().freeBytes);
-        assertEquals(0, pool.getStats().waiterCount);
+        assertEquals("committed bytes must return to zero", 0, pool.getStats().committedBytes);
     }
 
     /**
-     * Security invariant: a lease never reads a prior tenant's bytes.  Release zeroes each block off
-     * the pool lock, but only before its free bit is published, so reuse always sees zeros.  Fill the
-     * whole pool with a non-zero pattern, release it, re-lease the same blocks, and assert every byte
-     * reads back zero.
+     * Security invariant: a window never reads a prior tenant's bytes.  Release zeroes the touched
+     * extents off the pool lock, but only before the window's free bit is published, so reuse always
+     * sees zeros.  Lease as many full-size windows as the ceiling allows, fill each with a non-zero
+     * pattern, release them, re-lease the same windows, and assert every byte reads back zero.
      */
     @Test
-    public void releaseZeroesBlocksBeforeReuse() throws Exception
+    public void releaseZeroesWindowsBeforeReuse() throws Exception
     {
         ArenaScratchPool pool = ArenaScratchPool.getInstance();
-        long total = pool.getStats().totalBytes;
+        long ceiling = pool.getStats().committedCeiling;
+        long windowBytes = pool.getStats().windowBytes;
 
-        // Lease the whole pool and write a non-zero pattern across every block.
-        try (ArenaScratchPool.Lease first = pool.lease(total, deadlineIn(60_000)))
-        {
-            long blockSize = first.blockSize();
-            for (long off = 0; off < total; off += blockSize)
-                first.slice(off, blockSize).fill((byte) 0xAB);
-        } // close() must zero every block before returning it to the pool
+        // Only as many full-size windows as the ceiling holds; more would breach it and block.
+        int fit = (int) (ceiling / windowBytes);
+        assertTrue("test needs at least one full-size window", fit >= 1);
+        assertEquals("pool must start idle", 0, pool.getStats().committedBytes);
 
-        // Re-lease the whole pool; it reuses the same blocks.  Every block must read back all zeros.
-        try (ArenaScratchPool.Lease second = pool.lease(total, deadlineIn(60_000)))
+        // Lease each window and write a non-zero pattern across the whole of it.
+        List<ArenaScratchPool.QueryScratch> first = new ArrayList<>();
+        for (int i = 0; i < fit; i++)
         {
-            long blockSize = second.blockSize();
-            MemorySegment zeros = MemorySegment.ofArray(new byte[(int) blockSize]);
-            for (long off = 0; off < total; off += blockSize)
-                assertEquals("residual bytes in reused block at offset " + off,
-                             -1, second.slice(off, blockSize).mismatch(zeros));
+            ArenaScratchPool.QueryScratch scratch = pool.acquire(windowBytes, deadlineIn(60_000));
+            first.add(scratch);
+            long capacity = scratch.space().capacity();
+            scratch.space().slice(0, capacity).fill((byte) 0xAB);
+        }
+        for (ArenaScratchPool.QueryScratch scratch : first)
+            scratch.close(); // close() must zero the touched extents before returning the window
+
+        // Re-lease every window; each reuses a recycled window and must read back all zeros.
+        List<ArenaScratchPool.QueryScratch> second = new ArrayList<>();
+        try
+        {
+            for (int i = 0; i < fit; i++)
+            {
+                ArenaScratchPool.QueryScratch scratch = pool.acquire(windowBytes, deadlineIn(60_000));
+                second.add(scratch);
+                long capacity = scratch.space().capacity();
+                MemorySegment zeros = MemorySegment.ofArray(new byte[(int) capacity]);
+                assertEquals("residual bytes in reused window " + i,
+                             -1, scratch.space().slice(0, capacity).mismatch(zeros));
+            }
+        }
+        finally
+        {
+            for (ArenaScratchPool.QueryScratch scratch : second)
+                scratch.close();
         }
 
-        assertEquals("pool must be fully free at the end", total, pool.getStats().freeBytes);
+        assertEquals("committed bytes must return to zero", 0, pool.getStats().committedBytes);
     }
 }

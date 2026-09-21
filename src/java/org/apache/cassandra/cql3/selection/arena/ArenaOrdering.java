@@ -47,16 +47,22 @@ public final class ArenaOrdering
     }
 
     /**
-     * Returns true if every ordering column can be stored and compared in the arena.
+     * Returns true if every ordering column can be stored and compared in the arena.  A sort key must
+     * be storable AND have an order-preserving byte-comparable encoding, because the arena sort
+     * compares keys as bytes, never through {@link AbstractType#compare}.  A column that lacks a
+     * byte-comparable encoding makes the whole ORDER BY decline the arena path; the sort never falls
+     * back to a typed compare.
      *
      * @param orderingColumns the ORDER BY columns
-     * @return true if all columns are encodable
+     * @return true if all columns are encodable and byte-comparable
      */
     public static boolean canEncode(Map<ColumnMetadata, Ordering> orderingColumns)
     {
         for (ColumnMetadata column : orderingColumns.keySet())
         {
             if (!ArenaEncoding.isEncodable(column.type))
+                return false;
+            if (!ArenaEncoding.supportsByteComparableSortKey(column.type))
                 return false;
         }
         return true;

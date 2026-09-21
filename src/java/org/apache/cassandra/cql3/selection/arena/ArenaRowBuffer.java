@@ -23,93 +23,133 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Off-heap row buffer over a lease's segmented (block-list) space.
+ * Off-heap row buffer over a scratch space's contiguous window memory.
  *
- * <p>The off-heap blocks hold PAYLOADS ONLY.  Each row is a self-describing record: for every
- * column a 4-byte length prefix followed by that many data bytes.  A length prefix of {@code -1}
- * marks a null column (no data bytes); {@code 0} marks a present but empty value.  A record carries
- * no directory metadata, so the record is fully described by its own bytes.
- *
- * <p>Rows are placed STRADDLE-FREE: if a record does not fit the tail of the current block, the
- * whole record bumps to the start of the next block.  This wastes the small block tail but keeps
- * every record, and therefore every column read, inside a single block.  A composite slice never
- * has to stitch bytes across two blocks.  A single record larger than one block cannot be placed;
- * that is a hard limit of straddle-free placement and is reported as a capacity breach.
- *
- * <p>The sort directory is ON-HEAP, not off-heap.  Three arrays, one entry per row, indexed by the
- * row's append position:
+ * <p>The window holds PAYLOADS and the SORT INDEX in one contiguous run, growing from opposite ends:
  * <ul>
- *   <li>{@code rowStart} the record's logical offset in the lease;</li>
- *   <li>{@code groupHashes} the row's group hash;</li>
- *   <li>{@code order} the sort permutation.  {@code order[p]} is the row index at sort position
- *       {@code p}.  Sorting swaps entries of {@code order} (O(1) integer swaps); it never moves the
- *       off-heap payload.</li>
+ *   <li>Payloads grow UP from offset 0.  Each row is a self-describing record: for every column a
+ *       4-byte length prefix followed by that many data bytes.  A length prefix of {@code -1} marks a
+ *       null column (no data bytes); {@code 0} marks a present but empty value.  A record carries no
+ *       directory metadata, so the record is fully described by its own bytes.</li>
+ *   <li>The sort index grows DOWN from the top of the window.  Each entry is 12 bytes: an 8-byte
+ *       packed key prefix followed by a 4-byte row pointer (the record's offset in the window).  Entry
+ *       for sort position {@code p} sits at {@code capacity - (p + 1) * 12}.  Sorting swaps 12-byte
+ *       entries in place (see {@link #swapIndex}); it never moves the payload.</li>
  * </ul>
- * The arrays grow by doubling, capped at {@code maxRows}, so a small result never allocates the
- * whole cap and no per-row reallocation occurs.
+ * The two ends meet in the middle; a row is rejected before they collide, so no read is ambiguous.
+ * The opposing bump needs no straddle handling because the window is one contiguous segment.
+ *
+ * <p>Rows are still placed STRADDLE-FREE within the payload region: if a record does not fit the tail
+ * of the current 256 KiB block, the whole record bumps to the start of the next block.  This keeps
+ * every record, and therefore every column read, inside one block and cache-friendly.  A single record
+ * larger than one block cannot be placed; that is a hard limit reported as a capacity breach.
+ *
+ * <p>The row POINTER width is 4 bytes, so one resident sort is capped at 4 GiB of payload by design;
+ * a larger operation spills.  The comparator (see {@link ArenaRowComparator}) owns the ENCODING of the
+ * packed prefix and the compare; this buffer owns the PHYSICAL entry (its 12-byte width and its
+ * placement in the window).  When no comparator is bound, the prefix slot stays zero and the index is
+ * pointer-only, which is enough for the buffer-direct tests that never sort.
+ *
+ * <p>The only remaining on-heap array is {@code groupHashes}, one {@code int} per row keyed by append
+ * order, grown by doubling up to {@code maxRows}.  It is not part of the sort index; a sort permutes
+ * the off-heap index, not this array.
  */
 final class ArenaRowBuffer
 {
     private static final int BYTES_PER_LENGTH_PREFIX = 4;
     private static final int NULL_LEN = -1; // length prefix that marks a null column
 
-    private final ArenaScratchPool.Lease lease;
+    // Off-heap sort-index entry: an 8-byte packed prefix then a 4-byte row pointer.  The prefix slot is
+    // always a full long (the comparator left-aligns a narrower prefix into it), so the entry width is
+    // fixed at 12 bytes and does not leak the prefix-width knob.
+    static final int PREFIX_BYTES = Long.BYTES;
+    static final int POINTER_BYTES = Integer.BYTES;
+    static final int INDEX_ENTRY_BYTES = PREFIX_BYTES + POINTER_BYTES;
+
+    private final ArenaScratchPool.ScratchSpace space;
+    private final SpillHandler spillHandler;
     private final int columnCount;
     private final int maxRows;
     private final long capacity;
+    private final long perQueryCapBytes;
     private final int blockSize;
 
-    // On-heap sort directory, grown by doubling up to maxRows.
-    private long[] rowStart;
+    // The comparator that encodes the packed prefix for each row, bound after construction.  Null in
+    // the buffer-direct tests that never sort; then the prefix slot stays zero.
+    private ArenaRowComparator index;
+
+    // On-heap group-hash array, keyed by append order, grown by doubling up to maxRows.
     private int[] groupHashes;
-    private int[] order;
 
     private long payloadUsed;
     private int rowCount;
 
-    ArenaRowBuffer(ArenaScratchPool.Lease lease, int columnCount, int maxRows)
+    ArenaRowBuffer(ArenaScratchPool.ScratchSpace space,
+                   SpillHandler spillHandler,
+                   int columnCount,
+                   int maxRows,
+                   long perQueryCapBytes)
     {
-        this.lease = lease;
+        this.space = space;
+        this.spillHandler = spillHandler;
         this.columnCount = columnCount;
         this.maxRows = maxRows;
-        this.capacity = lease.capacity();
-        this.blockSize = lease.blockSize();
+        this.capacity = space.capacity();
+        this.perQueryCapBytes = Math.min(perQueryCapBytes, capacity);
+        this.blockSize = space.blockSize();
 
         int initial = Math.min(maxRows, 16);
-        this.rowStart = new long[initial];
         this.groupHashes = new int[initial];
-        this.order = new int[initial];
 
         this.payloadUsed = 0;
         this.rowCount = 0;
     }
 
     /**
-     * Grow the on-heap directory arrays so they hold at least {@code needed} entries.  Doubles, but
-     * never past {@code maxRows}.  {@code appendRow} enforces {@code rowCount < maxRows}, so
-     * {@code needed} is always &lt;= maxRows and the new capacity always covers it.
+     * Bind the comparator that encodes the packed key prefix for each appended row.  Call once, before
+     * any {@link #appendRow}.  The query path binds it; the buffer-direct tests that never sort leave it
+     * unbound and the prefix slot stays zero.
      */
-    private void ensureDirectoryCapacity(int needed)
+    void bindIndex(ArenaRowComparator index)
     {
-        if (needed <= rowStart.length)
-            return;
-
-        int newCap = Math.min(maxRows, Math.max(needed, rowStart.length * 2));
-        rowStart = Arrays.copyOf(rowStart, newCap);
-        groupHashes = Arrays.copyOf(groupHashes, newCap);
-        order = Arrays.copyOf(order, newCap);
+        this.index = index;
     }
 
     /**
-     * Append a row to the buffer, placing its record straddle-free.
+     * Grow the on-heap group-hash array so it holds at least {@code needed} entries.  Doubles, but
+     * never past {@code maxRows}.  {@code appendRow} enforces {@code rowCount < maxRows}, so
+     * {@code needed} is always &lt;= maxRows and the new capacity always covers it.
+     */
+    private void ensureGroupHashCapacity(int needed)
+    {
+        if (needed <= groupHashes.length)
+            return;
+
+        int newCap = Math.min(maxRows, Math.max(needed, groupHashes.length * 2));
+        groupHashes = Arrays.copyOf(groupHashes, newCap);
+    }
+
+    /**
+     * The window offset of the 12-byte sort-index entry for sort position {@code position}.  Entries
+     * grow down from the top of the window.
+     */
+    private long entryOffset(int position)
+    {
+        return capacity - (long) (position + 1) * INDEX_ENTRY_BYTES;
+    }
+
+    /**
+     * Append a row to the buffer, placing its record straddle-free and writing its sort-index entry.
      */
     void appendRow(List<byte[]> rowBytes, boolean[] nullFlags, int groupHash) throws ArenaCapacityException
     {
         if (rowCount >= maxRows)
         {
-            throw new ArenaCapacityException(
+            // The buffer cannot hold more rows resident; route it through the spill seam.  The default
+            // handler throws, so behaviour is unchanged.
+            spillHandler.onOverflow(new ArenaCapacityException(
                 String.format("Arena row limit exceeded: %d rows (max %d, adjust cassandra.cql.arena_aggregation.max_rows)",
-                              rowCount + 1, maxRows));
+                              rowCount + 1, maxRows)));
         }
 
         // A record = per column (4-byte length prefix + data bytes); null columns carry no data.
@@ -123,13 +163,14 @@ final class ArenaRowBuffer
         }
 
         // Straddle-free placement needs every record to fit inside one block.  A record wider than a
-        // block cannot be placed; report it as a capacity breach rather than corrupt the layout.
+        // block cannot be placed; route it through the spill seam.  The default handler throws, so this
+        // is a capacity breach as before rather than a corrupt layout.
         if (recordSize > blockSize)
         {
-            throw new ArenaCapacityException(
+            spillHandler.onOverflow(new ArenaCapacityException(
                 String.format("Arena row too large: row %d needs %d bytes but a single row must fit one %d-byte block " +
-                              "(segmented arena buffer places rows straddle-free)",
-                              rowCount + 1, recordSize, blockSize));
+                              "(arena buffer places rows straddle-free)",
+                              rowCount + 1, recordSize, blockSize)));
         }
 
         // If the record would cross the current block tail, bump it to the start of the next block.
@@ -137,12 +178,25 @@ final class ArenaRowBuffer
         if (offsetInBlock + recordSize > blockSize)
             payloadUsed += (blockSize - offsetInBlock);
 
-        if (payloadUsed + recordSize > capacity)
+        // The per-query cap is the LOGICAL fill limit; hitting it names the tunable to raise.
+        if (payloadUsed + recordSize > perQueryCapBytes)
         {
-            throw new ArenaCapacityException(
-                String.format("Query arena limit exceeded: row %d needs %d bytes but only %d remain in the lease " +
+            spillHandler.onOverflow(new ArenaCapacityException(
+                String.format("Query arena limit exceeded: row %d needs %d bytes but only %d remain under the per-query cap " +
                               "(adjust cassandra.cql.arena_aggregation.max_query_bytes)",
-                              rowCount + 1, recordSize, capacity - payloadUsed));
+                              rowCount + 1, recordSize, perQueryCapBytes - payloadUsed)));
+        }
+
+        // The PHYSICAL limit is where the payload would meet the sort index growing down from the top.
+        // One more row adds one 12-byte index entry, so reserve (rowCount + 1) entries.
+        long indexBytes = (long) (rowCount + 1) * INDEX_ENTRY_BYTES;
+        if (payloadUsed + recordSize > capacity - indexBytes)
+        {
+            spillHandler.onOverflow(new ArenaCapacityException(
+                String.format("Arena window full: row %d needs %d bytes but the payload would meet the sort index " +
+                              "(%d index bytes in a %d-byte window; adjust cassandra.cql.arena_aggregation.window_bytes " +
+                              "or cassandra.cql.arena_aggregation.max_rows)",
+                              rowCount + 1, recordSize, indexBytes, capacity)));
         }
 
         long recordStart = payloadUsed;
@@ -154,33 +208,38 @@ final class ArenaRowBuffer
             boolean isNull = nullFlags[i] || colBytes == null;
             int len = isNull ? NULL_LEN : colBytes.length;
 
-            MemorySegment lenSeg = lease.slice(writePos, BYTES_PER_LENGTH_PREFIX);
+            MemorySegment lenSeg = space.slice(writePos, BYTES_PER_LENGTH_PREFIX);
             lenSeg.set(ValueLayout.JAVA_INT_UNALIGNED, 0, len);
             writePos += BYTES_PER_LENGTH_PREFIX;
 
             if (!isNull && len > 0)
             {
-                MemorySegment dataSeg = lease.slice(writePos, len);
+                MemorySegment dataSeg = space.slice(writePos, len);
                 MemorySegment.copy(colBytes, 0, dataSeg, ValueLayout.JAVA_BYTE, 0, len);
                 writePos += len;
             }
         }
 
-        ensureDirectoryCapacity(rowCount + 1);
-        rowStart[rowCount] = recordStart;
+        // Write the off-heap sort-index entry at the row's append position.  The pointer is the record
+        // offset; the prefix comes from the comparator when one is bound, else stays zero.
+        long entry = entryOffset(rowCount);
+        long prefix = index != null ? index.encodePrefix(recordStart) : 0L;
+        space.setLong(entry, prefix);
+        space.setInt(entry + PREFIX_BYTES, (int) recordStart);
+
+        ensureGroupHashCapacity(rowCount + 1);
         groupHashes[rowCount] = groupHash;
-        order[rowCount] = rowCount; // identity until the sort permutes it
         payloadUsed = recordStart + recordSize;
         rowCount++;
     }
 
     /**
-     * The logical offset of column {@code columnIndex}'s length prefix within row {@code row}.
-     * Walks the self-describing record from its start.
+     * The logical offset of column {@code columnIndex}'s length prefix within the record at
+     * {@code recordOffset}.  Walks the self-describing record from its start.
      */
-    long columnPrefixOffset(int row, int columnIndex)
+    long columnPrefixOffsetFromRecord(long recordOffset, int columnIndex)
     {
-        long pos = rowStart[row];
+        long pos = recordOffset;
         for (int i = 0; i < columnIndex; i++)
         {
             int len = readLen(pos);
@@ -191,19 +250,19 @@ final class ArenaRowBuffer
 
     private int readLen(long pos)
     {
-        return lease.getInt(pos);
+        return space.getInt(pos);
     }
 
     boolean isNull(int row, int columnIndex)
     {
-        return readLen(columnPrefixOffset(row, columnIndex)) < 0;
+        return readLen(columnPrefixOffsetFromRecord(pointerAt(row), columnIndex)) < 0;
     }
 
     /**
      * The value length of the column whose length prefix sits at {@code prefixOffset}, or {@code -1}
      * if that column is null.  Reads only the prefix, allocating nothing.  Hot sort-compare path:
-     * pair with {@link #columnPrefixOffset} and {@link #copyColumnData} to read a column in a single
-     * walk of the record without slicing.
+     * pair with {@link #columnPrefixOffsetFromRecord} and {@link #copyColumnData} to read a column in a
+     * single walk of the record without slicing.
      */
     int lengthAt(long prefixOffset)
     {
@@ -218,23 +277,26 @@ final class ArenaRowBuffer
     void copyColumnData(long prefixOffset, int len, byte[] dst)
     {
         if (len > 0)
-            lease.copyTo(prefixOffset + BYTES_PER_LENGTH_PREFIX, len, dst, 0);
+            space.copyTo(prefixOffset + BYTES_PER_LENGTH_PREFIX, len, dst, 0);
     }
 
     MemorySegment getColumnSlice(int row, int columnIndex)
     {
-        long prefix = columnPrefixOffset(row, columnIndex);
+        long prefix = columnPrefixOffsetFromRecord(pointerAt(row), columnIndex);
         int len = readLen(prefix);
         if (len < 0)
             return MemorySegment.NULL;
 
-        return lease.slice(prefix + BYTES_PER_LENGTH_PREFIX, len);
+        return space.slice(prefix + BYTES_PER_LENGTH_PREFIX, len);
     }
 
-    List<byte[]> extractRow(int row)
+    /**
+     * Extract the record at {@code recordOffset} into a list of column byte arrays.
+     */
+    List<byte[]> extractRowAt(long recordOffset)
     {
         byte[][] result = new byte[columnCount][];
-        long pos = rowStart[row];
+        long pos = recordOffset;
 
         for (int i = 0; i < columnCount; i++)
         {
@@ -252,7 +314,7 @@ final class ArenaRowBuffer
             else
             {
                 result[i] = new byte[len];
-                MemorySegment dataSeg = lease.slice(pos, len);
+                MemorySegment dataSeg = space.slice(pos, len);
                 MemorySegment.copy(dataSeg, ValueLayout.JAVA_BYTE, 0, result[i], 0, len);
                 pos += len;
             }
@@ -262,39 +324,68 @@ final class ArenaRowBuffer
         return Arrays.asList(result);
     }
 
+    /**
+     * Extract the row currently at sort position {@code position}.  Follows the off-heap pointer, so it
+     * reads the row the sort placed there.
+     */
+    List<byte[]> extractRow(int position)
+    {
+        return extractRowAt(pointerAt(position));
+    }
+
     int getRowCount()
     {
         return rowCount;
     }
 
     /**
-     * The row index at sort position {@code position}.  Before any sort this is the identity, so
-     * position and row index coincide.
+     * The packed key prefix stored in the sort-index entry at {@code position}.  Read on the hot
+     * compare path with one unaligned 8-byte load.
      */
-    int orderAt(int position)
+    long prefixAt(int position)
     {
-        return order[position];
+        return space.getLong(entryOffset(position));
     }
 
     /**
-     * Swap two sort positions.  This is an O(1) integer swap on the on-heap permutation; it never
-     * touches the off-heap payload.
+     * The row pointer (record offset) stored in the sort-index entry at {@code position}.  The stored
+     * pointer is a 4-byte value; read it unsigned so a window up to 4 GiB is addressable.
      */
-    void swapOrder(int positionA, int positionB)
+    long pointerAt(int position)
     {
-        int tmp = order[positionA];
-        order[positionA] = order[positionB];
-        order[positionB] = tmp;
+        return Integer.toUnsignedLong(space.getInt(entryOffset(position) + PREFIX_BYTES));
     }
 
     /**
-     * Place row index {@code rowIndex} at sort position {@code position} in the on-heap permutation.
-     * Used by the bounded top-K selection to evict the heap root when a smaller row arrives; it never
-     * touches the off-heap payload.
+     * Swap two sort-index entries.  This swaps the full 12-byte entry (prefix and pointer) in the
+     * off-heap window; the payload never moves.
      */
-    void setOrder(int position, int rowIndex)
+    void swapIndex(int positionA, int positionB)
     {
-        order[position] = rowIndex;
+        long a = entryOffset(positionA);
+        long b = entryOffset(positionB);
+
+        long prefixA = space.getLong(a);
+        int pointerA = space.getInt(a + PREFIX_BYTES);
+        long prefixB = space.getLong(b);
+        int pointerB = space.getInt(b + PREFIX_BYTES);
+
+        space.setLong(a, prefixB);
+        space.setInt(a + PREFIX_BYTES, pointerB);
+        space.setLong(b, prefixA);
+        space.setInt(b + PREFIX_BYTES, pointerA);
+    }
+
+    /**
+     * Copy the sort-index entry at {@code source} over the entry at {@code dest}.  Used by the bounded
+     * top-K selection to evict the heap root when a smaller row arrives; the payload never moves.
+     */
+    void copyIndex(int dest, int source)
+    {
+        long d = entryOffset(dest);
+        long s = entryOffset(source);
+        space.setLong(d, space.getLong(s));
+        space.setInt(d + PREFIX_BYTES, space.getInt(s + PREFIX_BYTES));
     }
 
     int getGroupHash(int row)
@@ -303,11 +394,12 @@ final class ArenaRowBuffer
     }
 
     /**
-     * The logical offset of a row's record within the lease.  Test-only, to assert straddle-free
-     * placement (a bumped row starts on a block boundary).
+     * The record offset of the row currently at sort position {@code position}.  Test-only, to assert
+     * straddle-free placement (a bumped row starts on a block boundary).  Before any sort, position and
+     * append order coincide, so this returns the append-order row's record offset.
      */
-    long rowLogicalOffset(int row)
+    long rowLogicalOffset(int position)
     {
-        return rowStart[row];
+        return pointerAt(position);
     }
 }

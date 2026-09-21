@@ -17,45 +17,63 @@
  */
 package org.apache.cassandra.cql3.selection.arena;
 
-import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.List;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.ByteArrayAccessor;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
+import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
 /**
- * Compares two rows by key columns using type-aware comparison.
- * Implements null-first ordering and handles REVERSED via argument swap.
+ * Compares two rows by key columns using their order-preserving {@link ByteComparable} encoding.
  *
- * <p>The arguments are ROW indices into {@link ArenaRowBuffer}, not sort positions.  The sort
- * dereferences the on-heap {@code order} permutation before calling compare, so this class reads
- * the key columns of the two rows directly off the backing segment.
+ * <p>This class owns the arena sort-index layout in ONE place.  Each row gets a normalized sort key:
+ * a single byte string whose plain unsigned byte comparison reproduces Cassandra's multi-column
+ * {@link AbstractType#compare} order exactly, including null-first ordering and per-column reversal.
+ * The key is built with {@link ByteSource#withTerminator}, the same multi-component machinery a
+ * clustering/composite key uses, so parity with the typed comparator holds by construction rather
+ * than by a hand-rolled encoding.  Reversal inverts the value bytes of a component (exactly as
+ * {@code ReversedType} does); null-first ordering comes free from the {@code NEXT_COMPONENT_NULL}
+ * marker sorting below {@code NEXT_COMPONENT}.
  *
- * <p>The introsort runs O(n log n) compares, so the compare path must not allocate.  Each row's
- * column bytes are copied straight off the backing segment into two reusable on-heap scratch
- * arrays (grown on demand, never per compare) and presented to {@link AbstractType#compare} as
- * heap {@link ByteBuffer}s of exactly the value length.  This keeps the per-column type semantics
- * unchanged while removing the per-compare off-heap wrapper allocation (the {@code DirectByteBuffer}
- * from {@code MemorySegment.asByteBuffer} and the {@code NativeMemorySegmentImpl} from slicing).
- * The scratch is reused unsynchronized because the sort is single-threaded: one introsort per
- * operator invocation, one comparator instance per operator.
+ * <p>The sort index inlines a fixed-width PREFIX of that key packed into a single unsigned
+ * {@code long}.  A compare first resolves the two prefixes with one 64-bit unsigned compare; only on
+ * a prefix tie does it fall back to the full key, compared unsigned byte-by-byte (never
+ * {@link AbstractType#compare}).  Default prefix width is 8 bytes (Graefe's sweet spot), tunable via
+ * {@code cassandra.cql.arena_aggregation.sort_prefix_bytes}.
+ *
+ * <p>The index entry is {@code prefix + row-pointer}, held OFF-HEAP in the query window and owned
+ * physically by {@link ArenaRowBuffer} (its 12-byte width and placement).  This class owns the VALUE
+ * of the packed prefix (the encoding) and the compare.  {@link #encodePrefix} builds the packed prefix
+ * for a record at append time; {@link #compare} reads the two prefixes the buffer stored and, only on
+ * a prefix tie, recomputes and compares the full normalized keys straight from the records.
+ *
+ * <p>The compare path does not cache keys: a prefix tie is rare with an 8-byte prefix, so the tie-break
+ * recomputes the two keys from their records rather than holding an on-heap cache.  This keeps the sort
+ * state fully off-heap; the comparator holds only the immutable key-column metadata.
  */
 final class ArenaRowComparator
 {
+    // The byte-comparable version the storage engine and BTI trie use.
+    private static final ByteComparable.Version VERSION = ByteComparable.Version.OSS50;
+
+    // A long holds at most 8 bytes, so a wider prefix cannot be packed; clamp to that.
+    private static final int MAX_PREFIX_BYTES = 8;
+
     private final ArenaRowBuffer buffer;
 
-    // Sort-key metadata held as primitive arrays (types stay objects) so the hot compare() loop
-    // indexes flat arrays instead of walking boxed Lists.  Converted once in the constructor; the
-    // field count/order semantics are identical to the incoming Lists.
+    // Sort-key metadata held as primitive arrays (types stay objects) so the hot loop indexes flat
+    // arrays instead of walking boxed Lists.  Converted once; count/order semantics are identical to
+    // the incoming Lists.
     private final int[] keyColumnIndices;
     private final AbstractType<?>[] keyColumnTypes;
     private final boolean[] keyColumnReversed;
 
-    // Reusable scratch for the two rows under comparison.  A ByteBuffer is wrapped over each array
-    // once and re-wrapped only when the array grows to hold a wider value.
-    private byte[] scratchA = new byte[64];
-    private byte[] scratchB = new byte[64];
-    private ByteBuffer bufA = ByteBuffer.wrap(scratchA);
-    private ByteBuffer bufB = ByteBuffer.wrap(scratchB);
+    // Inlined-prefix width, in bytes, clamped to [1, 8].  Owned here so the encoding lives in one place.
+    private final int prefixBytes;
 
     ArenaRowComparator(ArenaRowBuffer buffer,
                        List<Integer> keyColumnIndices,
@@ -64,7 +82,6 @@ final class ArenaRowComparator
     {
         this.buffer = buffer;
 
-        // De-box the sort-key metadata into primitive arrays once, preserving field count and order.
         int keyCount = keyColumnIndices.size();
         this.keyColumnIndices = new int[keyCount];
         this.keyColumnTypes = new AbstractType<?>[keyCount];
@@ -75,85 +92,118 @@ final class ArenaRowComparator
             this.keyColumnTypes[i] = keyColumnTypes.get(i);
             this.keyColumnReversed[i] = keyColumnReversed.get(i);
         }
+
+        int configured = CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_SORT_PREFIX_BYTES.getInt();
+        this.prefixBytes = Math.max(1, Math.min(MAX_PREFIX_BYTES, configured));
     }
 
     /**
-     * Compare two rows by their key columns.
+     * Compare the rows at two sort positions by their key columns.  Reads the packed prefix the buffer
+     * stored in each off-heap index entry and resolves it with one unsigned long compare; only a prefix
+     * tie recomputes and compares the full normalized keys from the records.
      *
-     * @param rowA first row index
-     * @param rowB second row index
-     * @return comparison result following standard Comparator contract
+     * @param positionA first sort position
+     * @param positionB second sort position
+     * @return comparison result following the standard Comparator contract
      */
-    int compare(int rowA, int rowB)
+    int compare(int positionA, int positionB)
     {
+        int cmp = Long.compareUnsigned(buffer.prefixAt(positionA), buffer.prefixAt(positionB));
+        if (cmp != 0)
+            return cmp;
+
+        // Prefix tie: recompute both whole keys from their records and compare unsigned.
+        // Arrays.compareUnsigned treats a shorter key that is a prefix of the other as smaller, which
+        // is the byte-comparable ordering.
+        byte[] keyA = encodeKeyAt(buffer.pointerAt(positionA));
+        byte[] keyB = encodeKeyAt(buffer.pointerAt(positionB));
+        return Arrays.compareUnsigned(keyA, keyB);
+    }
+
+    /**
+     * Encode the packed key prefix for the record at {@code recordOffset}.  Called by
+     * {@link ArenaRowBuffer#appendRow} to fill the off-heap index entry's prefix slot.
+     */
+    long encodePrefix(long recordOffset)
+    {
+        return packPrefix(encodeKeyAt(recordOffset));
+    }
+
+    /**
+     * Encode the whole sort key of the record at {@code recordOffset} into one order-preserving byte
+     * string.  Each key column becomes a component: null columns contribute a null source (the combiner
+     * emits {@code NEXT_COMPONENT_NULL}, which sorts first regardless of direction); a reversed column
+     * has its value bytes inverted, the same transform {@code ReversedType} applies.
+     * {@link ByteSource#withTerminator} joins the components prefix-free, so the concatenation compares
+     * like the multi-column typed comparator.
+     */
+    private byte[] encodeKeyAt(long recordOffset)
+    {
+        ByteSource[] components = new ByteSource[keyColumnIndices.length];
         for (int i = 0; i < keyColumnIndices.length; i++)
         {
-            int columnIndex = keyColumnIndices[i];
-            AbstractType<?> type = keyColumnTypes[i];
-            boolean reversed = keyColumnReversed[i];
+            long prefixOffset = buffer.columnPrefixOffsetFromRecord(recordOffset, keyColumnIndices[i]);
+            int len = buffer.lengthAt(prefixOffset);
 
-            // One walk per row reaches the column's length prefix; the length tells us null-ness and
-            // how many value bytes to copy, all without slicing the backing segment.
-            long prefixA = buffer.columnPrefixOffset(rowA, columnIndex);
-            long prefixB = buffer.columnPrefixOffset(rowB, columnIndex);
-            int lenA = buffer.lengthAt(prefixA);
-            int lenB = buffer.lengthAt(prefixB);
-
-            boolean aNull = lenA < 0;
-            boolean bNull = lenB < 0;
-
-            // Null-first: null < non-null
-            if (aNull && bNull)
+            if (len < 0)
+            {
+                components[i] = null; // null column -> null-first via NEXT_COMPONENT_NULL
                 continue;
-            if (aNull)
-                return -1;
-            if (bNull)
-                return 1;
+            }
 
-            // Both non-null: copy the value bytes into reusable scratch, present as heap ByteBuffers
-            // of exactly the value length, then compare with the unchanged per-column type semantics.
-            ByteBuffer aBuf = read(true, prefixA, lenA);
-            ByteBuffer bBuf = read(false, prefixB, lenB);
+            // Fresh per-column array: withTerminator reads the components lazily when the key is
+            // drained below, so each source must own its bytes for the lifetime of the drain.  This
+            // runs once per row at append (for the prefix) and again only on a rare prefix tie.
+            byte[] value = new byte[len];
+            buffer.copyColumnData(prefixOffset, len, value);
 
-            // Reverse by argument swap, not result negation
-            int cmp = reversed ? type.compare(bBuf, aBuf) : type.compare(aBuf, bBuf);
+            ByteSource source = keyColumnTypes[i].asComparableBytes(ByteArrayAccessor.instance, value, VERSION);
+            if (source == null)
+            {
+                // The type maps this value (e.g. an empty numeric) to no byte-comparable, i.e. treats
+                // it as null for ordering; combine it as a null component.
+                components[i] = null;
+                continue;
+            }
 
-            if (cmp != 0)
-                return cmp;
+            components[i] = keyColumnReversed[i] ? invert(source) : source;
         }
 
-        return 0;
+        ByteSource combined = ByteSource.withTerminator(ByteSource.TERMINATOR, components);
+        return ByteSourceInverse.readBytes(combined, 32);
     }
 
     /**
-     * Copy a column's {@code len} value bytes into the reusable scratch for slot A ({@code first} true)
-     * or slot B, and return a heap {@link ByteBuffer} positioned at 0 with limit {@code len}.  Grows
-     * the backing array (and re-wraps its ByteBuffer) only when a value is wider than the current
-     * scratch, so a steady-state compare allocates nothing.
+     * Invert every byte of a source (XOR 0xFF), the transform {@code ReversedType} uses to turn an
+     * ascending byte-comparable into a descending one while staying weakly prefix-free.
      */
-    private ByteBuffer read(boolean first, long prefixOffset, int len)
+    private static ByteSource invert(ByteSource source)
     {
-        byte[] scratch = first ? scratchA : scratchB;
-        if (len > scratch.length)
+        return () ->
         {
-            scratch = new byte[Math.max(len, scratch.length * 2)];
-            if (first)
-            {
-                scratchA = scratch;
-                bufA = ByteBuffer.wrap(scratch);
-            }
-            else
-            {
-                scratchB = scratch;
-                bufB = ByteBuffer.wrap(scratch);
-            }
+            int v = source.next();
+            return v == ByteSource.END_OF_STREAM ? v : v ^ 0xFF;
+        };
+    }
+
+    /**
+     * Pack the first {@code prefixBytes} of the key into an unsigned long, most-significant byte
+     * first, left-aligned and zero-padded.  Padding with 0x00 is safe because a prefix tie always
+     * falls back to the full key: two keys with equal packed prefixes are equal over those bytes, and
+     * any packed-prefix difference reflects a genuine unsigned difference within the prefix.
+     */
+    private long packPrefix(byte[] key)
+    {
+        long p = 0;
+        for (int i = 0; i < prefixBytes; i++)
+        {
+            p <<= 8;
+            if (i < key.length)
+                p |= (key[i] & 0xFFL);
         }
-
-        buffer.copyColumnData(prefixOffset, len, scratch);
-
-        ByteBuffer buf = first ? bufA : bufB;
-        buf.clear();      // position 0, limit = capacity
-        buf.limit(len);   // expose exactly the value bytes
-        return buf;
+        // Left-align when the prefix is narrower than a full long so unsigned-long order matches the
+        // unsigned byte order of the leading bytes.
+        p <<= 8 * (MAX_PREFIX_BYTES - prefixBytes);
+        return p;
     }
 }
