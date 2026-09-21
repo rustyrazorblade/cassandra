@@ -67,7 +67,11 @@ public final class ArenaAggregationOperator implements AutoCloseable
     {
         this.plan = plan;
         this.columnCount = columnCount;
-        this.maxRows = (int) DatabaseDescriptor.getCqlArenaAggregationMaxRows();
+        // A cap above Integer.MAX_VALUE can never be reached by an in-memory materialization, and it is
+        // used to size on-heap arrays.  Saturate to Integer.MAX_VALUE rather than narrow-cast, which
+        // would wrap to a negative value and break the row guard (negative array size / first-row reject).
+        long configuredMaxRows = DatabaseDescriptor.getCqlArenaAggregationMaxRows();
+        this.maxRows = configuredMaxRows > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) configuredMaxRows;
 
         long maxQueryBytes = DatabaseDescriptor.getCqlArenaAggregationMaxQueryBytes();
 

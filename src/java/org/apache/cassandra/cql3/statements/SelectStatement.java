@@ -700,8 +700,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         // The join materializes both sides at the coordinator, so cap the build side at a configurable
         // row limit.  A cap of 0 or less disables the check.  Read one extra row so an oversized build
         // side is caught after materialization.
-        int maxRows = (int) org.apache.cassandra.config.DatabaseDescriptor.getCqlJoinMaxRows();
-        int cap = maxRows > 0 ? maxRows + 1 : DataLimits.NO_LIMIT;
+        long maxRows = org.apache.cassandra.config.DatabaseDescriptor.getCqlJoinMaxRows();
+        // Read one extra row past the cap so an oversized build side is caught after materialization.  A
+        // cap at or above Integer.MAX_VALUE cannot be expressed as an int read limit, so leave the read
+        // uncapped; the long comparison below still governs and a result list can never exceed such a cap.
+        int cap = (maxRows > 0 && maxRows < Integer.MAX_VALUE) ? (int) (maxRows + 1) : DataLimits.NO_LIMIT;
 
         // The build side reads its own table, so derive its unmask from the caller's UNMASK permission on
         // the BUILD table, exactly as the probe does for its own table (execute() and executeInternal()).
@@ -1565,7 +1568,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
         // Both the probe result and the joined output live in coordinator memory, so cap each at the same
         // configurable row limit as the build side.  A cap of 0 or less disables the check.
-        int maxRows = (int) org.apache.cassandra.config.DatabaseDescriptor.getCqlJoinMaxRows();
+        long maxRows = org.apache.cassandra.config.DatabaseDescriptor.getCqlJoinMaxRows();
         if (maxRows > 0 && probeRows.rows.size() > maxRows)
             throw invalidRequest("JOIN probe side %s has more than %d rows (cassandra.cql.join.max_rows); " +
                                  "refine the query or raise the limit.", table, maxRows);

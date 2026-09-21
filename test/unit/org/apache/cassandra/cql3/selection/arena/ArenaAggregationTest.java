@@ -281,6 +281,29 @@ public class ArenaAggregationTest extends CQLTester
     }
 
     /**
+     * A max_rows greater than Integer.MAX_VALUE must saturate to Integer.MAX_VALUE, not wrap to a
+     * negative int.  A negative cap would size the group-hash array negatively (NegativeArraySizeException)
+     * or reject the very first row; instead a small ORDER BY must run normally.
+     */
+    @Test
+    public void testMaxRowsAboveIntMaxSaturates() throws Throwable
+    {
+        CASSANDRA_CQL_ARENA_AGGREGATION_ENABLED.setBoolean(true);
+        // 3_000_000_000 > Integer.MAX_VALUE (2_147_483_647); a narrowing (int) cast would wrap negative.
+        CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS.setString("3000000000");
+
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+
+        List<Object> values = Arrays.asList(5, 1, 9, 3, 7, 1, 8, 2);
+        insertValues(values);
+
+        List<Object> actual = orderByColumn("SELECT ck, v FROM %s WHERE pk = 1 ORDER BY v", 1);
+        List<Object> expected = referenceSort(Int32Type.instance, values, false);
+
+        assertThat(actual).isEqualTo(expected);
+    }
+
+    /**
      * Test I (byte cap): projected payload larger than the per-query lease breaches; the error names
      * max_query_bytes.  max_query_bytes rounds up to a whole 256 KiB block, so ~2 MB of text overflows
      * a 1-byte (one-block) lease while staying well under the default row cap.

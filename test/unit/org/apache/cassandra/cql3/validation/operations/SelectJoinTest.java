@@ -596,6 +596,59 @@ public class SelectJoinTest extends CQLTester
         }
     }
 
+    /**
+     * A cap greater than Integer.MAX_VALUE must not wrap to a negative int and silently disable the
+     * guard.  With such a cap set, a small join is not falsely rejected: it returns its rows normally.
+     */
+    @Test
+    public void testJoinCapAboveIntMaxDoesNotWrap() throws Throwable
+    {
+        // 3_000_000_000 > Integer.MAX_VALUE (2_147_483_647); a narrowing (int) cast would wrap negative.
+        CQL_JOIN_MAX_ROWS.setString("3000000000");
+        try
+        {
+            // Five build rows would trip a cap of 2 (see testBuildSideCapFires); with a huge cap the
+            // guard must not fire and the single matching row must come back.
+            String t1 = createTable("CREATE TABLE %s (id int PRIMARY KEY, val text)");
+            String t2 = createTable("CREATE TABLE %s (bid int PRIMARY KEY, label text)");
+            execute(qualify(t1, "INSERT INTO %s (id, val) VALUES (1, 'a')"));
+            for (int i = 0; i < 5; i++)
+                execute(qualify(t2, "INSERT INTO %s (bid, label) VALUES (" + i + ", 'x')"));
+
+            String q = "SELECT id, val FROM " + fqn(t1) + " JOIN " + fqn(t2) + " ON " + t1 + ".id = " + t2 + ".bid";
+            assertRowCount(execute(q), 1);
+        }
+        finally
+        {
+            CQL_JOIN_MAX_ROWS.reset();
+        }
+    }
+
+    /**
+     * A cap of 0 or less is the documented sentinel that disables the check.  Five build rows, which
+     * trip a positive cap of 2, must pass when the cap is 0.
+     */
+    @Test
+    public void testJoinCapZeroDisablesCheck() throws Throwable
+    {
+        CQL_JOIN_MAX_ROWS.setInt(0);
+        try
+        {
+            String t1 = createTable("CREATE TABLE %s (id int PRIMARY KEY, val text)");
+            String t2 = createTable("CREATE TABLE %s (bid int PRIMARY KEY, label text)");
+            execute(qualify(t1, "INSERT INTO %s (id, val) VALUES (1, 'a')"));
+            for (int i = 0; i < 5; i++)
+                execute(qualify(t2, "INSERT INTO %s (bid, label) VALUES (" + i + ", 'x')"));
+
+            String q = "SELECT id, val FROM " + fqn(t1) + " JOIN " + fqn(t2) + " ON " + t1 + ".id = " + t2 + ".bid";
+            assertRowCount(execute(q), 1);
+        }
+        finally
+        {
+            CQL_JOIN_MAX_ROWS.reset();
+        }
+    }
+
     // --- Extra correctness (T1-T4, T8, T9) ---------------------------------------------------------
 
     /**
