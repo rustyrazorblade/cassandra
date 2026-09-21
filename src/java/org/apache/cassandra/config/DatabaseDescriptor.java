@@ -2784,7 +2784,7 @@ public class DatabaseDescriptor
 
     /**
      * Committed-scratch ceiling for arena aggregation, in bytes.  Property overrides yaml; when neither is
-     * set, the supplied grounded default (heap-derived) is used verbatim, preserving the historic behavior.
+     * set, the supplied default (a flat 1 GiB RAM budget) is used verbatim.
      */
     public static long getCqlArenaAggregationMaxBytes(long groundedDefault)
     {

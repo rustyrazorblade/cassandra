@@ -119,11 +119,11 @@ public enum CassandraRelevantProperties
     /**
      * The committed-scratch ceiling for arena aggregation, in bytes - the node RAM budget.  Admission
      * gates on COMMITTED bytes against this ceiling, not on a count of windows: many small queries run
-     * concurrently until their committed pages approach it.  When unset, the pool computes a grounded
-     * default of min(maxMemory()/10, 256 MiB) floored at 64 MiB (see ArenaScratchPool.groundedMaxBytes).
-     * An explicit value here overrides that verbatim.
+     * concurrently until their committed pages approach it.  When unset, the pool uses a flat 1 GiB default
+     * (see ArenaScratchPool.DEFAULT_MAX_BYTES): a container-sound RAM budget that an operator raises on a
+     * large node.  An explicit value here overrides that verbatim.
      */
-    CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES("cassandra.cql.arena_aggregation.max_bytes", "268435456"),
+    CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES("cassandra.cql.arena_aggregation.max_bytes", "1073741824"),
     /**
      * The address-space cap on concurrent windows for the arena aggregation pool.  Each window is a
      * lazily-committed reservation of {@code window_bytes}; the pool reserves {@code max_concurrent_windows}

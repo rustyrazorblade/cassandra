@@ -1409,9 +1409,10 @@ request_timeout: 1800000ms
 # historic property defaults; uncomment to change one.
 #
 # Global committed-scratch ceiling for arena aggregation (ORDER BY / DISTINCT on arbitrary columns).
-# Left unset, the node auto-computes a heap-grounded default of min(heap/10, 256 MiB) floored at 64 MiB.
-# Set an explicit value to use it verbatim.  Must be > 0.
-# cql_arena_aggregation_max_bytes: 268435456
+# Left unset, the node uses a flat 1 GiB default: a container-sound RAM budget.  Raise it on a large
+# node.  It is a RAM budget and trades against the chunk cache, not the heap.  Set an explicit value to
+# use it verbatim.  Must be > 0.
+# cql_arena_aggregation_max_bytes: 1073741824
 # Per-query arena scratch cap, in bytes.  Must be > 0.
 # cql_arena_aggregation_max_query_bytes: 67108864
 # Maximum rows one query may materialize in the arena.  Must be > 0.

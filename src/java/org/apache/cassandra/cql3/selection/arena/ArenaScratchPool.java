@@ -262,11 +262,10 @@ public final class ArenaScratchPool
     private ArenaScratchPool()
     {
         this.arena = Arena.ofShared(); // Lifetime scope only; never closed.  We do NOT allocate from it.
-        // The committed-scratch ceiling defaults to a heap-fraction, grounded on
-        // native_transport_max_request_data_in_flight (maxMemory()/10).  An explicit
+        // The committed-scratch ceiling defaults to a flat 1 GiB (see DEFAULT_MAX_BYTES).  An explicit
         // cassandra.cql.arena_aggregation.max_bytes overrides it verbatim.  This is the RAM budget:
         // admission gates COMMITTED bytes against it, NOT a count of windows.
-        this.committedCeiling = DatabaseDescriptor.getCqlArenaAggregationMaxBytes(groundedMaxBytes());
+        this.committedCeiling = DatabaseDescriptor.getCqlArenaAggregationMaxBytes(DEFAULT_MAX_BYTES);
 
         // Window size: round the configured value to a whole BLOCK_SIZE and clamp to [BLOCK_SIZE, ceiling]
         // so one window always fits the ceiling and placement granularity stays clean.  window_bytes bounds
@@ -391,23 +390,12 @@ public final class ArenaScratchPool
         }
     }
 
-    // Ceiling and floor for the grounded byte-budget default.  The ceiling keeps permanently-reserved
-    // off-heap scratch bounded on a big-heap node; the floor keeps it usable on a small-heap node.
-    private static final long DEFAULT_MAX_BYTES_CEILING = 256L * 1024 * 1024;
-    private static final long DEFAULT_MAX_BYTES_FLOOR = 64L * 1024 * 1024;
-
-    /**
-     * The default byte budget when the operator does not set one explicitly.  Grounded on
-     * native_transport_max_request_data_in_flight (maxMemory()/10), then clamped to
-     * [64 MiB, 256 MiB].  The heap fraction is a scaling proxy: this scratch is off-heap, so the
-     * ceiling stops it from tracking a large heap without bound.
-     */
-    private static long groundedMaxBytes()
-    {
-        long tenthOfHeap = Runtime.getRuntime().maxMemory() / 10;
-        long capped = Math.min(tenthOfHeap, DEFAULT_MAX_BYTES_CEILING);
-        return Math.max(capped, DEFAULT_MAX_BYTES_FLOOR);
-    }
+    // The committed-scratch ceiling default when neither the property nor cassandra.yaml sets one.  A flat
+    // 1 GiB: the default runs mostly in containers, where 1 GiB is a sound budget, and an operator raises it
+    // on a large node.  It is a RAM budget, not a heap fraction.  This scratch is off-heap and trades against
+    // the chunk cache, so a heap proxy would be the wrong scale; the earlier maxMemory/10 clamped to 256 MiB
+    // was stale, and its 256 MiB cap pinned concurrency to 4 (256 MiB / a 64 MiB window).
+    private static final long DEFAULT_MAX_BYTES = 1024L * 1024 * 1024;
 
     /**
      * Acquire scratch for one query, waiting up to the given deadline for a free window.  Returns a
