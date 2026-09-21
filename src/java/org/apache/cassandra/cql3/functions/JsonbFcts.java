@@ -20,7 +20,7 @@ package org.apache.cassandra.cql3.functions;
 import java.nio.ByteBuffer;
 import java.util.List;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.FunctionContext;
 import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -422,7 +422,7 @@ public class JsonbFcts
      */
     public static final NativeScalarFunction jsonbExistsAny = new NativeScalarFunction("jsonb_exists_any", BooleanType.instance, JsonbType.instance, ListType.getInstance(UTF8Type.instance, false))
     {
-        private static final int MAX_KEY_LIST_LENGTH = CassandraRelevantProperties.CASSANDRA_JSONB_MAX_KEY_LIST_LENGTH.getInt();
+        private static final int MAX_KEY_LIST_LENGTH = DatabaseDescriptor.getJsonbMaxKeyListLength();
 
         @Override
         public ByteBuffer execute(Arguments arguments) throws InvalidRequestException
@@ -466,7 +466,7 @@ public class JsonbFcts
      */
     public static final NativeScalarFunction jsonbExistsAll = new NativeScalarFunction("jsonb_exists_all", BooleanType.instance, JsonbType.instance, ListType.getInstance(UTF8Type.instance, false))
     {
-        private static final int MAX_KEY_LIST_LENGTH = CassandraRelevantProperties.CASSANDRA_JSONB_MAX_KEY_LIST_LENGTH.getInt();
+        private static final int MAX_KEY_LIST_LENGTH = DatabaseDescriptor.getJsonbMaxKeyListLength();
 
         @Override
         public ByteBuffer execute(Arguments arguments) throws InvalidRequestException

@@ -261,7 +261,7 @@ public final class ArenaScratchPool
         // native_transport_max_request_data_in_flight (maxMemory()/10).  An explicit
         // cassandra.cql.arena_aggregation.max_bytes overrides it verbatim.  This is the RAM budget:
         // admission gates COMMITTED bytes against it, NOT a count of windows.
-        this.committedCeiling = CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES.getLong(groundedMaxBytes());
+        this.committedCeiling = DatabaseDescriptor.getCqlArenaAggregationMaxBytes(groundedMaxBytes());
 
         // Window size: round the configured value to a whole BLOCK_SIZE and clamp to [BLOCK_SIZE, ceiling]
         // so one window always fits the ceiling and placement granularity stays clean.  window_bytes bounds

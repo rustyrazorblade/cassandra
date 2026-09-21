@@ -1402,6 +1402,30 @@ truncate_request_timeout: 60000ms
 # Min unit: ms
 request_timeout: 1800000ms
 
+# CEP per-query guardrails.  These bound what a single query may consume in coordinator memory so a
+# pathological query fails fast instead of exhausting the node.  Each setting below also has a matching
+# cassandra.* system property that OVERRIDES the value here when it is explicitly set on the JVM, so an
+# operator or test can still tune it without a restart of the config.  The commented defaults match the
+# historic property defaults; uncomment to change one.
+#
+# Global committed-scratch ceiling for arena aggregation (ORDER BY / DISTINCT on arbitrary columns).
+# Left unset, the node auto-computes a heap-grounded default of min(heap/10, 256 MiB) floored at 64 MiB.
+# Set an explicit value to use it verbatim.  Must be > 0.
+# cql_arena_aggregation_max_bytes: 268435456
+# Per-query arena scratch cap, in bytes.  Must be > 0.
+# cql_arena_aggregation_max_query_bytes: 67108864
+# Maximum rows one query may materialize in the arena.  Must be > 0.
+# cql_arena_aggregation_max_rows: 1000000
+# Maximum rows for a CQL join, applied to the build side, the probe side, and the joined output.
+# A value of 0 or less disables the cap.
+# cql_join_max_rows: 1000000
+# Maximum input document size for JSONB operations, in bytes.  Must be > 0.
+# jsonb_max_input_bytes: 10485760
+# Maximum nesting depth for JSONB documents.  Must be > 0.
+# jsonb_max_nesting_depth: 1000
+# Maximum key-list length for jsonb_exists_any / jsonb_exists_all.  Must be > 0.
+# jsonb_max_key_list_length: 1000
+
 # Defensive settings for protecting Cassandra from true network partitions.
 # See (CASSANDRA-14358) for details.
 #

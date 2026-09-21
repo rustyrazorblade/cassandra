@@ -28,7 +28,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.cql3.selection.Selection;
@@ -67,9 +67,9 @@ public final class ArenaAggregationOperator implements AutoCloseable
     {
         this.plan = plan;
         this.columnCount = columnCount;
-        this.maxRows = CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS.getInt();
+        this.maxRows = (int) DatabaseDescriptor.getCqlArenaAggregationMaxRows();
 
-        long maxQueryBytes = CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.getLong();
+        long maxQueryBytes = DatabaseDescriptor.getCqlArenaAggregationMaxQueryBytes();
 
         ArenaScratchPool pool = ArenaScratchPool.getInstance();
         this.queryScratch = pool.acquire(maxQueryBytes, deadlineNanos);

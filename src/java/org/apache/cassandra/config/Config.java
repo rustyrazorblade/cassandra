@@ -160,6 +160,28 @@ public class Config
     // read_request_timeout (a query cannot age in after it has already timed out).
     public volatile DurationSpec.LongMillisecondsBound aggregation_scratch_aging_threshold = new DurationSpec.LongMillisecondsBound("500ms");
 
+    // CEP guardrails (G1): operator-facing per-query safety caps, promoted from CassandraRelevantProperties
+    // system properties to cassandra.yaml.  Each knob keeps its matching cassandra.* system property, which
+    // OVERRIDES the value here when it is explicitly set (see the accessors in DatabaseDescriptor).  The
+    // defaults below match the historic property defaults.  Validation on load rejects an out-of-range value.
+
+    // Global committed-scratch ceiling for arena aggregation, in bytes.  Null (unset) means the pool
+    // auto-computes a heap-grounded default of min(maxMemory/10, 256 MiB) floored at 64 MiB; an explicit
+    // value here is used verbatim.  A non-null value must be > 0.
+    public volatile Long cql_arena_aggregation_max_bytes = null;
+    // Per-query arena scratch cap, in bytes.  Must be > 0.
+    public volatile long cql_arena_aggregation_max_query_bytes = 67108864L;
+    // Maximum rows materialized in the arena for one query.  Must be > 0.
+    public volatile long cql_arena_aggregation_max_rows = 1000000L;
+    // Maximum rows for a CQL join (build, probe, and joined output).  A value of 0 or less disables the cap.
+    public volatile long cql_join_max_rows = 1000000L;
+    // Maximum input document size for JSONB operations, in bytes.  Must be > 0.
+    public volatile long jsonb_max_input_bytes = 10485760L;
+    // Maximum nesting depth for JSONB documents.  Must be > 0.
+    public volatile int jsonb_max_nesting_depth = 1000;
+    // Maximum key-list length for jsonb_exists_any / jsonb_exists_all.  Must be > 0.
+    public volatile int jsonb_max_key_list_length = 1000;
+
     @Replaces(oldName = "range_request_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
     public volatile DurationSpec.LongMillisecondsBound range_request_timeout = new DurationSpec.LongMillisecondsBound("10000ms");
 

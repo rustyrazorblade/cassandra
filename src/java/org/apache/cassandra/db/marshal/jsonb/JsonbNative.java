@@ -32,6 +32,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.serializers.MarshalException;
 
@@ -50,8 +51,8 @@ public class JsonbNative
     private static final int STATUS_NOT_FOUND = -3;
 
     // Input limits
-    private static final int MAX_INPUT_BYTES = CassandraRelevantProperties.CASSANDRA_JSONB_MAX_INPUT_BYTES.getInt();
-    private static final int MAX_NESTING_DEPTH = CassandraRelevantProperties.CASSANDRA_JSONB_MAX_NESTING_DEPTH.getInt();
+    private static final int MAX_INPUT_BYTES = (int) DatabaseDescriptor.getJsonbMaxInputBytes();
+    private static final int MAX_NESTING_DEPTH = DatabaseDescriptor.getJsonbMaxNestingDepth();
 
     // Lazy initialization holder
     private static class Holder

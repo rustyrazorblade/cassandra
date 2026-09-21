@@ -1271,6 +1271,34 @@ public class DatabaseDescriptor
         {
             throw new ConfigurationException(ex.getMessage());
         }
+
+        validateCqlGuardrails();
+    }
+
+    // Validate the CEP guardrail caps (G1).  A negative or zero cap would reject every query, which is a
+    // misconfiguration, so fail fast at load with a clear message.  cql_join_max_rows is exempt: 0 or less is
+    // its documented "disable the cap" sentinel, so any value is legal.  cql_arena_aggregation_max_bytes may
+    // be null (auto grounded default); when set it must be positive.
+    private static void validateCqlGuardrails()
+    {
+        if (conf.cql_arena_aggregation_max_bytes != null && conf.cql_arena_aggregation_max_bytes <= 0)
+            throw new ConfigurationException("cql_arena_aggregation_max_bytes must be > 0, but was "
+                                             + conf.cql_arena_aggregation_max_bytes, false);
+        if (conf.cql_arena_aggregation_max_query_bytes <= 0)
+            throw new ConfigurationException("cql_arena_aggregation_max_query_bytes must be > 0, but was "
+                                             + conf.cql_arena_aggregation_max_query_bytes, false);
+        if (conf.cql_arena_aggregation_max_rows <= 0)
+            throw new ConfigurationException("cql_arena_aggregation_max_rows must be > 0, but was "
+                                             + conf.cql_arena_aggregation_max_rows, false);
+        if (conf.jsonb_max_input_bytes <= 0)
+            throw new ConfigurationException("jsonb_max_input_bytes must be > 0, but was "
+                                             + conf.jsonb_max_input_bytes, false);
+        if (conf.jsonb_max_nesting_depth <= 0)
+            throw new ConfigurationException("jsonb_max_nesting_depth must be > 0, but was "
+                                             + conf.jsonb_max_nesting_depth, false);
+        if (conf.jsonb_max_key_list_length <= 0)
+            throw new ConfigurationException("jsonb_max_key_list_length must be > 0, but was "
+                                             + conf.jsonb_max_key_list_length, false);
     }
 
     @VisibleForTesting
@@ -2746,6 +2774,85 @@ public class DatabaseDescriptor
         conf.aggregation_scratch_aging_threshold =
             clampAggregationScratchAgingThreshold(new DurationSpec.LongMillisecondsBound(thresholdInMillis),
                                                   conf.read_request_timeout);
+    }
+
+    // CEP guardrails (G1): each accessor honors the matching system property as a LIVE OVERRIDE.  When the
+    // property is explicitly set (isPresent), it wins over the cassandra.yaml value at read time; otherwise
+    // the yaml/Config value is used.  When conf is not yet initialized (e.g. a unit test that touches these
+    // paths without loading config), the accessors fall back to the property getter so behavior matches the
+    // pre-migration code exactly.
+
+    /**
+     * Committed-scratch ceiling for arena aggregation, in bytes.  Property overrides yaml; when neither is
+     * set, the supplied grounded default (heap-derived) is used verbatim, preserving the historic behavior.
+     */
+    public static long getCqlArenaAggregationMaxBytes(long groundedDefault)
+    {
+        if (CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES.isPresent())
+            return CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES.getLong();
+        if (conf == null || conf.cql_arena_aggregation_max_bytes == null)
+            return groundedDefault;
+        return conf.cql_arena_aggregation_max_bytes;
+    }
+
+    /** Per-query arena scratch cap, in bytes. */
+    public static long getCqlArenaAggregationMaxQueryBytes()
+    {
+        if (CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.isPresent())
+            return CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.getLong();
+        return conf == null
+               ? CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.getLong()
+               : conf.cql_arena_aggregation_max_query_bytes;
+    }
+
+    /** Maximum rows materialized in the arena for one query. */
+    public static long getCqlArenaAggregationMaxRows()
+    {
+        if (CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS.isPresent())
+            return CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS.getLong();
+        return conf == null
+               ? CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS.getLong()
+               : conf.cql_arena_aggregation_max_rows;
+    }
+
+    /** Maximum rows for a CQL join.  A value of 0 or less disables the cap (historic sentinel). */
+    public static long getCqlJoinMaxRows()
+    {
+        if (CassandraRelevantProperties.CQL_JOIN_MAX_ROWS.isPresent())
+            return CassandraRelevantProperties.CQL_JOIN_MAX_ROWS.getLong();
+        return conf == null
+               ? CassandraRelevantProperties.CQL_JOIN_MAX_ROWS.getLong()
+               : conf.cql_join_max_rows;
+    }
+
+    /** Maximum input document size for JSONB operations, in bytes. */
+    public static long getJsonbMaxInputBytes()
+    {
+        if (CassandraRelevantProperties.CASSANDRA_JSONB_MAX_INPUT_BYTES.isPresent())
+            return CassandraRelevantProperties.CASSANDRA_JSONB_MAX_INPUT_BYTES.getLong();
+        return conf == null
+               ? CassandraRelevantProperties.CASSANDRA_JSONB_MAX_INPUT_BYTES.getLong()
+               : conf.jsonb_max_input_bytes;
+    }
+
+    /** Maximum nesting depth for JSONB documents. */
+    public static int getJsonbMaxNestingDepth()
+    {
+        if (CassandraRelevantProperties.CASSANDRA_JSONB_MAX_NESTING_DEPTH.isPresent())
+            return CassandraRelevantProperties.CASSANDRA_JSONB_MAX_NESTING_DEPTH.getInt();
+        return conf == null
+               ? CassandraRelevantProperties.CASSANDRA_JSONB_MAX_NESTING_DEPTH.getInt()
+               : conf.jsonb_max_nesting_depth;
+    }
+
+    /** Maximum key-list length for jsonb_exists_any / jsonb_exists_all. */
+    public static int getJsonbMaxKeyListLength()
+    {
+        if (CassandraRelevantProperties.CASSANDRA_JSONB_MAX_KEY_LIST_LENGTH.isPresent())
+            return CassandraRelevantProperties.CASSANDRA_JSONB_MAX_KEY_LIST_LENGTH.getInt();
+        return conf == null
+               ? CassandraRelevantProperties.CASSANDRA_JSONB_MAX_KEY_LIST_LENGTH.getInt()
+               : conf.jsonb_max_key_list_length;
     }
 
     public static long getRangeRpcTimeout(TimeUnit unit)
