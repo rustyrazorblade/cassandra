@@ -149,11 +149,13 @@ public class CursorValidationIteratorTest extends CQLTester
 
     /**
      * The constructor throws a dedicated {@link CursorValidationUnsupportedException} for a schema
-     * the cursor path rejects (here a 2i index), so the failure names its contract clearly rather
-     * than surfacing as a generic error.
+     * the cursor path rejects, so the failure names its contract clearly rather than surfacing as a
+     * generic error.  A bare {@code CREATE INDEX} resolves to a CUSTOM index (SAI), which stays
+     * unsupported; a legacy simple-column 2i is now supported and is covered by
+     * {@link #cursorValidatesLegacySimpleColumnIndexMatchingLegacy}.
      */
     @Test(expected = CursorValidationUnsupportedException.class)
-    public void constructorThrowsDedicatedExceptionForUnsupportedSchema() throws Throwable
+    public void constructorThrowsDedicatedExceptionForCustomIndex() throws Throwable
     {
         InetAddressAndPort coordinator = InetAddressAndPort.getByName("10.0.0.4");
         Token minimumToken = DatabaseDescriptor.getPartitioner().getMinimumToken();
@@ -179,6 +181,84 @@ public class CursorValidationIteratorTest extends CQLTester
 
         new CursorValidationIterator(cfs, SharedContext.Global.instance, ranges, parentId, nextTimeUUID(), false,
                                       FBUtilities.nowInSeconds(), false, (TopPartitionTracker.Collector) null);
+    }
+
+    /**
+     * A legacy internal 2i (KEYS/COMPOSITES) on a simple regular column is supported: the cursor
+     * validation iterator constructs, and its per-partition digests match the legacy path.  The
+     * digest is over the base table, so the index only decides eligibility; with it present the two
+     * paths must still agree partition-for-partition.  The {@code USING 'legacy_local_table'} clause
+     * forces the legacy 2i, since a bare {@code CREATE INDEX} resolves to SAI (still unsupported).
+     */
+    @Test
+    public void cursorValidatesLegacySimpleColumnIndexMatchingLegacy() throws Throwable
+    {
+        InetAddressAndPort coordinator = InetAddressAndPort.getByName("10.0.0.8");
+        Token minimumToken = DatabaseDescriptor.getPartitioner().getMinimumToken();
+
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck)) " +
+                    "WITH compression = {'enabled': 'false'}");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+
+        for (int round = 0; round < 3; round++)
+        {
+            for (long pk = 0; pk < 20; pk++)
+                for (long ck = 0; ck < 5; ck++)
+                    execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, "v" + ck + "-" + round);
+            flush();
+        }
+        assertTrue("test setup: expected overlapping sstables", cfs.getLiveSSTables().size() >= 3);
+
+        TimeUUID parentId = nextTimeUUID();
+        Range<Token> fullRange = new Range<>(minimumToken, minimumToken);
+        ActiveRepairService.instance().registerParentRepairSession(parentId,
+                                                                    coordinator,
+                                                                    Lists.newArrayList(cfs),
+                                                                    Sets.newHashSet(fullRange),
+                                                                    false,
+                                                                    ActiveRepairService.UNREPAIRED_SSTABLE,
+                                                                    true,
+                                                                    PreviewKind.NONE);
+        List<Range<Token>> ranges = Collections.singletonList(fullRange);
+        long nowInSec = FBUtilities.nowInSeconds();
+
+        List<byte[]> legacyDigests = new ArrayList<>();
+        try (CassandraValidationIterator legacy = new CassandraValidationIterator(cfs, SharedContext.Global.instance, ranges, parentId,
+                                                                                  nextTimeUUID(), false, nowInSec, false,
+                                                                                  (TopPartitionTracker.Collector) null))
+        {
+            while (legacy.hasNext())
+            {
+                try (UnfilteredRowIterator partition = legacy.next())
+                {
+                    Digest digest = Digest.forValidator();
+                    UnfilteredRowIterators.digest(partition, digest, MessagingService.current_version);
+                    legacyDigests.add(digest.digest());
+                }
+            }
+        }
+
+        List<byte[]> cursorDigests = new ArrayList<>();
+        try (CursorValidationIterator cursor = new CursorValidationIterator(cfs, SharedContext.Global.instance, ranges, parentId,
+                                                                            nextTimeUUID(), false, nowInSec, false,
+                                                                            (TopPartitionTracker.Collector) null))
+        {
+            while (cursor.hasNext())
+            {
+                try (UnfilteredRowIterator partition = cursor.next())
+                {
+                    PrecomputedDigestPartition precomputed = (PrecomputedDigestPartition) partition;
+                    cursorDigests.add(precomputed.digestBytes());
+                }
+            }
+        }
+
+        assertEquals("both paths must see the same number of partitions", legacyDigests.size(), cursorDigests.size());
+        for (int i = 0; i < legacyDigests.size(); i++)
+            assertArrayEquals("per-partition digest mismatch at partition " + i, legacyDigests.get(i), cursorDigests.get(i));
+        assertEquals(20, legacyDigests.size());
     }
 
     /**

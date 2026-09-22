@@ -473,6 +473,42 @@ public abstract class ValidationDigestParityTestMatrix extends CQLTester
     }
 
     /**
+     * A legacy internal 2i (KEYS/COMPOSITES) on a simple regular column no longer forces validation
+     * to the iterator path: {@link CursorCompactor#unsupportedMetadata} admits it, so
+     * {@code assertPerPartitionDigestsMatch} really runs the cursor path (its inner
+     * {@code isValidationSupported} assert proves the run is not a silent iterator-vs-iterator pass).
+     * The digest is over the base table, so with the index present the two paths must still agree.
+     * A bare {@code CREATE INDEX} resolves to SAI (a custom index), which stays unsupported; the
+     * {@code USING 'legacy_local_table'} clause forces the legacy 2i this scenario targets.
+     */
+    @Test
+    public void legacySimpleColumnSecondaryIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, w text, PRIMARY KEY (pk, ck)) " +
+                    "WITH compression = {'enabled': 'false'} AND gc_grace_seconds = 864000");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int round = 0; round < 3; round++)
+        {
+            for (long pk = 0; pk < 10; pk++)
+                for (long ck = 0; ck < 5; ck++)
+                    execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?)", pk, ck, "v" + (ck + round), "w" + ck);
+            flush();
+        }
+        // Delete some indexed cells and whole rows so the base validation is non-trivial while the
+        // index is present.
+        for (long pk = 0; pk < 10; pk++)
+            for (long ck = 0; ck < 5; ck++)
+                if (ck % 2 == 0)
+                    execute("DELETE v FROM %s WHERE pk = ? AND ck = ?", pk, ck);
+        for (long pk = 0; pk < 10; pk += 3)
+            execute("DELETE FROM %s WHERE pk = ? AND ck = ?", pk, 1L);
+        flush();
+        assertPerPartitionDigestsMatch(cfs, clockMode.nowInSec());
+    }
+
+    /**
      * Named anchor: asserts a second invariant beyond byte-identity.  The before-expiry and
      * after-expiry digests must DIFFER, proving the boundary is really crossed.
      */

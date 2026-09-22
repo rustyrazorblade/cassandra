@@ -89,12 +89,40 @@ public class ValidationDigestFuzzTest extends CQLTester
     private static final long BASE_TIMESTAMP = 1_000_000;
     private static final long TOMBSTONE_TIMESTAMP = BASE_TIMESTAMP + 1000;
 
+    // When set, every drawn example also creates a legacy 2i (KEYS/COMPOSITES) on the simple column
+    // v.  The digest is over the base table, so the index only decides whether the cursor path is
+    // eligible; the parity assertion is unchanged.  This exercises the legacy-simple-column-2i shape
+    // across the same content cube as the base fuzz.
+    private boolean forceLegacyIndex = false;
+
     @Test
     public void fuzzValidationDigestParity() throws Throwable
     {
         long seed = System.currentTimeMillis();
         logger.info("fuzzValidationDigestParity seed={}", seed);
         runFuzz(seed, EXAMPLES_UNIT);
+    }
+
+    /**
+     * Same fuzz over the same content cube, but every example carries a legacy 2i on the simple
+     * column v.  {@link CursorCompactor#unsupportedMetadata} admits a legacy simple-column index, so
+     * the cursor path stays eligible (the inner {@code isValidationSupported} guard proves it) and
+     * the base-table digests must still match the iterator path.
+     */
+    @Test
+    public void fuzzLegacySimpleColumnIndexDigestParity() throws Throwable
+    {
+        long seed = System.currentTimeMillis();
+        logger.info("fuzzLegacySimpleColumnIndexDigestParity seed={}", seed);
+        forceLegacyIndex = true;
+        try
+        {
+            runFuzz(seed, EXAMPLES_UNIT);
+        }
+        finally
+        {
+            forceLegacyIndex = false;
+        }
     }
 
     @Test
@@ -213,6 +241,10 @@ public class ValidationDigestFuzzTest extends CQLTester
         schema += example.farFuturePurge ? "WITH compression = {'enabled': 'false'} AND gc_grace_seconds = 0"
                                          : "WITH compression = {'enabled': 'false'} AND gc_grace_seconds = 864000";
         createTable(schema);
+        // Force the legacy internal 2i (KEYS/COMPOSITES).  A bare CREATE INDEX resolves to SAI, a
+        // custom index the cursor gate rejects; USING 'legacy_local_table' selects the legacy path.
+        if (forceLegacyIndex)
+            createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         cfs.disableAutoCompaction();
 
