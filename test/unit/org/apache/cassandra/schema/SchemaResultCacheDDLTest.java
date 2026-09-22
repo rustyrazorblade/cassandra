@@ -20,11 +20,12 @@ package org.apache.cassandra.schema;
 import java.util.HashSet;
 import java.util.Set;
 
+import com.datastax.driver.core.ColumnDefinitions;
+import com.datastax.driver.core.Row;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import com.datastax.driver.core.ColumnDefinitions;
-import com.datastax.driver.core.Row;
 import org.apache.cassandra.cql3.CQLTester;
 
 import static org.junit.Assert.assertEquals;
