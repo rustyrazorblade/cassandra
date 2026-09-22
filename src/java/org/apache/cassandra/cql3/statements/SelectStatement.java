@@ -125,6 +125,7 @@ import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.metrics.CepGuardrailMetrics;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -787,8 +788,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
         // Fail loudly when the build side exceeds the cap, naming the table and the threshold.
         if (maxRows > 0 && rowCount > maxRows)
+        {
+            CepGuardrailMetrics.instance.joinMaxRowsRejected();
             throw invalidRequest("JOIN build side %s has more than %d rows (cassandra.cql.join.max_rows); " +
                                  "refine the query or raise the limit.", build.table(), maxRows);
+        }
 
         QueryOptions.JoinHash joinHash = primitiveKey ? new QueryOptions.JoinHash(primitiveRowsByKey)
                                                       : new QueryOptions.JoinHash(rowsByKey);
@@ -1587,8 +1591,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         // configurable row limit as the build side.  A cap of 0 or less disables the check.
         long maxRows = org.apache.cassandra.config.DatabaseDescriptor.getCqlJoinMaxRows();
         if (maxRows > 0 && probeRows.rows.size() > maxRows)
+        {
+            CepGuardrailMetrics.instance.joinMaxRowsRejected();
             throw invalidRequest("JOIN probe side %s has more than %d rows (cassandra.cql.join.max_rows); " +
                                  "refine the query or raise the limit.", table, maxRows);
+        }
 
         // Mirror the build side: a fixed-width key looks up the primitive long map, everything else
         // the ByteBuffer map.  isPrimitive() is decided once by the build side, off joinSpec, so the
@@ -1626,9 +1633,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                     probeDeadline.check();
                 // Fail loudly before the cross-product output grows past the cap, naming the threshold.
                 if (maxRows > 0 && ++outputCount > maxRows)
+                {
+                    CepGuardrailMetrics.instance.joinMaxRowsRejected();
                     throw invalidRequest("JOIN of %s and %s produces more than %d output rows " +
                                          "(cassandra.cql.join.max_rows); refine the query or raise the limit.",
                                          table, joinSpec.buildSide.table(), maxRows);
+                }
 
                 List<byte[]> out = new ArrayList<>(probeShipped + buildRow.size());
                 out.addAll(probeShippedValues);

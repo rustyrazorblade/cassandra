@@ -22,6 +22,8 @@ import java.lang.foreign.ValueLayout;
 import java.util.Arrays;
 import java.util.List;
 
+import org.apache.cassandra.metrics.CepGuardrailMetrics;
+
 /**
  * Off-heap row buffer over a scratch space's contiguous window memory.
  *
@@ -149,6 +151,7 @@ final class ArenaRowBuffer
             // handler throws, so behaviour is unchanged.  onOverflow must not return normally (see
             // SpillHandler): if a future handler ever does, fail loudly here rather than fall through and
             // write the record, which would corrupt the window.  Every guard below follows the same rule.
+            CepGuardrailMetrics.instance.arenaRowCapRejected();
             spillHandler.onOverflow(new ArenaCapacityException(
                 String.format("Arena row limit exceeded: %d rows (max %d, adjust cassandra.cql.arena_aggregation.max_rows)",
                               rowCount + 1, maxRows)));
@@ -170,6 +173,7 @@ final class ArenaRowBuffer
         // is a capacity breach as before rather than a corrupt layout.
         if (recordSize > blockSize)
         {
+            CepGuardrailMetrics.instance.arenaQueryBytesRejected();
             spillHandler.onOverflow(new ArenaCapacityException(
                 String.format("Arena row too large: row %d needs %d bytes but a single row must fit one %d-byte block " +
                               "(arena buffer places rows straddle-free)",
@@ -188,6 +192,7 @@ final class ArenaRowBuffer
         // The per-query cap is the LOGICAL fill limit; hitting it names the tunable to raise.
         if (placement + recordSize > perQueryCapBytes)
         {
+            CepGuardrailMetrics.instance.arenaQueryBytesRejected();
             spillHandler.onOverflow(new ArenaCapacityException(
                 String.format("Query arena limit exceeded: row %d needs %d bytes but only %d remain under the per-query cap " +
                               "(adjust cassandra.cql.arena_aggregation.max_query_bytes)",
@@ -200,6 +205,7 @@ final class ArenaRowBuffer
         long indexBytes = (long) (rowCount + 1) * INDEX_ENTRY_BYTES;
         if (placement + recordSize > capacity - indexBytes)
         {
+            CepGuardrailMetrics.instance.arenaRowCapRejected();
             spillHandler.onOverflow(new ArenaCapacityException(
                 String.format("Arena window full: row %d needs %d bytes but the payload would meet the sort index " +
                               "(%d index bytes in a %d-byte window; adjust cassandra.cql.arena_aggregation.window_bytes " +

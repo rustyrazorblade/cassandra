@@ -23,6 +23,7 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.metrics.CepGuardrailMetrics;
 import org.apache.cassandra.utils.MonotonicClock;
 
 /**
@@ -85,9 +86,12 @@ public final class CqlTransformDeadline
     public void check()
     {
         if (deadlineNanos != NO_DEADLINE && MonotonicClock.Global.preciseTime.now() >= deadlineNanos)
+        {
+            CepGuardrailMetrics.instance.transformTimeoutRejected();
             throw new InvalidRequestException(String.format(
                 "CQL in-memory transform exceeded the %d ms cap (cassandra.cql.transform_timeout_ms); " +
                 "the query was cancelled to free scratch",
                 TimeUnit.NANOSECONDS.toMillis(timeoutNanos)));
+        }
     }
 }

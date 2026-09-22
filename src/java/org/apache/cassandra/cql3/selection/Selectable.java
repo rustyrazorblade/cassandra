@@ -66,6 +66,7 @@ import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.metrics.CepGuardrailMetrics;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.UserFunctions;
@@ -202,9 +203,12 @@ public interface Selectable extends AssignmentTestable
                 int depth = depths.pop();
 
                 if (depth > maxDepth)
+                {
+                    CepGuardrailMetrics.instance.expressionDepthRejected();
                     throw invalidRequest("SELECT expression is nested too deeply; the maximum nesting depth is %d " +
                                          "(configurable with the %s system property).",
                                          maxDepth, CassandraRelevantProperties.CQL_EXPRESSION_MAX_DEPTH.getKey());
+                }
 
                 for (Raw child : node.getRawChildren())
                 {

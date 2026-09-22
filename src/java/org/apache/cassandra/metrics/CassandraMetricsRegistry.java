@@ -125,6 +125,7 @@ public class CassandraMetricsRegistry extends MetricRegistry
                                    .add(CIDRAuthorizerMetrics.TYPE_NAME)
                                    .add(CQLMetrics.TYPE_NAME)
                                    .add(CacheMetrics.TYPE_NAME)
+                                   .add(CepGuardrailMetrics.TYPE_NAME)
                                    .add(ChunkCacheMetrics.TYPE_NAME)
                                    .add(ClientMessageSizeMetrics.TYPE)
                                    .add(ClientMetrics.TYPE_NAME)

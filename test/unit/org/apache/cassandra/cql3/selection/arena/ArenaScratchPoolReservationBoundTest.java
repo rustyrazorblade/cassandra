@@ -30,6 +30,7 @@ import org.junit.Test;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.OverloadedException;
+import org.apache.cassandra.metrics.CepGuardrailMetrics;
 import org.apache.cassandra.utils.MonotonicClock;
 
 import static org.junit.Assert.assertEquals;
@@ -311,6 +312,10 @@ public class ArenaScratchPoolReservationBoundTest
     {
         long ceiling = 4 * MIB;
         long oversizedReservation = 8 * MIB;
+        // The ceiling-rejection meter must move when this guard throws, and the roll-up with it.  The
+        // meters are program-lifetime static counters, so measure a delta around the one throw.
+        long ceilingBefore = CepGuardrailMetrics.instance.arenaCeilingRejected.getCount();
+        long totalBefore = CepGuardrailMetrics.instance.totalRejected.getCount();
         try
         {
             ArenaScratchPool.checkReservationFitsCeiling(oversizedReservation, ceiling);
@@ -324,6 +329,10 @@ public class ArenaScratchPoolReservationBoundTest
             assertTrue("error must name the ceiling: " + message,
                        message.contains(String.valueOf(ceiling)));
         }
+        assertEquals("ceiling-rejection meter must move by one",
+                     ceilingBefore + 1, CepGuardrailMetrics.instance.arenaCeilingRejected.getCount());
+        assertEquals("roll-up meter must move by one",
+                     totalBefore + 1, CepGuardrailMetrics.instance.totalRejected.getCount());
     }
 
     /** A reservation that fits the ceiling passes the guard. */

@@ -42,6 +42,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.OverloadedException;
+import org.apache.cassandra.metrics.CepGuardrailMetrics;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MonotonicClock;
 
@@ -205,6 +206,11 @@ public final class ArenaScratchPool
         return FBUtilities.isLinux ? 4 : 5;
     }
 
+    // Set true at the end of the constructor.  Read by isInitialized() so an observer (the CEP guardrail
+    // metrics gauges) can tell whether the pool exists WITHOUT touching Holder.INSTANCE, which would force
+    // construction as a side effect of a metrics scrape.
+    private static volatile boolean initialized = false;
+
     // Lazy initialization holder idiom (matches JsonbNative)
     private static class Holder
     {
@@ -308,11 +314,21 @@ public final class ArenaScratchPool
         logger.info("ArenaScratchPool initialized: committed ceiling {} bytes, {} windows of {} bytes " +
                     "reserved ({} bytes address space, MAP_NORESERVE)",
                     committedCeiling, windowCount, windowBytes, reservationBytes);
+        initialized = true;
     }
 
     public static ArenaScratchPool getInstance()
     {
         return Holder.INSTANCE;
+    }
+
+    /**
+     * Whether the pool singleton has been constructed.  Reading this does NOT trigger construction, so an
+     * observer (metrics) can decide to read live state only when a pool already exists.
+     */
+    public static boolean isInitialized()
+    {
+        return initialized;
     }
 
     /**
@@ -477,10 +493,13 @@ public final class ArenaScratchPool
     static void checkReservationFitsCeiling(long reservation, long ceiling) throws ArenaCapacityException
     {
         if (reservation > ceiling)
+        {
+            CepGuardrailMetrics.instance.arenaCeilingRejected();
             throw new ArenaCapacityException(String.format(
                 "Arena aggregation per-query reservation of %d bytes exceeds the committed ceiling of %d " +
                 "bytes; the query can never be admitted. Raise cassandra.cql.arena_aggregation.max_bytes " +
                 "or lower the per-query cap.", reservation, ceiling));
+        }
     }
 
     /** Return a query's reservation on release and wake waiters.  Takes {@link #lock}. */
@@ -641,6 +660,7 @@ public final class ArenaScratchPool
                     if (remaining <= 0)
                     {
                         overloadRejections++;
+                        CepGuardrailMetrics.instance.arenaCeilingRejected();
                         throw new OverloadedException(
                             String.format("Arena aggregation scratch admission timed out: the committed " +
                                           "ceiling could not reserve %d bytes within the read timeout " +
