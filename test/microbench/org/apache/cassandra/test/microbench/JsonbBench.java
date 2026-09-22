@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -37,6 +38,7 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
 import org.apache.cassandra.db.marshal.jsonb.JsonbNative;
+import org.apache.cassandra.utils.JsonUtils;
 
 /**
  * Benchmark comparing native JSONB (Rust + Panama FFM) vs Jackson (pure JVM).
@@ -83,7 +85,7 @@ public class JsonbBench
     public void setup() throws Exception
     {
         jsonText = documentSize.equals("small") ? SMALL_JSON : MEDIUM_JSON;
-        mapper = new ObjectMapper();
+        mapper = JsonUtils.JSON_OBJECT_MAPPER;
 
         // Initialize native library (triggers lazy loading)
         jsonbNative = JsonbNative.getInstance();
