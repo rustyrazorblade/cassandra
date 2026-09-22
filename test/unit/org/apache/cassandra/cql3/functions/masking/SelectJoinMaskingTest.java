@@ -27,7 +27,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 
 import static java.lang.String.format;
-
 import static org.apache.cassandra.config.CassandraRelevantProperties.CQL_JOIN_ENABLED;
 
 /**
