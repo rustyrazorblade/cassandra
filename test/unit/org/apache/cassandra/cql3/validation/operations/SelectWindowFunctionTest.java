@@ -25,7 +25,6 @@ import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.exceptions.InvalidRequestException;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CQL_WINDOW_FUNCTION_ENABLED;
 import static org.junit.Assert.assertEquals;
