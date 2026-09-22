@@ -732,6 +732,8 @@ public enum CassandraRelevantProperties
     TEST_BBFAILHELPER_ENABLED("test.bbfailhelper.enabled"),
     TEST_BLOB_SHARED_SEED("cassandra.test.blob.shared.seed", "42"),
     TEST_BYTEMAN_TRANSFORMATIONS_DEBUG("cassandra.test.byteman.transformations.debug"),
+    /** Row count for the CASE-expression differential burn test. */
+    TEST_CASE_BURN_ROWS("cassandra.test.case_burn_rows", "100000"),
     TEST_CASSANDRA_KEEPBRIEFBRIEF("cassandra.keepBriefBrief"),
     TEST_CASSANDRA_RELEVANT_PROPERTIES("org.apache.cassandra.conf.CassandraRelevantPropertiesTest"),
     /** A property for various mechanisms for syncing files that makes it possible it intercept and skip syncing. */
