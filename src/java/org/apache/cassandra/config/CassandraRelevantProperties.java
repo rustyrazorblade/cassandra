@@ -826,6 +826,8 @@ public enum CassandraRelevantProperties
     TEST_INVALID_LEGACY_SSTABLE_ROOT("invalid-legacy-sstable-root"),
     /** Row count for the JOIN differential burn test.  Raise it to join larger tables. */
     TEST_JOIN_BURN_ROWS("cassandra.test.join_burn_rows", "100000"),
+    /** Row count for the jsonb-function differential burn test. */
+    TEST_JSONB_BURN_ROWS("cassandra.test.jsonb_burn_rows", "100000"),
     TEST_JVM_DTEST_DISABLE_SSL("cassandra.test.disable_ssl"),
     TEST_JVM_SHUTDOWN_MESSAGING_GRACEFULLY("cassandra.test.messagingService.gracefulShutdown", "false"),
     TEST_LEGACY_SSTABLE_ROOT("legacy-sstable-root"),
