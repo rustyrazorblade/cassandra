@@ -37,6 +37,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.Config.DiskAccessMode;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.AbstractCompactionController;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -45,9 +46,11 @@ import org.apache.cassandra.db.DeletionPurger;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.DeletionTime.ReusableDeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellLivenessInfo;
 import org.apache.cassandra.db.rows.CellLivenessInfo.Resolution;
@@ -57,6 +60,11 @@ import org.apache.cassandra.db.rows.ReusableCellLivenessInfo;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.rows.UnfilteredSerializer;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.TargetParser;
+import org.apache.cassandra.index.internal.CassandraIndex;
+import org.apache.cassandra.index.transactions.CompactionTransaction;
+import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.ClusteringDescriptor;
 import org.apache.cassandra.io.sstable.CursorMergeSink;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
@@ -76,6 +84,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.metrics.TopPartitionTracker;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.CompactionParams;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -119,10 +128,10 @@ import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.isState;
  *   <li>Keeps track of the compaction progress.</li>
  * </ul>
  * This compaction implementation writes the BIG and BTI output formats and supports complex
- * (collection and UDT) columns. It does not support 2ndary indexes, counter columns, or a
- * multi-cell column that the schema has dropped. It also stands aside for a compaction that
- * ignores gc grace for a key. See {@link #isSupported} and {@link #unsupportedMetadata} for
- * the full list of checks.
+ * (collection and UDT) columns. It maintains legacy internal secondary indexes (KEYS/COMPOSITES)
+ * but not CUSTOM indexes (SAI/SASI). It does not support a multi-cell column that the schema has
+ * dropped. It also stands aside for a compaction that ignores gc grace for a key. See
+ * {@link #isSupported} and {@link #unsupportedMetadata} for the full list of checks.
  * <p>
  * To avoid creating garbage for each partition, row, and cell, this compactor reuses reader and
  * writer objects that copy sstable components in place. That reuse is why some code here is
@@ -354,11 +363,42 @@ public class CursorCompactor extends CompactionInfo.Holder
             return true;
         }
 
-        if (metadata.indexes.size() != 0)
+        // Legacy internal 2i (KEYS/COMPOSITES) is served on the cursor path.
+        // CUSTOM indexes (SAI/SASI) still fall back to the iterator: they need a materialized row stream
+        // the cursor writer does not produce.
+        if (metadata.indexes.stream().anyMatch(IndexMetadata::isCustom))
         {
             if (logReason)
-                LOGGER.debug("Cursor compaction is not supported for {}.{}: additional indexes are not supported, metadata.indexes={}",
+                LOGGER.debug("Cursor compaction is not supported for {}.{}: custom indexes are not supported, metadata.indexes={}",
                              metadata.keyspace, metadata.name, metadata.indexes);
+            return true;
+        }
+
+        // A legacy index on a complex (collection/UDT) column is not yet maintained on the cursor path;
+        // such tables fall back to the iterator. Only simple regular/static/primary-key column indexes
+        // are supported here.
+        for (IndexMetadata index : metadata.indexes)
+        {
+            if (index.isCustom())
+                continue;
+            ColumnMetadata target = TargetParser.parse(metadata, index).left;
+            if (target.isComplex())
+            {
+                if (logReason)
+                    LOGGER.debug("Cursor compaction is not supported for {}.{}: legacy index {} targets a complex column",
+                                 metadata.keyspace, metadata.name, index.name);
+                return true;
+            }
+        }
+
+        // A table with strict liveness drops rows whose only liveness is a dead primary-key column, so the
+        // cursor merge loop skips their cells entirely (skipRowsOnStrictLiveness) and never sees the indexed
+        // values it must maintain. Such indexed tables fall back to the iterator, which materializes the rows.
+        if (!metadata.indexes.isEmpty() && metadata.enforceStrictLiveness())
+        {
+            if (logReason)
+                LOGGER.debug("Cursor compaction is not supported for {}.{}: strict-liveness indexed tables use the iterator path",
+                             metadata.keyspace, metadata.name);
             return true;
         }
 
@@ -497,6 +537,34 @@ public class CursorCompactor extends CompactionInfo.Holder
     private final boolean[] sstableCursorsEqualsNext;
     private final boolean hasStaticColumns;
     private final boolean enforceStrictLiveness;
+
+    // Legacy internal secondary index (2i) maintenance on the compaction path. True only for a
+    // real compaction of a table that has a legacy index on a simple regular or static column.
+    // See maintainIndexesForRow.
+    private final boolean maintainLegacyIndexes;
+    // The simple regular/static columns that a legacy index targets. A primary-key column index is
+    // excluded: its removeRow is a no-op, so the cursor need capture nothing for it.
+    private final Set<ColumnMetadata> indexedColumns;
+    // The table's columns, passed to each per-partition index transaction.
+    private final RegularAndStaticColumns indexColumns;
+    // The open per-partition index transaction, or null outside a partition.
+    private CompactionTransaction indexTransaction;
+    // Per-row scratch: the merged row's surviving live indexed cells, and one builder per source
+    // slot holding that source's original indexed cells. Rebuilt for every row.
+    private Row.Builder indexMergedBuilder;
+    private Row.Builder[] indexVersionBuilders;
+    // Per-row: which version builders and the merged builder have started a row (had newRow called).
+    // A builder is only built if it started this row.
+    private boolean[] indexVersionStarted;
+    private boolean indexMergedStarted;
+    // Per-row: the version rows to hand to the transaction, indexed by source slot. Null where a
+    // source held no indexed cell for the row.
+    private Row[] indexVersionRows;
+    // Scratch buffer for reading a captured cell's wire value.
+    private final DataOutputBuffer indexValueBuffer = new DataOutputBuffer();
+    // The table's clustering types, used to rebuild a row's clustering for the index transaction.
+    // Null unless maintainLegacyIndexes is true.
+    private AbstractType<?>[] clusteringTypesList;
 
     /**
      * Scratch for {@link #anyMergedCellDeadAtNow}, which walks a row's cells and then puts the
@@ -644,6 +712,30 @@ public class CursorCompactor extends CompactionInfo.Holder
         this.probeCursorState = new int[sstableCursors.length];
         this.probeComplexDeletion = DeletionTime.ReusableDeletionTime.live();
 
+        // Each cursor keeps a stable slot for the whole compaction, so the per-cell sorts cannot lose
+        // which source a captured index cell came from. See StatefulCursor.mergeSlot.
+        for (int i = 0; i < sstableCursors.length; i++)
+            sstableCursors[i].mergeSlot(i);
+
+        this.indexColumns = metadata.regularAndStaticColumns();
+        this.indexedColumns = legacyIndexedColumns(controller);
+        // Only a real compaction maintains 2i. A validation/cleanup compaction uses the other
+        // constructor. handles(COMPACTION) is false when no registered index removes on compaction.
+        this.maintainLegacyIndexes = (type == OperationType.COMPACTION || type == OperationType.MAJOR_COMPACTION
+                                      || type == OperationType.TOMBSTONE_COMPACTION || type == OperationType.ANTICOMPACTION)
+                                     && !indexedColumns.isEmpty()
+                                     && controller.cfs.indexManager.handles(IndexTransaction.Type.COMPACTION);
+        if (maintainLegacyIndexes)
+        {
+            this.indexMergedBuilder = BTreeRow.sortedBuilder();
+            this.indexVersionBuilders = new Row.Builder[sstableCursors.length];
+            for (int i = 0; i < indexVersionBuilders.length; i++)
+                indexVersionBuilders[i] = BTreeRow.sortedBuilder();
+            this.indexVersionStarted = new boolean[sstableCursors.length];
+            this.indexVersionRows = new Row[sstableCursors.length];
+            this.clusteringTypesList = metadata.comparator.subtypes();
+        }
+
         purger = new Purger(type, controller);
 
         lastWrittenPartition = new PartitionDescriptor(metadata.partitioner.createReusableKey(0));
@@ -789,6 +881,12 @@ public class CursorCompactor extends CompactionInfo.Holder
             this.probeCursorState = enforceStrictLiveness ? new int[sstableCursors.length] : null;
             this.probeComplexDeletion = enforceStrictLiveness ? DeletionTime.ReusableDeletionTime.live() : null;
 
+            // Validation and cleanup do not maintain 2i on the cursor path; that support is unchanged
+            // and lives in the legacy path. Assign the final fields to their inert values.
+            this.indexColumns = metadata.regularAndStaticColumns();
+            this.indexedColumns = java.util.Collections.emptySet();
+            this.maintainLegacyIndexes = false;
+
             purger = new Purger(type, controller);
 
             lastWrittenPartition = new PartitionDescriptor(metadata.partitioner.createReusableKey(0));
@@ -800,6 +898,26 @@ public class CursorCompactor extends CompactionInfo.Holder
             activeCompactions.finishCompaction(this);
             throw t;
         }
+    }
+
+    /**
+     * The simple regular or static columns that a non-custom (KEYS/COMPOSITES) legacy index targets.
+     * A primary-key column index is excluded: {@link CassandraIndex#removeRow} is a no-op for it, so
+     * the cursor need capture nothing. A complex-column index cannot reach this point;
+     * {@link #unsupportedMetadata} rejects such a table before this compactor is built.
+     */
+    private static Set<ColumnMetadata> legacyIndexedColumns(AbstractCompactionController controller)
+    {
+        ImmutableSet.Builder<ColumnMetadata> builder = ImmutableSet.builder();
+        for (Index index : controller.cfs.indexManager.listIndexes())
+        {
+            if (!(index instanceof CassandraIndex))
+                continue;
+            ColumnMetadata target = ((CassandraIndex) index).getIndexedColumn();
+            if (target != null && !target.isPrimaryKeyColumn())
+                builder.add(target);
+        }
+        return builder.build();
     }
 
     /**
@@ -1038,8 +1156,18 @@ public class CursorCompactor extends CompactionInfo.Holder
         // active deletion tracks the open deletion within a partition, so will change to track range tombstones
         DeletionTime activeDeletion = mergedDeletion;
 
+        // Open a per-partition legacy 2i transaction, as CompactionIterator does. It needs a stable
+        // key; the partition descriptor's reusable key is overwritten as the merge advances.
+        if (maintainLegacyIndexes)
+        {
+            DecoratedKey indexKey = metadata().partitioner.decorateKey(ByteBufferUtil.clone(partitionDescriptor.key().getKey()));
+            indexTransaction = controller.cfs.indexManager.newCompactionTransaction(indexKey, indexColumns, sstableCursors.length, nowInSec);
+        }
+
         mergeStaticRow(partitionMergeLimit, activeDeletion);
         mergeUnfiltereds(partitionMergeLimit, mergedDeletion, activeDeletion);
+
+        indexTransaction = null;
 
         boolean partitionWritten = isPartitionStarted();
         if (partitionWritten)
@@ -1128,6 +1256,12 @@ public class CursorCompactor extends CompactionInfo.Holder
 
         foldRowLivenessAndDeletion(rowMergeLimit);
         DeletionTime rowActiveDeletion = applyRowPurge(partitionActiveDeletion, isStatic);
+
+        // Legacy 2i garbage collection: capture each source's indexed cells and the merged row's
+        // surviving live cells, then rewind so the write below is byte-identical. Runs before the
+        // strict-liveness branch, which never coincides with an indexed table (see unsupportedMetadata).
+        if (maintainLegacyIndexes)
+            maintainIndexesForRow(rowMergeLimit, rowActiveDeletion, isStatic);
 
         boolean isRowDropped = mergedRow.deletion.isLive() && mergedRow.info.isEmpty();
 
@@ -1445,6 +1579,134 @@ public class CursorCompactor extends CompactionInfo.Holder
             if (recordedState == CELL_HEADER_START)
                 sstableCursors[i].rewindRowCells(isStatic);
         }
+    }
+
+    /**
+     * Maintains the legacy internal 2i for one merged row. It captures, per source, that source's
+     * indexed cells (value and liveness), and adds to the merged row each indexed column whose merge
+     * winner survives live. It then rewinds every cursor it moved, so the real cell merge below runs
+     * against the untouched state and writes byte-identical output. This mirrors the iterator, which
+     * feeds the pre-purge merged row and the per-source rows to {@link CompactionTransaction}.
+     *
+     * <p>It walks the row's cell groups like {@link #anyMergedCellDeadAtNow}. It captures only simple
+     * regular or static columns that a legacy index targets; a complex or non-indexed column is
+     * skipped. A complex-column index cannot reach here (see {@link #unsupportedMetadata}).
+     */
+    private void maintainIndexesForRow(int rowMergeLimit, DeletionTime rowActiveDeletion, boolean isStatic) throws IOException
+    {
+        System.arraycopy(sstableCursors, 0, probeCursorOrder, 0, rowMergeLimit);
+        System.arraycopy(sstableCursorsEqualsNext, 0, probeEqualsNext, 0, rowMergeLimit);
+        for (int i = 0; i < rowMergeLimit; i++)
+            probeCursorState[i] = sstableCursors[i].state();
+
+        indexMergedStarted = false;
+        Arrays.fill(indexVersionStarted, false);
+        Clustering<?> clustering = null;
+
+        int cellMergeLimit = rowMergeLimit;
+        while (true)
+        {
+            for (int i = 0; i < cellMergeLimit; i++)
+                if (sstableCursors[i].state() == CELL_HEADER_START)
+                    sstableCursors[i].readCellHeader();
+            cellMergeLimit = prepareAndSortCellsForMerge(rowMergeLimit, cellMergeLimit);
+            if (cellMergeLimit == 0)
+                break;
+
+            ColumnMetadata column = sstableCursors[0].cellCursor().cellColumn();
+            if (!column.isComplex() && indexedColumns.contains(column))
+            {
+                if (clustering == null)
+                    clustering = rowClustering(isStatic);
+                captureIndexedColumn(column, cellMergeLimit, rowActiveDeletion, clustering);
+            }
+            else
+            {
+                for (int i = 0; i < cellMergeLimit; i++)
+                    if (sstableCursors[i].state() == CELL_VALUE_START)
+                        sstableCursors[i].skipCellValue();
+            }
+            continueReadingAfterMerge(cellMergeLimit, CELL_END);
+        }
+
+        restoreCursorsAfterProbe(rowMergeLimit, isStatic);
+
+        if (!indexMergedStarted)
+            return;
+
+        for (int slot = 0; slot < indexVersionRows.length; slot++)
+            indexVersionRows[slot] = indexVersionStarted[slot] ? indexVersionBuilders[slot].build() : null;
+
+        indexTransaction.start();
+        indexTransaction.onRowMerge(indexMergedBuilder.build(), indexVersionRows);
+        indexTransaction.commit();
+    }
+
+    /**
+     * Captures one indexed column's cell group. It adds each source's original cell to that source's
+     * version row, and, if the merge winner survives the active deletion and is live at
+     * {@code nowInSec}, adds a live cell to the merged row. The merged cell carries an empty value:
+     * {@link org.apache.cassandra.db.rows.Rows#diff} tests only the merged cell's liveness, never its value.
+     *
+     * <p>The winner's liveness alone decides survival, exactly as {@link #probeGroupHasDeadCell}
+     * computes it. The value of each source's cell is read straight from the wire; a
+     * variable-length type prefixes it with a length vint, so the raw bytes are the trailing
+     * {@code lastCellValueLength} of the buffer.
+     */
+    private void captureIndexedColumn(ColumnMetadata column, int cellMergeLimit, DeletionTime rowActiveDeletion,
+                                      Clustering<?> clustering) throws IOException
+    {
+        ReusableCellLivenessInfo winner = sstableCursors[0].cellCursor().cellLiveness();
+        for (int i = 1; i < cellMergeLimit; i++)
+        {
+            ReusableCellLivenessInfo challenger = sstableCursors[i].cellCursor().cellLiveness();
+            if (CellLivenessInfo.resolve(winner, challenger) == RIGHT)
+                winner = challenger;
+        }
+        boolean mergedLive = !rowActiveDeletion.deletesCellAt(winner.timestamp()) && winner.isLive(nowInSec);
+
+        if (!indexMergedStarted)
+        {
+            indexMergedBuilder.newRow(clustering);
+            indexMergedStarted = true;
+        }
+        if (mergedLive)
+            indexMergedBuilder.addCell(BufferCell.live(column, winner.timestamp(), ByteBufferUtil.EMPTY_BYTE_BUFFER));
+
+        for (int i = 0; i < cellMergeLimit; i++)
+        {
+            StatefulCursor source = sstableCursors[i];
+            ReusableCellLivenessInfo liveness = source.cellCursor().cellLiveness();
+            long timestamp = liveness.timestamp();
+            int ttl = liveness.ttl();
+            long localDeletionTime = liveness.localDeletionTime();
+
+            ByteBuffer value = ByteBufferUtil.EMPTY_BYTE_BUFFER;
+            if (source.state() == CELL_VALUE_START)
+            {
+                indexValueBuffer.clear();
+                source.copyCellValue(indexValueBuffer, copyColumnValueBuffer);
+                int rawLength = source.lastCellValueLength();
+                int total = indexValueBuffer.getLength();
+                value = ByteBuffer.wrap(Arrays.copyOfRange(indexValueBuffer.getData(), total - rawLength, total));
+            }
+
+            int slot = source.mergeSlot();
+            if (!indexVersionStarted[slot])
+            {
+                indexVersionBuilders[slot].newRow(clustering);
+                indexVersionStarted[slot] = true;
+            }
+            indexVersionBuilders[slot].addCell(new BufferCell(column, timestamp, ttl, localDeletionTime, value, null));
+        }
+    }
+
+    /** The clustering of the row currently being merged, for the index transaction's delta rows. */
+    private Clustering<?> rowClustering(boolean isStatic)
+    {
+        if (isStatic)
+            return Clustering.STATIC_CLUSTERING;
+        return (Clustering<?>) sstableCursors[0].unfiltered().toClusteringPrefix(clusteringTypesList);
     }
 
     // current output complex column state (reset per row)
