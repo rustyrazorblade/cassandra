@@ -466,3 +466,29 @@ refactor is, the easier it will be for you to get it reviewed and committed.
 Start with smaller pieces, refactor and test them, and work outwards, iteratively. Preferably in several jiras. Ideally, each patch should add some value
 to the project on it's own in terms of test coverage. Patches that are heavy on refactoring, and light on tests are not likely to get committed. People come and go
 from projects, and having a many small improvements is better for the project than several unfinished or ongoing refactors that don't add much test coverage.
+
+## Determinism
+
+Some differential tests rebuild the same fixture twice and compare the two copies byte for byte. A
+CQL `DELETE` stamps its deletion's `localDeletionTime` from the write-time wall clock, and CQL cannot
+set that field. Two fixtures built a second apart therefore carry different `localDeletionTime` on
+every deletion, so the compare diverges on a non-data field even though the data is identical.
+
+To remove that skew, install `FreezableClock` as the process clock and freeze the wall clock for the
+span of the build. The clock singleton is set once at class-load, so a custom clock can only be
+installed through the `cassandra.clock` system property, before `Clock.Global` loads. A bare
+`-Dcassandra.clock=...` on the ant command line is NOT forwarded into the test fork; it must ride
+`test.jvm.args`:
+
+    ../../test-isolated.sh test-latest -Dtest.name=Cursor2iHarryReadDifferentialTest \
+        -Dtest.jvm.args="-Dcassandra.clock=org.apache.cassandra.db.cursorreads.FreezableClock"
+
+A test that needs the frozen clock fails loud in `@BeforeClass` when the install lost the race, rather
+than running and diverging. This is by design; do not weaken the guard.
+
+`FreezableClock` delegates to real time unless a test explicitly calls `freezeAt`, so installing it as
+the process clock is harmless to classes that never freeze it. When running a batch of cursor classes
+through `testclasslist` / `testclasslist-latest`, forward the same `test.jvm.args` for the whole run.
+The frozen-clock differential then runs in the batch, and every other class sees real time as before.
+Without that arg the batch runs every other cursor class normally, but the frozen-clock differential
+fails its guard.
