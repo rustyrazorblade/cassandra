@@ -678,6 +678,13 @@ public enum CassandraRelevantProperties
      * Both sweeps fail naming this property if it stops being wide enough to bracket the cut.
      */
     TEST_DIFFERENTIAL_BLOCK_BOUNDARY_SWEEP("cassandra.test.differential.block_boundary.sweep", "160"),
+    /** Knobs of the cursor legacy-2i read burn tier (Cursor2iHarryReadBurnTest); scale these for an overnight soak. */
+    TEST_DIFFERENTIAL_CURSOR_2I_BURN_EXAMPLES("cassandra.test.differential.cursor_2i_burn.examples", "120"),
+    TEST_DIFFERENTIAL_CURSOR_2I_BURN_FLUSH_ROUNDS("cassandra.test.differential.cursor_2i_burn.flush_rounds", "5"),
+    TEST_DIFFERENTIAL_CURSOR_2I_BURN_OPS("cassandra.test.differential.cursor_2i_burn.ops", "240"),
+    TEST_DIFFERENTIAL_CURSOR_2I_BURN_PARTITIONS("cassandra.test.differential.cursor_2i_burn.partitions", "40"),
+    TEST_DIFFERENTIAL_CURSOR_2I_BURN_ROWS("cassandra.test.differential.cursor_2i_burn.rows", "40"),
+    TEST_DIFFERENTIAL_CURSOR_2I_BURN_SEED("cassandra.test.differential.cursor_2i_burn.seed", "0x21706CAFE"),
     /** Number of generated examples the randomized differential soak runs; must be > 0. */
     TEST_DIFFERENTIAL_EXAMPLES("cassandra.test.differential.examples"),
     /**

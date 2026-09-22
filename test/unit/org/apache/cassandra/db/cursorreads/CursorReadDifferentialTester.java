@@ -417,6 +417,82 @@ public abstract class CursorReadDifferentialTester extends CQLTester
         return sb.toString();
     }
 
+    // ---------------------------------------------------------------- destructive-read isolation
+
+    /**
+     * A fixed wall-clock instant (2023-11-14) to freeze the clock at while a test rebuilds a fixture
+     * that must be byte-identical across two builds. Any fixed value works; it only has to be stable.
+     */
+    protected static final long FROZEN_FIXTURE_MILLIS = 1_700_000_000_000L;
+
+    /**
+     * Freezes the process wall clock at {@link #FROZEN_FIXTURE_MILLIS} for the span of a test that
+     * rebuilds a fixture which must be byte-identical across builds. Call from {@code @BeforeClass};
+     * call {@link #releaseFrozenClock} from {@code @AfterClass} so the freeze does not leak to other
+     * test classes in the same fork.
+     *
+     * <p>Why freeze: a CQL {@code DELETE} stamps its deletion's {@code localDeletionTime} from the
+     * write-time wall clock, and CQL cannot set that field. Two fixtures built a moment apart therefore
+     * carry different {@code localDeletionTime} on every deletion, so a record compare diverges on a
+     * non-data field even though the data is identical. See TESTING.md, Determinism.
+     *
+     * <p>The freeze needs {@link FreezableClock} installed as the process clock. {@code Clock.Global}
+     * sets its singleton once, from the {@code cassandra.clock} property, at class-load — before any
+     * test-class static block runs under {@code CQLTester} — so it can only be installed by a JVM
+     * property, not from test code. Ant does not forward its own {@code -D} properties into the test
+     * fork; it forwards {@code ${test.jvm.args}} explicitly (build.xml). So the property must ride
+     * {@code test.jvm.args}. This method fails loud with that exact instruction if the clock is missing,
+     * so a run without it can never pass with a false, clock-skew divergence.
+     */
+    protected static void freezeClockForByteIdenticalFixtures()
+    {
+        assertTrue("FreezableClock is not the process clock, so two rebuilt fixtures would carry " +
+                   "different localDeletionTime on every deletion and a record compare would diverge on a " +
+                   "non-data field. Run through test-isolated.sh with " +
+                   "-Dtest.jvm.args=-Dcassandra.clock=" + FreezableClock.class.getName() + " (a bare " +
+                   "-Dcassandra.clock is NOT forwarded into the test fork; it must ride test.jvm.args). " +
+                   "See TESTING.md, Determinism.",
+                   FreezableClock.isInstalled());
+        FreezableClock.freezeAt(FROZEN_FIXTURE_MILLIS);
+    }
+
+    /** Releases the wall-clock freeze installed by {@link #freezeClockForByteIdenticalFixtures}. */
+    protected static void releaseFrozenClock()
+    {
+        FreezableClock.unfreeze();
+    }
+
+    /**
+     * Isolates two runs of a NON-IDEMPOTENT read by giving each run its OWN independent, byte-identical
+     * fixture, and returns the two canonical record streams (oracle, cursor).
+     *
+     * <p>A legacy secondary-index read is not idempotent. As it reads,
+     * {@code org.apache.cassandra.index.internal.composites.CompositesSearcher#filterStaleEntries}
+     * deletes index entries the base data no longer supports (for example an entry whose partition a
+     * later partition-level deletion covers). That delete is a write to the index backing table. A
+     * differential runs the same read twice; on ONE fixture the first run's cleanup removes an entry the
+     * second run needs, so the two runs disagree even though neither path is wrong. The divergence flips
+     * direction with the read order; that flip is the signature of a destructive-read artifact, not a
+     * cursor bug. See TESTING.md, "Some reads mutate state; isolate the two runs".
+     *
+     * <p>The cleanup is NEVER suppressed; both reads exercise the real {@code filterStaleEntries}. The
+     * isolation is that the two reads run on two independent fixtures built from the same seed (with the
+     * wall clock frozen so they are byte-identical), so each read does its own cleanup on its own copy
+     * and neither alters what the other observes. This is TESTING.md's PREFERRED isolation — an
+     * independent rebuilt fixture per path — not a snapshot/restore of the backing table, which would
+     * add restore logic that could hide its own bug. The caller must build the two fixtures under
+     * {@link #freezeClockForByteIdenticalFixtures} and confirm their independence.
+     *
+     * @param oracleRead the oracle (iterator-path) read against its own fixture
+     * @param cursorRead the cursor-path read against the other, independent fixture
+     * @return a two-element list: the oracle read's records, then the cursor read's records
+     */
+    protected static List<List<String>> readsIsolatedByIndependentFixtures(Supplier<List<String>> oracleRead,
+                                                                           Supplier<List<String>> cursorRead)
+    {
+        return List.of(oracleRead.get(), cursorRead.get());
+    }
+
     protected static void assertResponseBytesEqual(byte[] iterator, byte[] cursor)
     {
         int mismatch = java.util.Arrays.mismatch(iterator, cursor);
