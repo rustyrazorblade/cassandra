@@ -719,6 +719,8 @@ public enum CassandraRelevantProperties
     TCM_USE_ATOMIC_LONG_PROCESSOR("cassandra.test.use_atomic_long_processor", "false"),
     TCM_USE_TEST_NO_OP_REPLICATOR("cassandra.test.use_no_op_replicator", "false"),
     TEST_ACCORD_STORE_THREAD_CHECKS_ENABLED("cassandra.test.accord.store.thread_checks_enabled", "true"),
+    /** Row count for the partition-aggregation differential burn test. */
+    TEST_AGGREGATION_BURN_ROWS("cassandra.test.aggregation_burn_rows", "100000"),
     /** Row count for the arena resident-sort burn test.  Raise it to sort a larger partition. */
     TEST_ARENA_BURN_ROWS("cassandra.test.arena_burn_rows", "100000"),
     /** Row count per schema for the arena sort property test. */
