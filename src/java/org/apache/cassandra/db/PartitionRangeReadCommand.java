@@ -18,6 +18,7 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -403,6 +404,18 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
         ColumnFamilyStore.ViewFragment view = cfs.select(View.selectLive(dataRange().keyRange()));
         Tracing.trace("Executing seq scan across {} sstables for {}", view.sstables.size(), dataRange().keyRange().getString(metadata().partitionKeyType));
 
+        // Cursor range read: when the flag is on and the range shape is supported, serve the merged
+        // partition stream from the cursor path instead of the InputCollector + mergeLazily assembly
+        // below.  Repaired-status tracking stays on the iterator path: the InputCollector builds a
+        // separate repaired-data digest that the single merged cursor stream cannot reproduce, so the
+        // read falls through whenever tracking is active.
+        if (DatabaseDescriptor.cursorReadsEnabled()
+            && !controller.isTrackingRepairedStatus()
+            && CursorReads.isReadSupported(this, cfs, view.sstables))
+        {
+            return queryStorageWithCursor(cfs, controller, view);
+        }
+
         // fetch data from current memtable, historical memtables, and SSTables in the correct order.
         InputCollector<UnfilteredPartitionIterator> inputCollector = iteratorsForRange(view, controller);
         try
@@ -465,6 +478,86 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
             {
                 e.addSuppressed(e1);
             }
+            throw e;
+        }
+    }
+
+    /**
+     * The cursor-served counterpart of {@link #queryStorage}: builds the SAME memtable partition
+     * iterators and selects the SAME sstables as the iterator path (so the sstable-iterated metric and
+     * the min-oldest-unrepaired-tombstone updates are identical), then produces the merged
+     * pre-purge {@link UnfilteredPartitionIterator} through {@link CursorRangeReads#rangeIterator}
+     * instead of {@code InputCollector.finalizeIterators} + {@code UnfilteredPartitionIterators.mergeLazily}.
+     * The post-merge wrapping (the sstable-iterated counting transformation and {@link #checkCacheFilter})
+     * is applied exactly as the iterator path applies it; the cursor iterator is pre-purge, like the
+     * mergeLazily output it replaces, so {@code executeLocally}'s downstream purge/limits/validators are
+     * unchanged.  Only reached when {@link CursorReads#isReadSupported} holds and repaired-status
+     * tracking is off (checked by the caller).
+     */
+    private UnfilteredPartitionIterator queryStorageWithCursor(final ColumnFamilyStore cfs,
+                                                               ReadExecutionController controller,
+                                                               ColumnFamilyStore.ViewFragment view)
+    {
+        List<UnfilteredPartitionIterator> memtableIterators = new ArrayList<>();
+        boolean handedOff = false;
+        try
+        {
+            SSTableReadsListener readCountUpdater = newReadCountUpdater();
+            for (Memtable memtable : view.memtables)
+            {
+                UnfilteredPartitionIterator iter = memtable.partitionIterator(columnFilter(), dataRange(), readCountUpdater);
+                controller.updateMinOldestUnrepairedTombstone(memtable.getMinLocalDeletionTime());
+                memtableIterators.add(RTBoundValidator.validate(iter, RTBoundValidator.Stage.MEMTABLE, false));
+            }
+
+            // Select the sstables exactly as the iterator path does, so the sstable-iterated metric and
+            // the unrepaired-tombstone bookkeeping match.  The read-count notification for each scanned
+            // sstable is fired once by the cursor scout (mirroring SSTableScanner.onScanningStarted),
+            // via the same readCountUpdater we hand to CursorRangeReads.rangeIterator.
+            List<SSTableReader> selectedSSTables = new ArrayList<>(view.sstables.size());
+            for (SSTableReader sstable : view.sstables)
+            {
+                boolean intersects = intersects(sstable);
+                boolean hasPartitionLevelDeletions = hasPartitionLevelDeletions(sstable);
+                boolean hasRequiredStatics = hasRequiredStatics(sstable);
+
+                if (!intersects && !hasPartitionLevelDeletions && !hasRequiredStatics)
+                    continue;
+
+                selectedSSTables.add(sstable);
+
+                if (!sstable.isRepaired())
+                    controller.updateMinOldestUnrepairedTombstone(sstable.getMinLocalDeletionTime());
+            }
+
+            final int finalSelectedSSTables = selectedSSTables.size();
+
+            if (finalSelectedSSTables > DatabaseDescriptor.getSSTablesPerReadLogThreshold())
+                noSpamLogger.info("The following query '{}' has read {} SSTables.", this.toCQLString(), finalSelectedSSTables);
+
+            // iterators can be empty for offline tools
+            if (memtableIterators.isEmpty() && selectedSSTables.isEmpty())
+                return EmptyIterators.unfilteredPartition(metadata());
+
+            handedOff = true; // from here on CursorRangeReads.rangeIterator owns the memtable iterators
+            UnfilteredPartitionIterator merged = CursorRangeReads.rangeIterator(this, cfs, selectedSSTables,
+                                                                                memtableIterators, readCountUpdater);
+            return checkCacheFilter(Transformation.apply(merged, new Transformation<UnfilteredRowIterator>()
+            {
+                @Override
+                protected void onClose()
+                {
+                    super.onClose();
+                    cfs.metric.updateSSTableIteratedInRangeRead(finalSelectedSSTables);
+                }
+            }), cfs);
+        }
+        catch (RuntimeException | Error e)
+        {
+            // Before hand-off we own the memtable iterators; after it, rangeIterator closes them on its
+            // own failure, so closing here too would double-close.
+            if (!handedOff)
+                CursorReads.closeAll(memtableIterators, e);
             throw e;
         }
     }

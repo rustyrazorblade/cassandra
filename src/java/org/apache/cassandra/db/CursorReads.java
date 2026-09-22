@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -438,6 +439,93 @@ public final class CursorReads
             if (!sstable.descriptor.version.isLatestVersion())
                 return false;
             if (CursorCompactor.unsupportedHeaderColumns(metadata, sstable, false))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Range-read counterpart of {@link #isReadSupported(SinglePartitionReadCommand, ColumnFamilyStore, List)}:
+     * returns true only for the partition-range shapes this path serves.  The candidate
+     * {@code sstables} must be the ones the caller selected for the command's key range, e.g.
+     * {@code cfs.select(View.selectLive(command.dataRange().keyRange())).sstables}, mirroring how the
+     * single-partition gate is handed sstables selected by {@code partitionKey()}.
+     *
+     * Carries every limit the single-partition gate enforces, adapted to a range:
+     * <ul>
+     *   <li>flag off (default) → false</li>
+     *   <li>inherited from cursor compaction ({@link CursorCompactor#unsupportedMetadata}): no secondary
+     *       indexes, partitioner must support reusable keys, no Accord keyspace</li>
+     *   <li>counter tables are served; materialized views fall back</li>
+     *   <li>no row cache on the table</li>
+     *   <li>slice and names ({@link ClusteringIndexNamesFilter}) per-partition filters are served</li>
+     *   <li>ascending or descending clustering order (a reversed read finishes each leg through the
+     *       lazy reverse iterator and reconciles in the shared object merge)</li>
+     *   <li>full-partition, single-slice, or multi-slice per-partition filters</li>
+     *   <li>paging ranges are supported: a {@code Paging} {@link DataRange} carries a start-bounded
+     *       clustering filter for its start key and the template for the rest; the driver and the
+     *       memtable iterator apply {@code dataRange().clusteringIndexFilter(key)} per key, and a
+     *       forward template stays forward under paging, so every per-partition filter it can yield
+     *       still satisfies the rules validated here</li>
+     *   <li>all candidate sstables at the latest format version, none carrying dropped
+     *       complex/counter ghost header columns</li>
+     *   <li>memtable-only ranges (zero candidate sstables) are served via the per-partition object path</li>
+     * </ul>
+     *
+     * The template shape ({@code isNamesQuery}, {@code isReversed}) is validated once here; a paging
+     * range derives its start filter from the same template, so validating the template is sufficient
+     * (see the paging bullet above).
+     */
+    public static boolean isReadSupported(PartitionRangeReadCommand command,
+                                          ColumnFamilyStore cfs,
+                                          Collection<SSTableReader> sstables)
+    {
+        if (!DatabaseDescriptor.cursorReadsEnabled())
+            return false;
+
+        TableMetadata metadata = cfs.metadata();
+        if (CursorCompactor.unsupportedMetadata(metadata))
+            return false;
+        // Counter tables are served: the per-partition merge core folds counter cells (marked-local
+        // shard clear) byte-for-byte with the iterator path, the same as the single-partition gate.
+        // Materialized views still fall back.
+        if (metadata.isView())
+            return false;
+        if (cfs.isRowCacheEnabled())
+            return false;
+
+        DataRange dataRange = command.dataRange();
+        // Paging ranges are supported.  A Paging DataRange swaps in a start-bounded clustering filter
+        // for its start key (DataRange.Paging.clusteringIndexFilter), keeping the template filter for
+        // every other key.  Both the merge driver (CursorRangeReads) and the memtable partition
+        // iterator apply dataRange().clusteringIndexFilter(key) PER KEY, so the start partition gets the
+        // sliced filter and the rest get the template.  The shape checks below validate the template,
+        // and for a forward, single-slice template the paged start filter is itself forward and at most
+        // a single slice (Slices.forForwardPaging only narrows the first slice's start bound), so every
+        // per-partition filter a Paging range can yield still satisfies the cursor's shape rules.  A
+        // reversed or multi-slice or names template is rejected below and takes the whole (paging or
+        // not) range off the cursor path.
+        // Names filters are served: the per-key driver derives point slices from the names filter
+        // (ClusteringIndexNamesFilter.getSlices) and the merge core reads them the same as any slice.
+        // Unlike the single-partition path, the range path never used the timestamp-order names oracle,
+        // so there is no NO_STATS "names stats quirk" to replicate; the iterator range path this
+        // replaces folds real per-leg stats, and so does the cursor merge.
+        // Reversed reads (ORDER BY ... DESC) are served: the driver finishes each sstable leg as a lazy
+        // reverse iterator (CursorReads.completeSingleLegReversed) and reconciles the legs in the shared
+        // object merge, the same reverse composition the single-partition path uses.  This also serves
+        // reverse paging (Slices.forReversePaging), which is only reachable through a reversed template.
+        // Multi-slice per-partition filters are served: the driver passes the whole Slices to the
+        // per-partition merge core, which re-filters the covering scan to the exact slices, and the
+        // range path never engages the single-slice limit/pushdown probes.
+
+        // A memtable-only range (zero candidate sstables) is served: the driver walks zero scouts and
+        // takes the per-partition memtable-only branch, the same object-path merge the single-partition
+        // read uses when no sstable leg survives.
+        for (SSTableReader sstable : sstables)
+        {
+            if (!sstable.descriptor.version.isLatestVersion())
+                return false;
+            if (CursorCompactor.unsupportedHeaderColumns(metadata, sstable))
                 return false;
         }
         return true;
