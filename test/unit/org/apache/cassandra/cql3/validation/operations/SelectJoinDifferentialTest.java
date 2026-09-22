@@ -27,20 +27,23 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.oracle.SqliteOracle;
+import org.apache.cassandra.cql3.oracle.SqliteOracle.Col;
 
-import static org.junit.Assert.assertEquals;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CQL_JOIN_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CQL_JOIN_MAX_ROWS;
+import static org.junit.Assert.assertEquals;
 
 /**
- * Differential oracle for the broadcast hash JOIN.
+ * Differential oracle for the broadcast hash JOIN, with SQLite as the reference engine.
  *
  * <p>The existing {@code SelectJoinTest} checks the join against hand-built expected rows.  This test
- * proves the join over random data instead.  It seeds two tables with a reproducible RNG, runs the CQL
- * join, and compares the result against an independent hash-join oracle computed in this test.  The
- * oracle is a separate implementation, so a shared bug cannot hide.</p>
+ * proves the join over random data instead.  It seeds two tables with a reproducible RNG into both
+ * Cassandra and an in-memory SQLite database, runs the CQL join and the equivalent SQL join, and
+ * compares the two result sets.  SQLite is an independent SQL engine, so a shared bug cannot hide.</p>
  *
  * <p>The schema is a probe table {@code t1(id int PK, ref int, pval text)} and a build table
  * {@code t2(bid int, sub int, bval text, PRIMARY KEY (bid, sub))}.  The join is on {@code t1.ref =
@@ -54,9 +57,9 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.CQL_JOIN_M
  */
 public class SelectJoinDifferentialTest extends CQLTester
 {
-    private static final int BURN_ROWS = Integer.getInteger("cassandra.test.join.burn.rows", 100_000);
+    private static final int BURN_ROWS = CassandraRelevantProperties.TEST_JOIN_BURN_ROWS.getInt();
 
-    // The generated table names for the current run; set by createProbeAndBuildTables.
+    // The generated Cassandra table names for the current run.
     private String t1;
     private String t2;
 
@@ -73,63 +76,31 @@ public class SelectJoinDifferentialTest extends CQLTester
         CQL_JOIN_MAX_ROWS.reset();
     }
 
-    /** A single generated probe row: a unique id, a nullable join key ref, and a text payload. */
-    private static final class ProbeRow
-    {
-        final int id;
-        final Integer ref;
-        final String pval;
-
-        ProbeRow(int id, Integer ref, String pval)
-        {
-            this.id = id;
-            this.ref = ref;
-            this.pval = pval;
-        }
-    }
-
-    /** A single generated build row: a join key bid, a unique clustering sub, and a text payload. */
-    private static final class BuildRow
-    {
-        final int bid;
-        final int sub;
-        final String bval;
-
-        BuildRow(int bid, int sub, String bval)
-        {
-            this.bid = bid;
-            this.sub = sub;
-            this.bval = bval;
-        }
-    }
-
     // --- Correctness over random data --------------------------------------------------------------
 
     /**
-     * Runs the join over several seeds at a small scale and asserts an exact match against the oracle,
-     * ignoring row order.  A range of key domains and null fractions exercises misses, one-to-one,
-     * one-to-many, and many-to-many fan-out.
+     * Runs the join over several seeds at a small scale and asserts an exact match against SQLite,
+     * ignoring row order.  A tight key domain relative to the row counts forces frequent collisions and
+     * fan-out: misses, one-to-one, one-to-many, and many-to-many.
      */
     @Test
     public void testDifferentialAcrossManySeeds() throws Throwable
     {
         for (long seed = 1; seed <= 20; seed++)
         {
-            // A tight key domain relative to the row counts forces frequent collisions and fan-out.
-            List<Object[]> expected = runAndComputeOracle(seed, 60, 40, 15, 0.15);
-            String q = joinQuery();
-            assertRowsIgnoringOrder(execute(q), expected.toArray(new Object[0][]));
+            List<Object[]> expected = seedBothEngines(seed, 60, 40, 15, 0.15);
+            assertRowsIgnoringOrder(execute(joinQuery()), expected.toArray(new Object[0][]));
         }
     }
 
     /**
      * A degenerate key domain of one: every non-null probe row matches every build row, the full cross
-     * product.  This is the worst-case fan-out and the oracle must still match exactly.
+     * product.  This is the worst-case fan-out and SQLite must still agree exactly.
      */
     @Test
     public void testDifferentialSingleKeyCrossProduct() throws Throwable
     {
-        List<Object[]> expected = runAndComputeOracle(99, 25, 20, 1, 0.10);
+        List<Object[]> expected = seedBothEngines(99, 25, 20, 1, 0.10);
         assertRowsIgnoringOrder(execute(joinQuery()), expected.toArray(new Object[0][]));
     }
 
@@ -137,8 +108,8 @@ public class SelectJoinDifferentialTest extends CQLTester
 
     /**
      * Scales the join to {@link #BURN_ROWS} probe rows and half as many build rows.  The row cap is
-     * disabled so scale alone drives the test.  The result is compared to the oracle as a multiset of
-     * canonical row strings, which stays O(n) in memory at scale.
+     * disabled so scale alone drives the test.  Both result sets are compared as a multiset of canonical
+     * row strings, which stays O(n) in memory at scale.
      */
     @Test
     public void testDifferentialBurn() throws Throwable
@@ -148,7 +119,7 @@ public class SelectJoinDifferentialTest extends CQLTester
         int probeCount = BURN_ROWS;
         int buildCount = BURN_ROWS / 2;
         // A wide key domain keeps the output near probeCount rather than exploding into a cross product.
-        List<Object[]> expected = runAndComputeOracle(20260922L, probeCount, buildCount, buildCount, 0.10);
+        List<Object[]> expected = seedBothEngines(20260922L, probeCount, buildCount, buildCount, 0.10);
 
         Map<String, Integer> expectedMultiset = new HashMap<>();
         for (Object[] r : expected)
@@ -171,8 +142,9 @@ public class SelectJoinDifferentialTest extends CQLTester
     // --- Helpers -----------------------------------------------------------------------------------
 
     /**
-     * Seeds t1 and t2 with reproducible random data, then returns the expected join output computed by
-     * an independent in-test hash join.  The tables are left in place for the caller to query.
+     * Generates reproducible random probe and build rows, inserts the same rows into Cassandra and into
+     * a fresh SQLite oracle, then returns the expected join output that SQLite computes.  The Cassandra
+     * tables are left in place for the caller to query.
      *
      * @param seed         RNG seed, so a failure reproduces exactly.
      * @param probeCount   number of probe (t1) rows; ids are 0..probeCount-1.
@@ -180,65 +152,44 @@ public class SelectJoinDifferentialTest extends CQLTester
      * @param keyDomain    join keys are drawn from [0, keyDomain); a small domain forces fan-out.
      * @param nullFraction fraction of probe rows whose ref is null (dropped by the INNER join).
      */
-    private List<Object[]> runAndComputeOracle(long seed, int probeCount, int buildCount,
-                                               int keyDomain, double nullFraction) throws Throwable
+    private List<Object[]> seedBothEngines(long seed, int probeCount, int buildCount,
+                                           int keyDomain, double nullFraction) throws Throwable
     {
-        createProbeAndBuildTables();
+        t1 = createTable("CREATE TABLE %s (id int PRIMARY KEY, ref int, pval text)");
+        t2 = createTable("CREATE TABLE %s (bid int, sub int, bval text, PRIMARY KEY (bid, sub))");
+
         Random rnd = new Random(seed);
 
-        List<ProbeRow> probe = new ArrayList<>(probeCount);
+        List<Object[]> probe = new ArrayList<>(probeCount);
         for (int id = 0; id < probeCount; id++)
         {
             Integer ref = rnd.nextDouble() < nullFraction ? null : rnd.nextInt(keyDomain);
-            ProbeRow row = new ProbeRow(id, ref, "p" + id);
-            probe.add(row);
-            if (row.ref == null)
-                execute("INSERT INTO " + fqn(t1) + " (id, pval) VALUES (?, ?)", row.id, row.pval);
-            else
-                execute("INSERT INTO " + fqn(t1) + " (id, ref, pval) VALUES (?, ?, ?)", row.id, row.ref, row.pval);
+            probe.add(new Object[]{ id, ref, "p" + id });
         }
 
-        List<BuildRow> build = new ArrayList<>(buildCount);
+        List<Object[]> build = new ArrayList<>(buildCount);
         for (int sub = 0; sub < buildCount; sub++)
+            build.add(new Object[]{ rnd.nextInt(keyDomain), sub, "b" + sub });
+
+        // Insert the same rows into Cassandra.
+        String insT1 = "INSERT INTO " + fqn(t1) + " (id, ref, pval) VALUES (?, ?, ?)";
+        for (Object[] r : probe)
+            execute(insT1, r[0], r[1], r[2]);
+        String insT2 = "INSERT INTO " + fqn(t2) + " (bid, sub, bval) VALUES (?, ?, ?)";
+        for (Object[] r : build)
+            execute(insT2, r[0], r[1], r[2]);
+
+        // Insert the same rows into SQLite and let it compute the join.
+        try (SqliteOracle oracle = new SqliteOracle())
         {
-            BuildRow row = new BuildRow(rnd.nextInt(keyDomain), sub, "b" + sub);
-            build.add(row);
-            execute("INSERT INTO " + fqn(t2) + " (bid, sub, bval) VALUES (?, ?, ?)", row.bid, row.sub, row.bval);
+            oracle.ddl("CREATE TABLE t1 (id INTEGER PRIMARY KEY, ref INTEGER, pval TEXT)");
+            oracle.ddl("CREATE TABLE t2 (bid INTEGER, sub INTEGER, bval TEXT, PRIMARY KEY (bid, sub))");
+            oracle.insert("INSERT INTO t1 (id, ref, pval) VALUES (?, ?, ?)", probe);
+            oracle.insert("INSERT INTO t2 (bid, sub, bval) VALUES (?, ?, ?)", build);
+            return oracle.query("SELECT t1.id, t1.ref, t1.pval, t2.bid, t2.sub, t2.bval"
+                                + " FROM t1 JOIN t2 ON t1.ref = t2.bid",
+                                Col.INT, Col.INT, Col.TEXT, Col.INT, Col.INT, Col.TEXT);
         }
-
-        return oracleJoin(probe, build);
-    }
-
-    /**
-     * The oracle: an independent hash join.  It buckets the build rows by bid, then for each probe row
-     * with a non-null ref it emits one output row per matching build row.  The output column order
-     * mirrors the CQL result: probe (id, ref, pval) then build (bid, sub, bval).
-     */
-    private static List<Object[]> oracleJoin(List<ProbeRow> probe, List<BuildRow> build)
-    {
-        Map<Integer, List<BuildRow>> byKey = new HashMap<>();
-        for (BuildRow b : build)
-            byKey.computeIfAbsent(b.bid, k -> new ArrayList<>()).add(b);
-
-        List<Object[]> out = new ArrayList<>();
-        for (ProbeRow p : probe)
-        {
-            if (p.ref == null)
-                continue; // INNER join drops a null join key
-            List<BuildRow> matches = byKey.get(p.ref);
-            if (matches == null)
-                continue;
-            for (BuildRow b : matches)
-                out.add(new Object[]{ p.id, p.ref, p.pval, b.bid, b.sub, b.bval });
-        }
-        return out;
-    }
-
-    private void createProbeAndBuildTables()
-    {
-        // Generated table names avoid collisions across the seed loop and across tests in this class.
-        t1 = createTable("CREATE TABLE %s (id int PRIMARY KEY, ref int, pval text)");
-        t2 = createTable("CREATE TABLE %s (bid int, sub int, bval text, PRIMARY KEY (bid, sub))");
     }
 
     private String fqn(String table)

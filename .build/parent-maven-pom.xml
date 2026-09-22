@@ -525,6 +525,13 @@
         <scope>test</scope>
       </dependency>
       <dependency>
+        <!-- Independent SQL engine used as a differential oracle in CEP tests. -->
+        <groupId>org.xerial</groupId>
+        <artifactId>sqlite-jdbc</artifactId>
+        <version>3.47.1.0</version>
+        <scope>test</scope>
+      </dependency>
+      <dependency>
         <groupId>org.apache.cassandra</groupId>
         <artifactId>dtest-api</artifactId>
         <version>0.0.18</version>
