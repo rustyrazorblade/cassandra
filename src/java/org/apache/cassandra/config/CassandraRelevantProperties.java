@@ -870,6 +870,8 @@ public enum CassandraRelevantProperties
     TEST_STRICT_RUNTIME_CHECKS("cassandra.strict.runtime.checks"),
     /** Row count for the IN-subquery differential burn test.  Raise it to scale both tables. */
     TEST_SUBQUERY_BURN_ROWS("cassandra.test.subquery_burn_rows", "100000"),
+    /** Row count for the scalar type x operation differential burn test.  Raise it to scale the burn. */
+    TEST_TYPE_MATRIX_BURN_ROWS("cassandra.test.type_matrix_burn_rows", "100000"),
     /** Not to be used in production, this causes a Netty logging handler to be added to the pipeline, which will throttle a system under any normal load. */
     TEST_UNSAFE_VERBOSE_DEBUG_CLIENT_PROTOCOL("cassandra.unsafe_verbose_debug_client_protocol"),
     TEST_USE_PREPARED("cassandra.test.use_prepared", "true"),

@@ -49,9 +49,12 @@ public final class SqliteOracle implements AutoCloseable
     /** The SQL column types the oracle can decode.  It maps each to the boxed type CQLTester expects. */
     public enum Col
     {
-        INT,    // CQL int   -> Integer
-        BIGINT, // CQL bigint -> Long
-        TEXT    // CQL text  -> String
+        INT,     // CQL int    -> Integer
+        BIGINT,  // CQL bigint -> Long
+        TEXT,    // CQL text   -> String
+        DOUBLE,  // CQL double -> Double
+        BOOLEAN, // CQL boolean -> Boolean (SQLite stores 0 or 1 in an INTEGER column)
+        BLOB     // CQL blob   -> lowercase hex String, so a byte sequence compares as plain text
     }
 
     private final Connection conn;
@@ -147,9 +150,33 @@ public final class SqliteOracle implements AutoCloseable
             }
             case TEXT:
                 return rs.getString(index); // already null when the value is SQL NULL
+            case DOUBLE:
+            {
+                double v = rs.getDouble(index);
+                return rs.wasNull() ? null : (Double) v;
+            }
+            case BOOLEAN:
+            {
+                boolean v = rs.getBoolean(index); // any non-zero INTEGER reads as true
+                return rs.wasNull() ? null : (Boolean) v;
+            }
+            case BLOB:
+            {
+                byte[] v = rs.getBytes(index);
+                return v == null ? null : toHex(v); // a hex String compares cleanly, like any other text value
+            }
             default:
                 throw new AssertionError("Unhandled column type " + col);
         }
+    }
+
+    /** Formats a byte array as a lowercase hex String, so a blob value compares as plain text. */
+    private static String toHex(byte[] bytes)
+    {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes)
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
+        return sb.toString();
     }
 
     @Override
