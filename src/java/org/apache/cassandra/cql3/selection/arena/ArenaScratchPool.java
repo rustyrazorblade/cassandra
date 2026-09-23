@@ -1029,6 +1029,13 @@ public final class ArenaScratchPool
             if (indexLowWater < capacityBytes)
                 window.asSlice(indexLowWater, capacityBytes - indexLowWater).fill((byte) 0);
 
+            // Debug-only superset check.  The two extents above are meant to cover EVERY write.  A write
+            // that bypasses the tracked API (a raw window write) would fall outside them and survive as
+            // non-zero.  When enabled, scan the whole window and fail if any byte is still non-zero, so a
+            // future leak surfaces in tests instead of silently returning a prior tenant's rows.
+            if (CassandraRelevantProperties.CASSANDRA_CQL_ARENA_DEBUG_VERIFY_ZEROING.getBoolean())
+                verifyFullyZeroed();
+
             lock.lock();
             try
             {
@@ -1044,6 +1051,33 @@ public final class ArenaScratchPool
             finally
             {
                 lock.unlock();
+            }
+        }
+
+        /**
+         * Debug-only: scan the whole window and fail if any byte is non-zero.  Called from
+         * {@link #close()} after the two touched extents are zeroed, so a pass proves the zeroed extents
+         * covered every write.  Reading untouched pages first-touches them, which commits RAM, so this is
+         * for tests only, never production.
+         */
+        private void verifyFullyZeroed()
+        {
+            long off = 0;
+            for (; off + Long.BYTES <= capacityBytes; off += Long.BYTES)
+            {
+                long v = window.get(ValueLayout.JAVA_LONG_UNALIGNED, off);
+                if (v != 0L)
+                    throw new AssertionError(String.format(
+                        "Arena window not fully zeroed on release at offset %d (0x%016x); a write escaped "
+                        + "the tracked extents [0, %d) and [%d, %d)", off, v, payloadHighWater, indexLowWater,
+                        capacityBytes));
+            }
+            for (; off < capacityBytes; off++)
+            {
+                byte b = window.get(ValueLayout.JAVA_BYTE, off);
+                if (b != 0)
+                    throw new AssertionError(String.format(
+                        "Arena window not fully zeroed on release at tail offset %d (0x%02x)", off, b));
             }
         }
 

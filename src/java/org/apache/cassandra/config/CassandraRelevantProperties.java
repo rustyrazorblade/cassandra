@@ -153,6 +153,13 @@ public enum CassandraRelevantProperties
      * per-query cap default).
      */
     CASSANDRA_CQL_ARENA_AGGREGATION_WINDOW_BYTES("cassandra.cql.arena_aggregation.window_bytes", "67108864"),
+    /**
+     * Debug-only: on window release, after zeroing the two touched extents, scan the WHOLE window and
+     * fail if any byte is non-zero.  This proves the zeroed extents are a superset of every write, so a
+     * write that bypasses the tracked API (a raw {@code window} write) cannot leak into the next tenant.
+     * OFF by default; it does a full-window scan per release, so enable it only under tests.
+     */
+    CASSANDRA_CQL_ARENA_DEBUG_VERIFY_ZEROING("cassandra.cql.arena_debug.verify_zeroing", "false"),
     /** Enable off-heap arena hash for the broadcast JOIN build side (OFF by default, rollout gate) */
     CASSANDRA_CQL_ARENA_JOIN_ENABLED("cassandra.cql.arena_join.enabled", "false"),
     /** Wall-clock cap, in ms, on the CQL in-memory transform (arena sort/materialize and join build/probe); 0 disables (default 0) */
