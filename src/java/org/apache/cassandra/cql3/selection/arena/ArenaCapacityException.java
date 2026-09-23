@@ -21,7 +21,7 @@ package org.apache.cassandra.cql3.selection.arena;
  * Internal signal that arena aggregation has exceeded capacity limits.
  * Converted to InvalidRequestException at the public API boundary.
  */
-class ArenaCapacityException extends Exception
+public class ArenaCapacityException extends Exception
 {
     public ArenaCapacityException(String message)
     {

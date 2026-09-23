@@ -153,6 +153,8 @@ public enum CassandraRelevantProperties
      * per-query cap default).
      */
     CASSANDRA_CQL_ARENA_AGGREGATION_WINDOW_BYTES("cassandra.cql.arena_aggregation.window_bytes", "67108864"),
+    /** Enable off-heap arena hash for the broadcast JOIN build side (OFF by default, rollout gate) */
+    CASSANDRA_CQL_ARENA_JOIN_ENABLED("cassandra.cql.arena_join.enabled", "false"),
     /** Wall-clock cap, in ms, on the CQL in-memory transform (arena sort/materialize and join build/probe); 0 disables (default 0) */
     CASSANDRA_CQL_TRANSFORM_TIMEOUT_MS("cassandra.cql.transform_timeout_ms", "0"),
     /**

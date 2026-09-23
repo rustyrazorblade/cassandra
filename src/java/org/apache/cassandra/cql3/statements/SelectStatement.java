@@ -735,9 +735,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         // key type keeps the general ByteBuffer map.  The JoinHashTable seam hides which one backs the
         // hash, so the build loop below keys on the raw bytes and never branches per row.
         boolean primitiveKey = joinSpec.primitiveKeyWidth > 0;
-        QueryOptions.JoinHash joinHash = primitiveKey
-                                         ? new QueryOptions.JoinHash(new QueryOptions.LongJoinHash(16))
-                                         : new QueryOptions.JoinHash(new HashMap<>());
+        boolean useArena = org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_CQL_ARENA_JOIN_ENABLED.getBoolean();
+        JoinHashTable joinHash;
+        org.apache.cassandra.cql3.selection.arena.ArenaJoinHash arenaHash = null;
         int rowCount;
 
         // Isolate the build read's client warnings from the outer client, then restore the outer state.
@@ -769,16 +769,48 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             // longer covered by the read timeout.  Arm the transform deadline so a slow build fails fast
             // instead of holding the coordinator thread and the materialized rows.
             CqlTransformDeadline buildDeadline = CqlTransformDeadline.arm();
-            int buildIndex = 0;
-            for (List<byte[]> buildRow : buildRows.rows)
+
+            if (useArena)
             {
-                if ((buildIndex++ & CqlTransformDeadline.CHECK_MASK) == 0)
-                    buildDeadline.check();
-                byte[] keyBytes = buildRow.get(joinSpec.buildKeyIndex);
-                // INNER JOIN: a null build key can never match a probe key, so drop it from the hash.
-                if (keyBytes == null)
-                    continue;
-                joinHash.getOrCreate(keyBytes).add(buildRow);
+                // Arena path: build the hash off-heap with ArenaJoinHash.
+                long maxQueryBytes = org.apache.cassandra.config.DatabaseDescriptor.getCqlArenaAggregationMaxQueryBytes();
+                long deadlineNanos = requestTime.computeDeadline(org.apache.cassandra.config.DatabaseDescriptor.getReadRpcTimeout(java.util.concurrent.TimeUnit.NANOSECONDS));
+                try
+                {
+                    arenaHash = org.apache.cassandra.cql3.selection.arena.ArenaJoinHash.build(
+                        buildRows.rows,
+                        joinSpec.buildKeyIndex,
+                        build.selection.getResultMetadata().names.size(),
+                        joinSpec.primitiveKeyWidth,
+                        maxQueryBytes,
+                        deadlineNanos);
+                    joinHash = arenaHash;
+                }
+                catch (org.apache.cassandra.cql3.selection.arena.ArenaCapacityException e)
+                {
+                    // A capacity breach is a user-facing limit: surface it as an invalid request naming
+                    // the knob to raise.
+                    throw invalidRequest(e.getMessage());
+                }
+            }
+            else
+            {
+                // On-heap path: build the hash with QueryOptions.JoinHash.
+                QueryOptions.JoinHash onHeapHash = primitiveKey
+                                                   ? new QueryOptions.JoinHash(new QueryOptions.LongJoinHash(16))
+                                                   : new QueryOptions.JoinHash(new HashMap<>());
+                int buildIndex = 0;
+                for (List<byte[]> buildRow : buildRows.rows)
+                {
+                    if ((buildIndex++ & CqlTransformDeadline.CHECK_MASK) == 0)
+                        buildDeadline.check();
+                    byte[] keyBytes = buildRow.get(joinSpec.buildKeyIndex);
+                    // INNER JOIN: a null build key can never match a probe key, so drop it from the hash.
+                    if (keyBytes == null)
+                        continue;
+                    onHeapHash.getOrCreate(keyBytes).add(buildRow);
+                }
+                joinHash = onHeapHash;
             }
         }
         finally
@@ -1560,7 +1592,21 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         // concatenated rows.  Runs after the probe rows are built and before the user LIMIT is applied,
         // so LIMIT bounds the joined output.  No-op without a JOIN.  Research POC (CQL_JOIN_ENABLED).
         if (hasJoin())
-            cqlRows = joinResults(cqlRows, options);
+        {
+            try
+            {
+                cqlRows = joinResults(cqlRows, options);
+            }
+            finally
+            {
+                // Close the arena join hash if one was used.  The hash is only needed during the join;
+                // after joinResults returns, the joined output is fully materialized and the arena scratch
+                // can be released.
+                JoinHashTable hash = options.getJoinResult();
+                if (hash instanceof org.apache.cassandra.cql3.selection.arena.ArenaJoinHash)
+                    ((org.apache.cassandra.cql3.selection.arena.ArenaJoinHash) hash).close();
+            }
+        }
 
         cqlRows.trim(userLimit);
 
