@@ -118,6 +118,15 @@ public final class ArenaJoinHash implements JoinHashTable, AutoCloseable
         this.columnCount = columnCount;
         this.primitiveKey = primitiveKeyWidth > 0;
 
+        // A bucket entry stores the record offset as a ONE-BASED signed int (0 = empty slot).  The
+        // largest stored value is recordOffset + 1, and a record offset is always below the window
+        // capacity.  If the window is 2 GiB or larger, that value overflows a signed int and the probe
+        // reads a corrupt pointer.  Reject such a window up front rather than corrupt silently.
+        if (queryScratch.space().capacity() > Integer.MAX_VALUE - 1)
+            throw new IllegalStateException(
+                "Arena JOIN window too large for a one-based 31-bit record pointer: "
+                + queryScratch.space().capacity() + " bytes (max " + (Integer.MAX_VALUE - 1) + ')');
+
         // Derive partition count from window size, targeting 512 KiB per partition (L2-resident),
         // clamped to [64, 1024].  This keeps a partition + its bucket array L2-resident.
         long windowBytes = space.capacity();
