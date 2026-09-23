@@ -240,6 +240,48 @@ public class ArenaJoinParityTest extends CQLTester
         assertEquals("Synthetic probe key: arena vs on-heap multiset", onHeapRows, arenaRows);
     }
 
+    /**
+     * Shrinking-reuse churn: run a LARGE build-side arena join, then a MUCH SMALLER one that reuses
+     * the same released scratch window.  Assert both match the on-heap reference.  This ties the
+     * byte-exact poison-reuse gate to observable JOIN output: if the large tenant's bytes leaked into
+     * the small tenant's reused window, the small join would return corrupt rows.
+     */
+    @Test
+    public void testShrinkingReuseChurn() throws Throwable
+    {
+        // Large join: many wide build rows.
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, ref int, pval text)");
+        String big1 = currentTable();
+        createTable("CREATE TABLE %s (bid int, sub int, bval text, PRIMARY KEY (bid, sub))");
+        String big2 = currentTable();
+        Random big = new Random(900);
+        seedTables(big1, big2, big, 400, 600, 120, 0.10);
+        String bigQuery = joinQuery(big1, big2);
+
+        List<String> bigOnHeap = executeToCanonical(bigQuery, false);
+        List<String> bigArena = executeToCanonical(bigQuery, true);
+        assertEquals("Large join: arena vs on-heap row count", bigOnHeap.size(), bigArena.size());
+        Collections.sort(bigOnHeap);
+        Collections.sort(bigArena);
+        assertEquals("Large join: arena vs on-heap multiset", bigOnHeap, bigArena);
+
+        // Small join: a handful of narrow rows, reusing the window the large join released.
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, ref int, pval text)");
+        String small1 = currentTable();
+        createTable("CREATE TABLE %s (bid int, sub int, bval text, PRIMARY KEY (bid, sub))");
+        String small2 = currentTable();
+        Random small = new Random(901);
+        seedTables(small1, small2, small, 6, 5, 4, 0.0);
+        String smallQuery = joinQuery(small1, small2);
+
+        List<String> smallOnHeap = executeToCanonical(smallQuery, false);
+        List<String> smallArena = executeToCanonical(smallQuery, true);
+        assertEquals("Small join after reuse: arena vs on-heap row count", smallOnHeap.size(), smallArena.size());
+        Collections.sort(smallOnHeap);
+        Collections.sort(smallArena);
+        assertEquals("Small join after reuse: arena vs on-heap multiset", smallOnHeap, smallArena);
+    }
+
     // --- Helpers -----------------------------------------------------------------------------------
 
     /**
