@@ -28,6 +28,7 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.oracle.SqliteOracle;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.test.Cursor2iSchemaGenerator.GeneratedSchema;
 
 import static org.junit.Assert.assertEquals;
 
@@ -44,9 +45,11 @@ import static org.junit.Assert.assertEquals;
  * which is what SQLite does, and the two result sets converge.  It never compares write timestamps, TTL,
  * or tombstone state; SQLite cannot model those.  See plans/cursor-2i-differential-expansion.md.</p>
  *
- * <p>This class is step 1: the skeleton.  It stands up a one-node cluster, a fixed small legacy-2i
- * schema, a handful of INSERTs, one EQ query on the indexed column, and a result compare.  Later steps
- * add the random schema, data, and query generators on top of the same seams.</p>
+ * <p>Step 1 stood up the skeleton: one fixed schema, a handful of INSERTs, one EQ query, a result
+ * compare ({@link #eqQueryOnLegacyIndexMatchesSqlite}).  Step 2 adds the schema generator
+ * ({@link Cursor2iSchemaGenerator}): {@link #generatedSchemasMatchSqlite} walks the full product of
+ * axis 1 (index target) and axis 2 (indexed column type) and runs the same fixed EQ read against each
+ * generated schema.  Later steps add the random data and query generators on the same seams.</p>
  */
 public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
 {
@@ -94,6 +97,59 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
 
             assertResultsMatch(cassandra, sqlite);
         }
+    }
+
+    /**
+     * Step 2: walk the full axis-1 x axis-2 product.  For each generated schema the harness applies the
+     * DDL, runs the fixed five-row write program on both engines, runs one EQ read on the indexed target,
+     * and compares the returned identity set.  A single failing pair names the schema that broke.
+     */
+    @Test
+    public void generatedSchemasMatchSqlite() throws Exception
+    {
+        try (Cluster cluster = builder().withNodes(1)
+                                        .withConfig(config -> config.set("default_secondary_index", "legacy_local_table")
+                                                                    .set("default_secondary_index_enabled", "true"))
+                                        .start();
+             SqliteOracle oracle = new SqliteOracle())
+        {
+            cluster.schemaChange(withKeyspace("CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"));
+
+            String keyspace = withKeyspace("%s");
+            for (GeneratedSchema schema : Cursor2iSchemaGenerator.generateProduct(keyspace))
+                runGeneratedSchema(cluster, oracle, schema);
+        }
+    }
+
+    private static void runGeneratedSchema(Cluster cluster, SqliteOracle oracle, GeneratedSchema schema)
+    {
+        if (schema.createTypeCql != null)
+            cluster.schemaChange(schema.createTypeCql);
+        cluster.schemaChange(schema.createTableCql);
+        cluster.schemaChange(schema.createIndexCql);
+
+        for (String insert : schema.insertCql)
+            cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL);
+
+        oracle.ddl(schema.createTableSqlite);
+        oracle.insert(schema.insertSqlite, schema.sqliteRows);
+
+        Object[][] cassandra = cluster.coordinator(1).execute(schema.eqQueryCql, ConsistencyLevel.ALL);
+        List<Object[]> sqlite = oracle.query(schema.eqQuerySqlite, SqliteOracle.Col.INT);
+
+        List<Integer> left = ids(Arrays.asList(cassandra));
+        List<Integer> right = ids(sqlite);
+        assertEquals("EQ result mismatch for schema " + schema.describe(), right, left);
+    }
+
+    /** Collects the single projected int id from each row into a sorted list; a 2i read has no order. */
+    private static List<Integer> ids(List<Object[]> rows)
+    {
+        List<Integer> out = new ArrayList<>(rows.size());
+        for (Object[] row : rows)
+            out.add((Integer) row[0]);
+        Collections.sort(out);
+        return out;
     }
 
     /**
