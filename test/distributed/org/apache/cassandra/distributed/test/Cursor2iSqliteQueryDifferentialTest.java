@@ -30,6 +30,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.oracle.SqliteOracle;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.test.Cursor2iCollectionGenerator.GeneratedCollection;
 import org.apache.cassandra.distributed.test.Cursor2iSchemaGenerator.GeneratedSchema;
 
 import static org.junit.Assert.assertEquals;
@@ -74,6 +75,8 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
     private static final int GATED_DISTINCT_VALUES = 4;
     /** A fixed seed, so the gated run is deterministic and any failure is reproducible. */
     private static final long GATED_SEED = 21706_00003L;
+    /** The gated row count for the collection schemas; small, so the collection family runs fast. */
+    private static final int COLLECTION_ROW_COUNT = 60;
 
     @Test
     public void eqQueryOnLegacyIndexMatchesSqlite() throws Exception
@@ -245,6 +248,120 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
             List<Object[]> sqlite = oracle.query(query.sqliteCql, cols);
             assertEquals("result mismatch for schema " + schema.describe() + " shape " + query.label + ": " + query.cassandraCql,
                          identities(sqlite, width), identities(Arrays.asList(cassandra), width));
+        }
+    }
+
+    /**
+     * Step 7: the axis-1 collection family.  For each collection target (map keys, map values, map
+     * entries, set values, list values) the harness applies the DDL and the legacy index, loads random
+     * collections on both engines, flushes, then runs every CONTAINS / CONTAINS KEY / entry read and
+     * compares the returned id set.  The oracle models a collection with a child table, one row per
+     * element, so a membership read maps to a row filter.
+     */
+    @Test
+    public void generatedCollectionSchemasMatchSqlite() throws Exception
+    {
+        try (Cluster cluster = builder().withNodes(1)
+                                        .withConfig(config -> config.set("default_secondary_index", "legacy_local_table")
+                                                                    .set("default_secondary_index_enabled", "true")
+                                                                    .set("cursor_reads_enabled", "true"))
+                                        .start();
+             SqliteOracle oracle = new SqliteOracle())
+        {
+            cluster.schemaChange(withKeyspace("CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"));
+
+            String keyspace = withKeyspace("%s");
+            for (GeneratedCollection coll : Cursor2iCollectionGenerator.generateProduct(keyspace, COLLECTION_ROW_COUNT, GATED_SEED))
+                runCollectionSchema(cluster, oracle, coll);
+        }
+    }
+
+    private static void runCollectionSchema(Cluster cluster, SqliteOracle oracle, GeneratedCollection coll)
+    {
+        cluster.schemaChange(coll.createTableCql);
+        cluster.schemaChange(coll.createIndexCql);
+
+        for (String insert : coll.cassandraInserts)
+            cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL);
+
+        // Flush so the CONTAINS read runs against an on-disk sstable, not the memtable.
+        cluster.get(1).flush(KEYSPACE);
+
+        oracle.ddl(coll.createChildTableSqlite);
+        oracle.insert(coll.insertChildSqlite, coll.childRows);
+
+        for (Cursor2iCollectionGenerator.QueryCase query : coll.queries)
+        {
+            Object[][] cassandra = cluster.coordinator(1).execute(query.cassandraCql, ConsistencyLevel.ALL);
+            List<Object[]> sqlite = oracle.query(query.sqliteCql, SqliteOracle.Col.INT);
+            assertEquals("collection result mismatch for " + coll.describe() + " shape " + query.label + ": " + query.cassandraCql,
+                         ids(sqlite), ids(Arrays.asList(cassandra)));
+        }
+    }
+
+    /**
+     * Step 7: the one allowed iterator fallback (plans/cursor-2i-differential-expansion.md).  A collection
+     * column dropped and re-added is the single case where the cursor read path falls back to the iterator:
+     * upstream cannot give the cursor path parity for a re-added collection, so the read takes the iterator.
+     * This is marked, not hidden.  The case is named, and the result must still be correct through the
+     * fallback, which this test proves against the oracle.
+     */
+    @Test
+    public void collectionDropAndReaddTakesIteratorFallback() throws Exception
+    {
+        try (Cluster cluster = builder().withNodes(1)
+                                        .withConfig(config -> config.set("default_secondary_index", "legacy_local_table")
+                                                                    .set("default_secondary_index_enabled", "true")
+                                                                    .set("cursor_reads_enabled", "true"))
+                                        .start();
+             SqliteOracle oracle = new SqliteOracle())
+        {
+            cluster.schemaChange(withKeyspace("CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"));
+
+            String keyspace = withKeyspace("%s");
+            String table = keyspace + ".coll_dr";
+            String index = "coll_dr_idx";
+
+            cluster.schemaChange("CREATE TABLE " + table + " (id int PRIMARY KEY, m map<int, int>)");
+            cluster.schemaChange("CREATE INDEX " + index + " ON " + table + " (values(m)) USING 'legacy_local_table'");
+            oracle.ddl("CREATE TABLE coll_dr (id INTEGER, v INTEGER)");
+
+            // A throwaway load: this data is dropped with the column below.
+            for (int id = 0; id < 5; id++)
+                cluster.coordinator(1).execute("INSERT INTO " + table + " (id, m) VALUES (" + id + ", {100: 10, 101: 11})",
+                                               ConsistencyLevel.ALL);
+            cluster.get(1).flush(KEYSPACE);
+
+            // Drop and re-add the collection column, then rebuild the index.  A column carrying an index
+            // cannot be dropped, so the index goes first.  The re-added column keeps the same type.
+            cluster.schemaChange("DROP INDEX " + keyspace + '.' + index);
+            cluster.schemaChange("ALTER TABLE " + table + " DROP m");
+            cluster.schemaChange("ALTER TABLE " + table + " ADD m map<int, int>");
+            cluster.schemaChange("CREATE INDEX " + index + " ON " + table + " (values(m)) USING 'legacy_local_table'");
+
+            // The queryable load: fresh collections in the re-added column, mirrored to the oracle.
+            int[][] fresh = { { 0, 10, 11 }, { 1, 11, 12 }, { 2, 12, 13 }, { 3, 10, 12 }, { 4, 13, 13 } };
+            List<Object[]> childRows = new ArrayList<>();
+            for (int[] r : fresh)
+            {
+                cluster.coordinator(1).execute("INSERT INTO " + table + " (id, m) VALUES (" + r[0] + ", {100: " + r[1] + ", 101: " + r[2] + "})",
+                                               ConsistencyLevel.ALL);
+                childRows.add(new Object[]{ r[0], r[1] });
+                childRows.add(new Object[]{ r[0], r[2] });
+            }
+            oracle.insert("INSERT INTO coll_dr (id, v) VALUES (?, ?)", childRows);
+            cluster.get(1).flush(KEYSPACE);
+
+            // The marked read: the cursor path serves this through the iterator fallback; the id set must
+            // still match the oracle.
+            for (int v : new int[]{ 10, 11, 12, 13 })
+            {
+                Object[][] cassandra = cluster.coordinator(1).execute("SELECT id FROM " + table + " WHERE m CONTAINS " + v,
+                                                                      ConsistencyLevel.ALL);
+                List<Object[]> sqlite = oracle.query("SELECT DISTINCT id FROM coll_dr WHERE v = " + v, SqliteOracle.Col.INT);
+                assertEquals("drop-readd collection CONTAINS " + v + " (allowed iterator fallback)",
+                             ids(sqlite), ids(Arrays.asList(cassandra)));
+            }
         }
     }
 
