@@ -492,3 +492,42 @@ through `testclasslist` / `testclasslist-latest`, forward the same `test.jvm.arg
 The frozen-clock differential then runs in the batch, and every other class sees real time as before.
 Without that arg the batch runs every other cursor class normally, but the frozen-clock differential
 fails its guard.
+
+## Cursor 2i SQLite query differential: the soak mode
+
+`Cursor2iSqliteQueryDifferentialTest` is the Layer B query-result differential for legacy-2i reads on
+the cursor path. It runs real CQL through the cursor read path and compares each result set against an
+in-memory SQLite oracle. The `@Test` methods form the per-commit gate. `randomizedSoakMatchesSqlite`
+adds a days-long run mode on top of the same generators.
+
+The soak is a seeded fuzz loop. Each example uses a fresh seed, a fresh cluster, and a fresh oracle,
+and runs the full scalar product and the collection family. The example tears down before the next, so
+memory stays bounded across a long run. The loop runs until the duration budget expires. A found bug
+becomes a pinned seed: the base seed and the failing example's seed are in the failure message.
+
+Four knobs drive the soak. Each is a system property. The isolated harness does NOT forward a bare
+`-Dcassandra.*` into the test fork, so pass them through `test.jvm.args`, the same way the frozen clock
+above does:
+
+- `cassandra.test.cursor2i.duration_seconds`: the budget. Zero (the default) runs one small smoke
+  example, so the gate exercises the loop without a long wait. A positive value runs the loop until the
+  budget expires.
+- `cassandra.test.cursor2i.rows`: the row count per schema.
+- `cassandra.test.cursor2i.distinct`: the value-class count per schema.
+- `cassandra.test.cursor2i.seed`: the base seed. Example n uses base + n.
+
+Run a soak like this:
+
+    ../../test-isolated.sh test-jvm-dtest-some \
+        -Dtest.name=org.apache.cassandra.distributed.test.Cursor2iSqliteQueryDifferentialTest \
+        -Dtest.methods=randomizedSoakMatchesSqlite \
+        -Dtest.jvm.args="-Dcassandra.test.cursor2i.duration_seconds=86400 \
+                         -Dcassandra.test.cursor2i.rows=100000 \
+                         -Dcassandra.test.cursor2i.seed=1"
+
+The row count has a limit. The data generators materialize every insert and every oracle row into
+in-memory lists sized to the row count. So one example's heap grows with the row count. The plan's
+target of 10,000,000 rows is not runnable with these generators; the default soak row count is 100,000,
+which is the burn-test floor and stays within heap. A true multi-million-row soak needs a streaming
+generator that builds and runs each row without holding the whole load in memory. That is a separate
+concern, not part of this harness yet.

@@ -23,8 +23,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.oracle.SqliteOracle;
@@ -33,6 +36,10 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.Cursor2iCollectionGenerator.GeneratedCollection;
 import org.apache.cassandra.distributed.test.Cursor2iSchemaGenerator.GeneratedSchema;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CURSOR2I_DISTINCT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CURSOR2I_DURATION_SECONDS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CURSOR2I_ROWS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CURSOR2I_SEED;
 import static org.junit.Assert.assertEquals;
 
 /**
@@ -69,6 +76,8 @@ import static org.junit.Assert.assertEquals;
  */
 public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
 {
+    private static final Logger logger = LoggerFactory.getLogger(Cursor2iSqliteQueryDifferentialTest.class);
+
     /** The gated row count: small, so the full schema product runs fast.  The long-run count is a knob. */
     private static final int GATED_ROW_COUNT = 100;
     /** The gated value-class count, capped per type at the type's value-domain size. */
@@ -77,6 +86,17 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
     private static final long GATED_SEED = 21706_00003L;
     /** The gated row count for the collection schemas; small, so the collection family runs fast. */
     private static final int COLLECTION_ROW_COUNT = 60;
+
+    // Step 8: the days-long run mode.  The soak test reads its knobs from CassandraRelevantProperties
+    // (TEST_CURSOR2I_*).  The isolated harness does not forward a bare -Dcassandra.* to the fork, so pass
+    // them through -Dtest.jvm.args; see TESTING.md.
+    // The soak row count default.  The plan's target is 10,000,000, but the current data generators
+    // materialize every insert and every oracle row into in-memory lists, so a run is bounded by heap,
+    // not by design.  100,000 (the burn-test floor) runs within heap.  A true multi-million-row soak
+    // needs a streaming generator; that is a separate concern.  See TESTING.md.
+    private static final int SOAK_ROW_COUNT = 100_000;
+    /** The smoke example row count: tiny, so the default gate run stays fast. */
+    private static final int SOAK_SMOKE_ROWS = 20;
 
     @Test
     public void eqQueryOnLegacyIndexMatchesSqlite() throws Exception
@@ -362,6 +382,76 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
                 assertEquals("drop-readd collection CONTAINS " + v + " (allowed iterator fallback)",
                              ids(sqlite), ids(Arrays.asList(cassandra)));
             }
+        }
+    }
+
+    /**
+     * Step 8: the days-long run mode.  This is a seeded fuzz loop.  Each example uses a fresh seed, a fresh
+     * cluster, and a fresh oracle, and runs the full scalar product and the collection family; the example
+     * is torn down before the next, so memory stays bounded across a long run.  The loop runs until the
+     * duration budget expires.
+     *
+     * <p>With no knob set, the budget is zero, so the loop runs exactly one small smoke example; the gate
+     * exercises the soak code path on every run without a long wait.  A real soak sets the knobs through
+     * {@code -Dtest.jvm.args}; see TESTING.md.  A found bug becomes a pinned seed: the base seed and the
+     * failing example's seed are in the failure message and the log.</p>
+     */
+    @Test
+    public void randomizedSoakMatchesSqlite() throws Exception
+    {
+        long durationSeconds = TEST_CURSOR2I_DURATION_SECONDS.getLong(0L);
+        int rows = TEST_CURSOR2I_ROWS.getInt(durationSeconds > 0 ? SOAK_ROW_COUNT : SOAK_SMOKE_ROWS);
+        int distinct = TEST_CURSOR2I_DISTINCT.getInt(GATED_DISTINCT_VALUES);
+        long baseSeed = TEST_CURSOR2I_SEED.getLong(GATED_SEED);
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(durationSeconds);
+        long examples = 0;
+        long seed = baseSeed;
+
+        // A do-while runs at least one example, so the zero-budget gate still exercises the loop.
+        do
+        {
+            long exampleSeed = seed++;
+            logger.info("cursor2i soak: example {} at seed {} (rows={}, distinct={})", examples, exampleSeed, rows, distinct);
+            try
+            {
+                runSoakExample(exampleSeed, rows, distinct);
+            }
+            catch (AssertionError e)
+            {
+                throw new AssertionError("cursor2i soak failed at seed " + exampleSeed
+                                         + " (rows=" + rows + ", distinct=" + distinct + ", base seed " + baseSeed + ')', e);
+            }
+            examples++;
+        }
+        while (System.nanoTime() < deadline);
+
+        logger.info("cursor2i soak complete: {} example(s), base seed {}, budget {}s", examples, baseSeed, durationSeconds);
+    }
+
+    /**
+     * Runs one soak example against its own cluster and oracle, so the example tears down cleanly.  The
+     * example covers the scalar family (the full axis-1 x axis-2 product with random data and every read
+     * shape) and the collection family.
+     */
+    private void runSoakExample(long seed, int rows, int distinct) throws Exception
+    {
+        try (Cluster cluster = builder().withNodes(1)
+                                        .withConfig(config -> config.set("default_secondary_index", "legacy_local_table")
+                                                                    .set("default_secondary_index_enabled", "true")
+                                                                    .set("cursor_reads_enabled", "true"))
+                                        .start();
+             SqliteOracle oracle = new SqliteOracle())
+        {
+            cluster.schemaChange(withKeyspace("CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"));
+
+            String keyspace = withKeyspace("%s");
+            for (GeneratedSchema schema : Cursor2iSchemaGenerator.generateProduct(keyspace))
+                runRandomDataSchema(cluster, oracle, schema, rows, distinct, seed);
+
+            int collectionRows = Math.min(rows, COLLECTION_ROW_COUNT);
+            for (GeneratedCollection coll : Cursor2iCollectionGenerator.generateProduct(keyspace, collectionRows, seed))
+                runCollectionSchema(cluster, oracle, coll);
         }
     }
 

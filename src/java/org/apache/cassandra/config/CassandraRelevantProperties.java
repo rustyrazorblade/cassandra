@@ -661,6 +661,14 @@ public enum CassandraRelevantProperties
     TEST_COMPACTION_BURN_TARGET_ROWS("cassandra.test.compaction_burn_target_rows", "0"),
     TEST_COMPRESSION("cassandra.test.compression"),
     TEST_COMPRESSION_ALGO("cassandra.test.compression.algo", "lz4"),
+    /** Value-class count per schema for the cursor 2i SQLite query differential soak. */
+    TEST_CURSOR2I_DISTINCT("cassandra.test.cursor2i.distinct"),
+    /** Budget in seconds for the cursor 2i SQLite query differential soak; zero runs one smoke example. */
+    TEST_CURSOR2I_DURATION_SECONDS("cassandra.test.cursor2i.duration_seconds"),
+    /** Row count per schema for the cursor 2i SQLite query differential soak. */
+    TEST_CURSOR2I_ROWS("cassandra.test.cursor2i.rows"),
+    /** Base seed for the cursor 2i SQLite query differential soak; example n uses base + n. */
+    TEST_CURSOR2I_SEED("cassandra.test.cursor2i.seed"),
     TEST_DEBUG_REF_COUNT("cassandra.debugrefcount"),
     TEST_DEBUG_REF_EVENTS("cassandra.debug.refevents"),
     /**
