@@ -137,6 +137,11 @@ public class SelectJoinDifferentialTest extends CQLTester
 
         assertEquals("joined row count", expected.size(), actualCount);
         assertEquals("joined row multiset", expectedMultiset, actualMultiset);
+
+        // Re-run the query so a profiler samples the join path, not the one-time seeding.  No-op by default.
+        int reps = CassandraRelevantProperties.TEST_PROFILE_QUERY_REPS.getInt();
+        for (int i = 0; i < reps; i++)
+            execute(joinQuery());
     }
 
     // --- Helpers -----------------------------------------------------------------------------------

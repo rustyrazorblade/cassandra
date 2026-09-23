@@ -120,6 +120,11 @@ public class SelectCaseDifferentialTest extends CQLTester
 
         assertEquals("projected row count", expected.size(), actualCount);
         assertEquals("projected row multiset", expectedMultiset, actualMultiset);
+
+        // Re-run the query so a profiler samples the expression path, not the one-time seeding.  No-op by default.
+        int reps = CassandraRelevantProperties.TEST_PROFILE_QUERY_REPS.getInt();
+        for (int i = 0; i < reps; i++)
+            execute(caseQuery(SIMPLE));
     }
 
     // --- Helpers -----------------------------------------------------------------------------------

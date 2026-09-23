@@ -128,6 +128,11 @@ public class SelectArenaOrderByDifferentialTest extends CQLTester
         assertRowsInOrder(execute(orderByQuery("ASC")), expected);
         // seedDistinct returns the ASC oracle; the ASC assertion above uses it.
         assertEquals("expected burn size", BURN_ROWS, expected.size());
+
+        // Re-run the query so a profiler samples the sort path, not the one-time seeding.  No-op by default.
+        int reps = CassandraRelevantProperties.TEST_PROFILE_QUERY_REPS.getInt();
+        for (int i = 0; i < reps; i++)
+            execute(orderByQuery("ASC"));
     }
 
     // --- Helpers -----------------------------------------------------------------------------------

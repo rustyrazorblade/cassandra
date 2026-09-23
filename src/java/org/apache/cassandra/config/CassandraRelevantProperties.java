@@ -835,6 +835,9 @@ public enum CassandraRelevantProperties
     TEST_ORDER_BY_BURN_ROWS("cassandra.test.order_by_burn_rows", "100000"),
     TEST_ORG_CAFFINITAS_OHC_SEGMENTCOUNT("org.caffinitas.ohc.segmentCount"),
     TEST_PRESERVE_THREAD_CREATION_STACKTRACE("cassandra.test.preserve_thread_creation_stacktrace", "false"),
+    /** Extra query repetitions a differential burn runs after loading, so a profiler samples the
+     * query path rather than the one-time seeding.  Default 0 leaves correctness runs unchanged. */
+    TEST_PROFILE_QUERY_REPS("cassandra.test.profile_query_reps", "0"),
     TEST_RANDOM_SEED("cassandra.test.random.seed"),
     TEST_RANGE_EXPENSIVE_CHECKS("cassandra.test.range_expensive_checks"),
     TEST_READ_ITERATION_DELAY_MS("cassandra.test.read_iteration_delay_ms", "0"),

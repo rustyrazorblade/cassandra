@@ -114,6 +114,11 @@ public class SelectAggregationDifferentialTest extends CQLTester
 
         assertEquals("group count", expected.size(), actualCount);
         assertEquals("grouped aggregate multiset", expectedMultiset, actualMultiset);
+
+        // Re-run the query so a profiler samples the aggregation path, not the one-time seeding.  No-op by default.
+        int reps = CassandraRelevantProperties.TEST_PROFILE_QUERY_REPS.getInt();
+        for (int i = 0; i < reps; i++)
+            execute(groupByQuery());
     }
 
     // --- Helpers -----------------------------------------------------------------------------------

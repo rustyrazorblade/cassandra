@@ -98,6 +98,11 @@ public class JsonbDifferentialTest extends CQLTester
 
         assertEquals("extracted row count", expected.size(), actualCount);
         assertEquals("extracted row multiset", expectedMultiset, actualMultiset);
+
+        // Re-run the query so a profiler samples the jsonb function path, not the one-time seeding.  No-op by default.
+        int reps = CassandraRelevantProperties.TEST_PROFILE_QUERY_REPS.getInt();
+        for (int i = 0; i < reps; i++)
+            execute(getTextQuery());
     }
 
     // --- jsonb_array_length -------------------------------------------------------------------------

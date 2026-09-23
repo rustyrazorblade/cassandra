@@ -114,6 +114,11 @@ public class SelectWindowFunctionDifferentialTest extends CQLTester
 
         assertEquals("ranked row count", expected.size(), actualCount);
         assertEquals("ranked row multiset", expectedMultiset, actualMultiset);
+
+        // Re-run the query so a profiler samples the window path, not the one-time seeding.  No-op by default.
+        int reps = CassandraRelevantProperties.TEST_PROFILE_QUERY_REPS.getInt();
+        for (int i = 0; i < reps; i++)
+            execute(rankQuery("ASC"));
     }
 
     // --- Helpers -----------------------------------------------------------------------------------

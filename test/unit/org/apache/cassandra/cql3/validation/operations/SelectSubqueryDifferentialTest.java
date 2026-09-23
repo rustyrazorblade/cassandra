@@ -123,6 +123,11 @@ public class SelectSubqueryDifferentialTest extends CQLTester
 
         assertEquals("no duplicate outer rows", expectedPks.size(), actualCount);
         assertEquals("matched pk set", expectedPks, actualPks);
+
+        // Re-run the query so a profiler samples the subquery path, not the one-time seeding.  No-op by default.
+        int reps = CassandraRelevantProperties.TEST_PROFILE_QUERY_REPS.getInt();
+        for (int i = 0; i < reps; i++)
+            execute(subqueryQuery());
     }
 
     // --- Helpers -----------------------------------------------------------------------------------
