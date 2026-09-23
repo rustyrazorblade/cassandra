@@ -50,10 +50,10 @@ import static org.junit.Assert.assertEquals;
  * compare ({@link #eqQueryOnLegacyIndexMatchesSqlite}).  Step 2 adds the schema generator
  * ({@link Cursor2iSchemaGenerator}): {@link #generatedSchemasMatchSqlite} walks the full product of
  * axis 1 (index target) and axis 2 (indexed column type) and runs the same fixed EQ read against each
- * generated schema.  Step 3 adds the data generator ({@link Cursor2iDataGenerator}):
- * {@link #generatedSchemasWithRandomDataMatchSqlite} loads random data at scale into each generated
- * schema and runs one EQ read per value class.  Later steps add the random query generator on the same
- * seams.</p>
+ * generated schema.  Step 3 adds the data generator ({@link Cursor2iDataGenerator}): it loads random data
+ * at scale into each generated schema.  Step 4 adds the query generator ({@link Cursor2iQueryGenerator}):
+ * {@link #generatedSchemasWithRandomDataMatchSqlite} runs every valid read shape (axis 3) against the
+ * random data and compares the identity set of each.</p>
  *
  * <p>The row count and the value-class count are knobs: the parameters of
  * {@link Cursor2iDataGenerator#generate}.  The gated test passes small constants so it stays fast across
@@ -159,10 +159,11 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
     }
 
     /**
-     * Step 3: load random data at scale, then read every value class.  For each generated schema the
-     * harness applies the DDL, runs the random write program in program order on both engines, then runs
-     * one EQ read per value class and compares the returned identity set.  The row count and value-class
-     * count are knobs; the gated defaults stay small so the full product runs fast.
+     * Steps 3 and 4: load random data at scale, then run every valid read shape.  For each generated
+     * schema the harness applies the DDL and any extra index a shape needs, runs the random write program
+     * in program order on both engines, then runs each generated read shape and compares the returned
+     * identity set.  The row count and value-class count are knobs; the gated defaults stay small so the
+     * full product runs fast.
      */
     @Test
     public void generatedSchemasWithRandomDataMatchSqlite() throws Exception
@@ -194,6 +195,11 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
         cluster.schemaChange(schema.createIndexCql);
 
         Cursor2iDataGenerator.GeneratedData data = Cursor2iDataGenerator.generate(schema, rows, distinct, seed);
+        Cursor2iQueryGenerator.GeneratedQueries reads = Cursor2iQueryGenerator.generate(schema, distinct);
+
+        // The second index some read shapes need must exist before the writes, so the writes index into it.
+        for (String extraIndex : reads.extraIndexes)
+            cluster.schemaChange(extraIndex);
 
         for (String insert : data.cassandraInserts)
             cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL);
@@ -205,11 +211,11 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
         SqliteOracle.Col[] cols = new SqliteOracle.Col[width];
         Arrays.fill(cols, SqliteOracle.Col.INT);
 
-        for (Cursor2iDataGenerator.QueryCase query : data.queries)
+        for (Cursor2iQueryGenerator.QueryCase query : reads.queries)
         {
             Object[][] cassandra = cluster.coordinator(1).execute(query.cassandraCql, ConsistencyLevel.ALL);
             List<Object[]> sqlite = oracle.query(query.sqliteCql, cols);
-            assertEquals("EQ result mismatch for schema " + schema.describe() + " query " + query.cassandraCql,
+            assertEquals("result mismatch for schema " + schema.describe() + " shape " + query.label + ": " + query.cassandraCql,
                          identities(sqlite, width), identities(Arrays.asList(cassandra), width));
         }
     }
