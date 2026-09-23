@@ -21,6 +21,7 @@ package org.apache.cassandra.distributed.test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 
 import org.junit.Test;
@@ -49,10 +50,25 @@ import static org.junit.Assert.assertEquals;
  * compare ({@link #eqQueryOnLegacyIndexMatchesSqlite}).  Step 2 adds the schema generator
  * ({@link Cursor2iSchemaGenerator}): {@link #generatedSchemasMatchSqlite} walks the full product of
  * axis 1 (index target) and axis 2 (indexed column type) and runs the same fixed EQ read against each
- * generated schema.  Later steps add the random data and query generators on the same seams.</p>
+ * generated schema.  Step 3 adds the data generator ({@link Cursor2iDataGenerator}):
+ * {@link #generatedSchemasWithRandomDataMatchSqlite} loads random data at scale into each generated
+ * schema and runs one EQ read per value class.  Later steps add the random query generator on the same
+ * seams.</p>
+ *
+ * <p>The row count and the value-class count are knobs: the parameters of
+ * {@link Cursor2iDataGenerator#generate}.  The gated test passes small constants so it stays fast across
+ * the full schema product.  The plan's 10,000,000-row default is the days-long run mode's default, wired
+ * in a later step, not this per-commit gate's.</p>
  */
 public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
 {
+    /** The gated row count: small, so the full schema product runs fast.  The long-run count is a knob. */
+    private static final int GATED_ROW_COUNT = 100;
+    /** The gated value-class count, capped per type at the type's value-domain size. */
+    private static final int GATED_DISTINCT_VALUES = 4;
+    /** A fixed seed, so the gated run is deterministic and any failure is reproducible. */
+    private static final long GATED_SEED = 21706_00003L;
+
     @Test
     public void eqQueryOnLegacyIndexMatchesSqlite() throws Exception
     {
@@ -141,6 +157,88 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
         List<Integer> right = ids(sqlite);
         assertEquals("EQ result mismatch for schema " + schema.describe(), right, left);
     }
+
+    /**
+     * Step 3: load random data at scale, then read every value class.  For each generated schema the
+     * harness applies the DDL, runs the random write program in program order on both engines, then runs
+     * one EQ read per value class and compares the returned identity set.  The row count and value-class
+     * count are knobs; the gated defaults stay small so the full product runs fast.
+     */
+    @Test
+    public void generatedSchemasWithRandomDataMatchSqlite() throws Exception
+    {
+        int rows = GATED_ROW_COUNT;
+        int distinct = GATED_DISTINCT_VALUES;
+        long seed = GATED_SEED;
+
+        try (Cluster cluster = builder().withNodes(1)
+                                        .withConfig(config -> config.set("default_secondary_index", "legacy_local_table")
+                                                                    .set("default_secondary_index_enabled", "true"))
+                                        .start();
+             SqliteOracle oracle = new SqliteOracle())
+        {
+            cluster.schemaChange(withKeyspace("CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"));
+
+            String keyspace = withKeyspace("%s");
+            for (GeneratedSchema schema : Cursor2iSchemaGenerator.generateProduct(keyspace))
+                runRandomDataSchema(cluster, oracle, schema, rows, distinct, seed);
+        }
+    }
+
+    private static void runRandomDataSchema(Cluster cluster, SqliteOracle oracle, GeneratedSchema schema,
+                                            int rows, int distinct, long seed)
+    {
+        if (schema.createTypeCql != null)
+            cluster.schemaChange(schema.createTypeCql);
+        cluster.schemaChange(schema.createTableCql);
+        cluster.schemaChange(schema.createIndexCql);
+
+        Cursor2iDataGenerator.GeneratedData data = Cursor2iDataGenerator.generate(schema, rows, distinct, seed);
+
+        for (String insert : data.cassandraInserts)
+            cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL);
+
+        oracle.ddl(data.createTableSqlite);
+        oracle.insert(data.insertSqlite, data.sqliteRows);
+
+        int width = data.identityColumns.size();
+        SqliteOracle.Col[] cols = new SqliteOracle.Col[width];
+        Arrays.fill(cols, SqliteOracle.Col.INT);
+
+        for (Cursor2iDataGenerator.QueryCase query : data.queries)
+        {
+            Object[][] cassandra = cluster.coordinator(1).execute(query.cassandraCql, ConsistencyLevel.ALL);
+            List<Object[]> sqlite = oracle.query(query.sqliteCql, cols);
+            assertEquals("EQ result mismatch for schema " + schema.describe() + " query " + query.cassandraCql,
+                         identities(sqlite, width), identities(Arrays.asList(cassandra), width));
+        }
+    }
+
+    /** Collects the projected int identity columns of each row into a sorted list; a 2i read has no order. */
+    private static List<List<Integer>> identities(List<Object[]> rows, int width)
+    {
+        List<List<Integer>> out = new ArrayList<>(rows.size());
+        for (Object[] row : rows)
+        {
+            List<Integer> identity = new ArrayList<>(width);
+            for (int i = 0; i < width; i++)
+                identity.add((Integer) row[i]);
+            out.add(identity);
+        }
+        out.sort(IDENTITY_ORDER);
+        return out;
+    }
+
+    /** Lexicographic order over the int identity columns, so two result sets compare as sorted lists. */
+    private static final Comparator<List<Integer>> IDENTITY_ORDER = (a, b) -> {
+        for (int i = 0; i < a.size(); i++)
+        {
+            int cmp = Integer.compare(a.get(i), b.get(i));
+            if (cmp != 0)
+                return cmp;
+        }
+        return 0;
+    };
 
     /** Collects the single projected int id from each row into a sorted list; a 2i read has no order. */
     private static List<Integer> ids(List<Object[]> rows)
