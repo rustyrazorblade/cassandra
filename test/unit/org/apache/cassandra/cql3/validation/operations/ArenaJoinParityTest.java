@@ -74,7 +74,7 @@ public class ArenaJoinParityTest extends CQLTester
         Random rng = new Random(100);
         seedTables(t1, t2, rng, 50, 40, 15, 0.15);
 
-        String query = String.format("SELECT t1.id, t1.ref, t1.pval, t2.bid, t2.sub, t2.bval FROM %s t1 JOIN %s t2 ON t1.ref = t2.bid", t1, t2);
+        String query = joinQuery(t1, t2);
 
         List<String> onHeapRows = executeToCanonical(query, false);
         List<String> arenaRows = executeToCanonical(query, true);
@@ -99,7 +99,7 @@ public class ArenaJoinParityTest extends CQLTester
         Random rng = new Random(200);
         seedTablesLong(t1, t2, rng, 50, 40, 15, 0.15);
 
-        String query = String.format("SELECT t1.id, t1.ref, t1.pval, t2.bid, t2.sub, t2.bval FROM %s t1 JOIN %s t2 ON t1.ref = t2.bid", t1, t2);
+        String query = joinQuery(t1, t2);
 
         List<String> onHeapRows = executeToCanonical(query, false);
         List<String> arenaRows = executeToCanonical(query, true);
@@ -124,7 +124,7 @@ public class ArenaJoinParityTest extends CQLTester
         Random rng = new Random(300);
         seedTablesText(t1, t2, rng, 50, 40, 15, 0.15);
 
-        String query = String.format("SELECT t1.id, t1.ref, t1.pval, t2.bid, t2.sub, t2.bval FROM %s t1 JOIN %s t2 ON t1.ref = t2.bid", t1, t2);
+        String query = joinQuery(t1, t2);
 
         List<String> onHeapRows = executeToCanonical(query, false);
         List<String> arenaRows = executeToCanonical(query, true);
@@ -149,7 +149,7 @@ public class ArenaJoinParityTest extends CQLTester
         Random rng = new Random(400);
         seedTablesBlob(t1, t2, rng, 50, 40, 15, 0.15);
 
-        String query = String.format("SELECT t1.id, t1.ref, t1.pval, t2.bid, t2.sub, t2.bval FROM %s t1 JOIN %s t2 ON t1.ref = t2.bid", t1, t2);
+        String query = joinQuery(t1, t2);
 
         List<String> onHeapRows = executeToCanonical(query, false);
         List<String> arenaRows = executeToCanonical(query, true);
@@ -176,7 +176,7 @@ public class ArenaJoinParityTest extends CQLTester
         // Small key domain (5) with many build rows (40) forces repeated build keys.
         seedTables(t1, t2, rng, 30, 40, 5, 0.10);
 
-        String query = String.format("SELECT t1.id, t1.ref, t1.pval, t2.bid, t2.sub, t2.bval FROM %s t1 JOIN %s t2 ON t1.ref = t2.bid", t1, t2);
+        String query = joinQuery(t1, t2);
 
         List<String> onHeapRows = executeToCanonical(query, false);
         List<String> arenaRows = executeToCanonical(query, true);
@@ -202,7 +202,7 @@ public class ArenaJoinParityTest extends CQLTester
         // High null rate (0.30) exercises null-key dropping on both sides.
         seedTables(t1, t2, rng, 50, 40, 15, 0.30);
 
-        String query = String.format("SELECT t1.id, t1.ref, t1.pval, t2.bid, t2.sub, t2.bval FROM %s t1 JOIN %s t2 ON t1.ref = t2.bid", t1, t2);
+        String query = joinQuery(t1, t2);
 
         List<String> onHeapRows = executeToCanonical(query, false);
         List<String> arenaRows = executeToCanonical(query, true);
@@ -228,8 +228,8 @@ public class ArenaJoinParityTest extends CQLTester
         Random rng = new Random(700);
         seedTables(t1, t2, rng, 50, 40, 15, 0.15);
 
-        // Do NOT select t1.ref, so it is synthetic.
-        String query = String.format("SELECT t1.id, t1.pval, t2.bid, t2.sub, t2.bval FROM %s t1 JOIN %s t2 ON t1.ref = t2.bid", t1, t2);
+        // Do NOT select ref, so it is synthetic.
+        String query = syntheticJoinQuery(t1, t2);
 
         List<String> onHeapRows = executeToCanonical(query, false);
         List<String> arenaRows = executeToCanonical(query, true);
@@ -241,6 +241,27 @@ public class ArenaJoinParityTest extends CQLTester
     }
 
     // --- Helpers -----------------------------------------------------------------------------------
+
+    /**
+     * The standard join query.  The join grammar requires bare probe column names in the SELECT list;
+     * the build table's columns append from its SELECT *.  The ON clause references each side by the
+     * simple table name, not an alias.
+     */
+    private String joinQuery(String t1, String t2)
+    {
+        return "SELECT id, ref, pval FROM " + keyspace() + '.' + t1 + " JOIN " + keyspace() + '.' + t2
+               + " ON " + t1 + ".ref = " + t2 + ".bid";
+    }
+
+    /**
+     * The synthetic-key variant: the probe key {@code ref} is not selected, so it is a synthetic join
+     * key that rides the probe row and is dropped before the output.
+     */
+    private String syntheticJoinQuery(String t1, String t2)
+    {
+        return "SELECT id, pval FROM " + keyspace() + '.' + t1 + " JOIN " + keyspace() + '.' + t2
+               + " ON " + t1 + ".ref = " + t2 + ".bid";
+    }
 
     /**
      * Execute the query with the arena flag set to {@code useArena}, collect all rows into canonical
