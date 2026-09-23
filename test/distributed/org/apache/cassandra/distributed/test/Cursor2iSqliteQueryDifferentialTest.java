@@ -159,11 +159,11 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
     }
 
     /**
-     * Steps 3 and 4: load random data at scale, then run every valid read shape.  For each generated
-     * schema the harness applies the DDL and any extra index a shape needs, runs the random write program
-     * in program order on both engines, then runs each generated read shape and compares the returned
-     * identity set.  The row count and value-class count are knobs; the gated defaults stay small so the
-     * full product runs fast.
+     * Steps 3, 4, and 5: load random data at scale, apply a mutation tail, then run every valid read
+     * shape.  For each generated schema the harness applies the DDL and any extra index a shape needs, runs
+     * the random INSERT load and then the UPDATE and DELETE tail in program order on both engines, then
+     * runs each generated read shape and compares the returned identity set.  The row count and value-class
+     * count are knobs; the gated defaults stay small so the full product runs fast.
      */
     @Test
     public void generatedSchemasWithRandomDataMatchSqlite() throws Exception
@@ -206,6 +206,12 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
 
         oracle.ddl(data.createTableSqlite);
         oracle.insert(data.insertSqlite, data.sqliteRows);
+
+        // The mutation tail (step 5): the same UPDATE and DELETE program, in order, on both engines.
+        for (String mutation : data.cassandraMutations)
+            cluster.coordinator(1).execute(mutation, ConsistencyLevel.ALL);
+        for (String mutation : data.sqliteMutations)
+            oracle.ddl(mutation);
 
         int width = data.identityColumns.size();
         SqliteOracle.Col[] cols = new SqliteOracle.Col[width];
