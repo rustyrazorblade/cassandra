@@ -62,6 +62,11 @@ public class ArenaScratchPoolPoisonReuseGateTest
         // same physical slot, which is what forces reuse of a prior tenant's bytes.
         CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_WINDOW_BYTES.setLong(WINDOW);
         CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES.setLong(WINDOW);
+        // Turn on the debug superset check: every release scans the whole window and fails if any byte
+        // survived the two-extent zeroing.  This hardens every test here, not just the sweeps.
+        CassandraRelevantProperties.CASSANDRA_CQL_ARENA_DEBUG_VERIFY_ZEROING.setBoolean(true);
+        // A positive idle-trim interval so the forced-trim test can drive the madvise decommit path.
+        CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_IDLE_TRIM_SECONDS.setLong(1);
     }
 
     private static long deadline()
@@ -141,6 +146,34 @@ public class ArenaScratchPoolPoisonReuseGateTest
 
                 writePoison(space, payloadMiB[round] * 1024 * 1024, indexEntries[round]);
             }
+        }
+    }
+
+    /**
+     * Forced idle-trim: poison a window, release it, then drive the madvise-decommit path as if the
+     * window had sat idle past the trim interval.  Re-acquire the same slot and assert it reads all
+     * zero.  This proves the decommit does not resurrect a prior tenant's bytes.  On Linux the trimmed
+     * pages refault as zero (MADV_DONTNEED); the release already zeroed the touched extents, so either
+     * way the next tenant reads zero.
+     */
+    @Test
+    public void forcedIdleTrimNeverLeaks() throws Exception
+    {
+        ArenaScratchPool pool = ArenaScratchPool.getInstance();
+
+        // First tenant: poison a large payload and a sort index, then release.
+        try (ArenaScratchPool.QueryScratch scratch = pool.acquire(WINDOW, deadline()))
+        {
+            writePoison(scratch.space(), 10L * 1024 * 1024, 1024);
+        }
+
+        // Drive the idle-trim as if the clock were well past the 1-second idle interval.
+        pool.runIdleTrimForTest(MonotonicClock.Global.preciseTime.now() + TimeUnit.SECONDS.toNanos(5));
+
+        // Re-acquire the trimmed slot: it must read all zero.
+        try (ArenaScratchPool.QueryScratch scratch = pool.acquire(WINDOW, deadline()))
+        {
+            assertWindowAllZero(scratch.space(), "after forced idle trim");
         }
     }
 
