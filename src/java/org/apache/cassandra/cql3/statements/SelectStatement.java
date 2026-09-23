@@ -58,6 +58,7 @@ import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.cql3.CqlTransformDeadline;
+import org.apache.cassandra.cql3.JoinHashTable;
 import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -731,10 +732,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
         // A fixed-width, byte-canonical key (int, bigint, ...) uses a primitive long-keyed map that
         // avoids the per-probe ByteBuffer.wrap allocation and the byte-walk content hash.  Every other
-        // key type keeps the general ByteBuffer map.  Exactly one of these is populated.
+        // key type keeps the general ByteBuffer map.  The JoinHashTable seam hides which one backs the
+        // hash, so the build loop below keys on the raw bytes and never branches per row.
         boolean primitiveKey = joinSpec.primitiveKeyWidth > 0;
-        Map<ByteBuffer, List<List<byte[]>>> rowsByKey = primitiveKey ? null : new HashMap<>();
-        QueryOptions.LongJoinHash primitiveRowsByKey = primitiveKey ? new QueryOptions.LongJoinHash(16) : null;
+        QueryOptions.JoinHash joinHash = primitiveKey
+                                         ? new QueryOptions.JoinHash(new QueryOptions.LongJoinHash(16))
+                                         : new QueryOptions.JoinHash(new HashMap<>());
         int rowCount;
 
         // Isolate the build read's client warnings from the outer client, then restore the outer state.
@@ -775,10 +778,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                 // INNER JOIN: a null build key can never match a probe key, so drop it from the hash.
                 if (keyBytes == null)
                     continue;
-                if (primitiveKey)
-                    primitiveRowsByKey.getOrCreate(packJoinKey(keyBytes)).add(buildRow);
-                else
-                    rowsByKey.computeIfAbsent(ByteBuffer.wrap(keyBytes), k -> new ArrayList<>()).add(buildRow);
+                joinHash.getOrCreate(keyBytes).add(buildRow);
             }
         }
         finally
@@ -794,8 +794,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                                  "refine the query or raise the limit.", build.table(), maxRows);
         }
 
-        QueryOptions.JoinHash joinHash = primitiveKey ? new QueryOptions.JoinHash(primitiveRowsByKey)
-                                                      : new QueryOptions.JoinHash(rowsByKey);
         return QueryOptions.withJoinResult(options, joinHash);
     }
 
@@ -807,10 +805,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
      */
     public static long packJoinKey(byte[] keyBytes)
     {
-        long v = 0;
-        for (byte b : keyBytes)
-            v = (v << 8) | (b & 0xFFL);
-        return v;
+        return JoinHashTable.packJoinKey(keyBytes);
     }
 
     /**
@@ -1584,7 +1579,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
      */
     private ResultSet joinResults(ResultSet probeRows, QueryOptions options)
     {
-        QueryOptions.JoinHash buildHash = options.getJoinResult();
+        JoinHashTable buildHash = options.getJoinResult();
         int probeShipped = selection.getResultMetadata().requestNames().size();
 
         // Both the probe result and the joined output live in coordinator memory, so cap each at the same
@@ -1597,10 +1592,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                                  "refine the query or raise the limit.", table, maxRows);
         }
 
-        // Mirror the build side: a fixed-width key looks up the primitive long map, everything else
-        // the ByteBuffer map.  isPrimitive() is decided once by the build side, off joinSpec, so the
-        // two sides always agree on the path.
-        boolean primitiveKey = buildHash.isPrimitive();
         long outputCount = 0;
         ResultSet joined = new ResultSet(joinSpec.combinedMetadata);
         // The build hash is ready; the probe cross-product below is CPU-bound work on the request thread,
@@ -1618,8 +1609,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             if (probeKeyBytes == null)
                 continue;
 
-            List<List<byte[]>> matches = primitiveKey ? buildHash.get(packJoinKey(probeKeyBytes))
-                                                      : buildHash.get(ByteBuffer.wrap(probeKeyBytes));
+            List<List<byte[]>> matches = buildHash.get(probeKeyBytes);
             if (matches == null)
                 continue;
 

@@ -155,7 +155,7 @@ public abstract class QueryOptions implements RealTimeFunctionContext
      * options, never on the cached prepared statement, because prepared statements are shared across
      * threads.  Research POC (CQL_JOIN_ENABLED).
      */
-    public static QueryOptions withJoinResult(QueryOptions options, JoinHash joinHash)
+    public static QueryOptions withJoinResult(QueryOptions options, JoinHashTable joinHash)
     {
         return new OptionsWithJoinResult(options, joinHash);
     }
@@ -165,7 +165,7 @@ public abstract class QueryOptions implements RealTimeFunctionContext
      * value to every build row that carries it.  A null build key is never a map entry.  Research POC
      * (CQL_JOIN_ENABLED).
      */
-    public static final class JoinHash
+    public static final class JoinHash implements JoinHashTable
     {
         // Exactly one of these is non-null.  rowsByKey is the general ByteBuffer path; primitive is the
         // fixed-width fast path (see SelectStatement.primitiveJoinKeyWidth).
@@ -200,6 +200,24 @@ public abstract class QueryOptions implements RealTimeFunctionContext
         public List<List<byte[]>> get(long key)
         {
             return primitive.get(key);
+        }
+
+        // --- JoinHashTable seam: key on the raw serialized bytes, hiding the primitive-vs-general path ---
+
+        @Override
+        public List<List<byte[]>> getOrCreate(byte[] keyBytes)
+        {
+            if (primitive != null)
+                return primitive.getOrCreate(JoinHashTable.packJoinKey(keyBytes));
+            return rowsByKey.computeIfAbsent(ByteBuffer.wrap(keyBytes), k -> new ArrayList<>());
+        }
+
+        @Override
+        public List<List<byte[]>> get(byte[] keyBytes)
+        {
+            if (primitive != null)
+                return primitive.get(JoinHashTable.packJoinKey(keyBytes));
+            return rowsByKey.get(ByteBuffer.wrap(keyBytes));
         }
     }
 
@@ -579,7 +597,7 @@ public abstract class QueryOptions implements RealTimeFunctionContext
      * <p>Populated only when the request carries a JOIN; see {@link #withJoinResult}.  Research POC
      * (CQL_JOIN_ENABLED).</p>
      */
-    public JoinHash getJoinResult()
+    public JoinHashTable getJoinResult()
     {
         throw new IllegalStateException("No join result is attached to these query options");
     }
@@ -745,7 +763,7 @@ public abstract class QueryOptions implements RealTimeFunctionContext
         }
 
         @Override
-        public JoinHash getJoinResult()
+        public JoinHashTable getJoinResult()
         {
             return wrapped.getJoinResult();
         }
@@ -815,16 +833,16 @@ public abstract class QueryOptions implements RealTimeFunctionContext
      */
     static class OptionsWithJoinResult extends QueryOptionsWrapper
     {
-        private final JoinHash joinHash;
+        private final JoinHashTable joinHash;
 
-        OptionsWithJoinResult(QueryOptions wrapped, JoinHash joinHash)
+        OptionsWithJoinResult(QueryOptions wrapped, JoinHashTable joinHash)
         {
             super(wrapped);
             this.joinHash = joinHash;
         }
 
         @Override
-        public JoinHash getJoinResult()
+        public JoinHashTable getJoinResult()
         {
             return joinHash;
         }
