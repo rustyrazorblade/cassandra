@@ -152,6 +152,11 @@ public final class Cursor2iDataGenerator
         int classes = classCount(schema, distinctValues);
         String q = schema.qualifiedTable;
         String t = schema.table;
+        // Axis 5 (step 6): extra regular columns widen the Cassandra row.  They are never indexed and never
+        // projected, so the oracle ignores them; the read path must skip over their cells and still return
+        // the same identity set.  Every insert writes the row's id into each extra column.
+        int extraCols = schema.storage.extraColumns;
+        String extraNames = Cursor2iSchemaGenerator.extraColumnList(extraCols);
 
         List<String> inserts = new ArrayList<>();
         List<Object[]> sqliteRows = new ArrayList<>();
@@ -173,7 +178,8 @@ public final class Cursor2iDataGenerator
                     int k = rnd.nextInt(classes);
                     if (id < firstK.length)
                         firstK[id] = k;
-                    inserts.add("INSERT INTO " + q + " (id, idx) VALUES (" + id + ", " + literals.get(k) + ')');
+                    inserts.add("INSERT INTO " + q + " (id, idx" + extraNames + ") VALUES (" + id + ", "
+                                + literals.get(k) + Cursor2iSchemaGenerator.extraColumnValues(extraCols, id) + ')');
                     sqliteRows.add(new Object[]{ id, classToken(schema, k) });
                 }
                 // Cell delete on id 0: the row keeps its primary-key liveness, but the indexed cell goes
@@ -214,7 +220,8 @@ public final class Cursor2iDataGenerator
                         id1Class = subset.get(0);
                     for (int k : subset)
                     {
-                        inserts.add("INSERT INTO " + q + " (id, idx) VALUES (" + id + ", " + literals.get(k) + ')');
+                        inserts.add("INSERT INTO " + q + " (id, idx" + extraNames + ") VALUES (" + id + ", "
+                                    + literals.get(k) + Cursor2iSchemaGenerator.extraColumnValues(extraCols, id) + ')');
                         sqliteRows.add(new Object[]{ id, classToken(schema, k) });
                     }
                     id++;
@@ -248,7 +255,8 @@ public final class Cursor2iDataGenerator
                     int rows = 1 + rnd.nextInt(MAX_ROWS_PER_PARTITION);
                     for (int c = 0; c < rows; c++)
                     {
-                        inserts.add("INSERT INTO " + q + " (id, c, idx) VALUES (" + id + ", " + c + ", " + literals.get(k) + ')');
+                        inserts.add("INSERT INTO " + q + " (id, c, idx" + extraNames + ") VALUES (" + id + ", " + c + ", "
+                                    + literals.get(k) + Cursor2iSchemaGenerator.extraColumnValues(extraCols, id) + ')');
                         sqliteRows.add(new Object[]{ id, c, classToken(schema, k) });
                     }
                     if (parts.size() < MUTATION_TARGET_PARTITIONS)
@@ -310,7 +318,8 @@ public final class Cursor2iDataGenerator
                     int rows = 1 + rnd.nextInt(MAX_ROWS_PER_PARTITION);
                     for (int c = 0; c < rows; c++)
                     {
-                        inserts.add("INSERT INTO " + q + " (id, part, c) VALUES (" + id + ", " + literals.get(k) + ", " + c + ')');
+                        inserts.add("INSERT INTO " + q + " (id, part, c" + extraNames + ") VALUES (" + id + ", "
+                                    + literals.get(k) + ", " + c + Cursor2iSchemaGenerator.extraColumnValues(extraCols, id) + ')');
                         sqliteRows.add(new Object[]{ id, classToken(schema, k), c });
                     }
                     if (parts.size() < MUTATION_TARGET_PARTITIONS)

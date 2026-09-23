@@ -26,6 +26,7 @@ import java.util.List;
 
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.oracle.SqliteOracle;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -55,7 +56,10 @@ import static org.junit.Assert.assertEquals;
  * generated schema.  Step 3 adds the data generator ({@link Cursor2iDataGenerator}): it loads random data
  * at scale into each generated schema.  Step 4 adds the query generator ({@link Cursor2iQueryGenerator}):
  * {@link #generatedSchemasWithRandomDataMatchSqlite} runs every valid read shape (axis 3) against the
- * random data and compares the identity set of each.</p>
+ * random data and compares the identity set of each.  Step 6 adds axis 5, the storage options
+ * ({@link Cursor2iSchemaGenerator.StorageOptions}): each schema draws a sstable format (BTI or BIG), a
+ * compaction strategy, a clustering order, and a row width, and the harness flushes the load and the
+ * mutation tail to separate sstables, so the read runs on disk and reconciles across sstable legs.</p>
  *
  * <p>The row count and the value-class count are knobs: the parameters of
  * {@link Cursor2iDataGenerator#generate}.  The gated test passes small constants so it stays fast across
@@ -143,6 +147,7 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
 
     private static void runGeneratedSchema(Cluster cluster, SqliteOracle oracle, GeneratedSchema schema)
     {
+        selectFormat(cluster, schema);
         if (schema.createTypeCql != null)
             cluster.schemaChange(schema.createTypeCql);
         cluster.schemaChange(schema.createTableCql);
@@ -150,6 +155,9 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
 
         for (String insert : schema.insertCql)
             cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL);
+
+        // Flush so the read runs against an on-disk sstable in this schema's format, not the memtable.
+        cluster.get(1).flush(KEYSPACE);
 
         oracle.ddl(schema.createTableSqlite);
         oracle.insert(schema.insertSqlite, schema.sqliteRows);
@@ -194,6 +202,7 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
     private static void runRandomDataSchema(Cluster cluster, SqliteOracle oracle, GeneratedSchema schema,
                                             int rows, int distinct, long seed)
     {
+        selectFormat(cluster, schema);
         if (schema.createTypeCql != null)
             cluster.schemaChange(schema.createTypeCql);
         cluster.schemaChange(schema.createTableCql);
@@ -209,6 +218,11 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
         for (String insert : data.cassandraInserts)
             cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL);
 
+        // Flush the load to a first sstable in this schema's format.  The mutation tail below then flushes
+        // to a second sstable, so the read reconciles data and tombstones across sstables (the cursor
+        // multi-leg merge), not just within one memtable.
+        cluster.get(1).flush(KEYSPACE);
+
         oracle.ddl(data.createTableSqlite);
         oracle.insert(data.insertSqlite, data.sqliteRows);
 
@@ -217,6 +231,9 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
             cluster.coordinator(1).execute(mutation, ConsistencyLevel.ALL);
         for (String mutation : data.sqliteMutations)
             oracle.ddl(mutation);
+
+        // Flush the mutation tail to a second sstable, so the read merges the two legs.
+        cluster.get(1).flush(KEYSPACE);
 
         int width = data.identityColumns.size();
         SqliteOracle.Col[] cols = new SqliteOracle.Col[width];
@@ -229,6 +246,17 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
             assertEquals("result mismatch for schema " + schema.describe() + " shape " + query.label + ": " + query.cassandraCql,
                          identities(sqlite, width), identities(Arrays.asList(cassandra), width));
         }
+    }
+
+    /**
+     * Sets the sstable format (axis 5) on the node before this schema's writes, so the following flush
+     * writes sstables in that format.  The format is a node setting, not a table property, so the harness
+     * sets it per schema rather than in the DDL.  It affects only sstables flushed after the call.
+     */
+    private static void selectFormat(Cluster cluster, GeneratedSchema schema)
+    {
+        String format = schema.storage.format;
+        cluster.get(1).runOnInstance(() -> DatabaseDescriptor.setSelectedSSTableFormat(format));
     }
 
     /** Collects the projected int identity columns of each row into a sorted list; a 2i read has no order. */

@@ -33,6 +33,12 @@ import java.util.Random;
  *       family; the plan defers them to sequencing step 7, so they are not generated here.</li>
  *   <li>Axis 2, the indexed column type: the full native type set, plus a frozen collection, a tuple,
  *       and a UDT.</li>
+ *   <li>Axis 5, the physical storage options ({@link StorageOptions}): the sstable format (BTI or BIG),
+ *       the compaction strategy (unified or leveled), the clustering order (ascending or descending),
+ *       and the row width (extra regular columns).  {@link #generateProduct} assigns one combination per
+ *       schema, so every option value appears across the product without the full cross product; the
+ *       days-long run mode widens this later.  BIG is a correctness parity axis only; the harness compares
+ *       result sets and never asserts which read path a format takes.</li>
  * </ul>
  *
  * <p>The generator emits a {@link GeneratedSchema}: the CQL DDL (an optional {@code CREATE TYPE}, the
@@ -61,6 +67,83 @@ public final class Cursor2iSchemaGenerator
         CLUSTERING,
         STATIC,
         PARTITION_KEY_COMPONENT
+    }
+
+    /**
+     * Axis 5: the physical storage options for one schema.  These do not change the logical result of a
+     * read, so the oracle ignores them; they change how the data sits on disk, so the cursor read path
+     * must navigate every combination and still return the same rows.
+     */
+    public static final class StorageOptions
+    {
+        final String format;      // "bti" or "big": the sstable format the load flushes to
+        final String compaction;  // the compaction strategy class simple name
+        final boolean reversed;   // true: the first clustering column is DESC (no effect on REGULAR)
+        final int extraColumns;   // extra non-indexed regular int columns, to widen the row
+
+        StorageOptions(String format, String compaction, boolean reversed, int extraColumns)
+        {
+            this.format = format;
+            this.compaction = compaction;
+            this.reversed = reversed;
+            this.extraColumns = extraColumns;
+        }
+
+        String describe()
+        {
+            return format + '/' + compaction + (reversed ? "/desc" : "/asc") + "/+" + extraColumns + "col";
+        }
+    }
+
+    /**
+     * Assigns axis-5 storage options for schema {@code n}.  Independent bits of {@code n} vary the format,
+     * the compaction strategy, and the clustering order; {@code n mod 3} varies the row width.  So every
+     * option value appears across the product; this is a covering set, not the full cross product.  The
+     * days-long run mode widens it later.
+     */
+    private static StorageOptions storageFor(int n)
+    {
+        String format = (n & 1) == 0 ? "bti" : "big";
+        String compaction = (n & 2) == 0 ? "UnifiedCompactionStrategy" : "LeveledCompactionStrategy";
+        boolean reversed = (n & 4) != 0;
+        int extraColumns = n % 3;
+        return new StorageOptions(format, compaction, reversed, extraColumns);
+    }
+
+    /** The extra regular column names for a row width: {@code []}, {@code [r0]}, or {@code [r0, r1]}. */
+    static List<String> extraColumnNames(int count)
+    {
+        List<String> names = new ArrayList<>(count);
+        for (int i = 0; i < count; i++)
+            names.add("r" + i);
+        return names;
+    }
+
+    /** The column-definition fragment for the extra columns, e.g. {@code ", r0 int, r1 int"} or "". */
+    static String extraColumnDefs(int count)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (String name : extraColumnNames(count))
+            sb.append(", ").append(name).append(" int");
+        return sb.toString();
+    }
+
+    /** The column-name fragment for an INSERT, e.g. {@code ", r0, r1"} or "". */
+    static String extraColumnList(int count)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (String name : extraColumnNames(count))
+            sb.append(", ").append(name);
+        return sb.toString();
+    }
+
+    /** The value fragment for an INSERT, one repeat of {@code value} per extra column, e.g. {@code ", 7, 7"}. */
+    static String extraColumnValues(int count, int value)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < count; i++)
+            sb.append(", ").append(value);
+        return sb.toString();
     }
 
     /**
@@ -169,6 +252,7 @@ public final class Cursor2iSchemaGenerator
     {
         public final IndexTarget target;
         public final TypeSpec type;
+        public final StorageOptions storage; // axis 5: sstable format, compaction, clustering order, width
         public final String table;          // unqualified table name, unique per generation
         public final String qualifiedTable; // keyspace-qualified table name
         public final String index;          // index name, unique per generation
@@ -189,7 +273,8 @@ public final class Cursor2iSchemaGenerator
 
         public final List<Integer> expectedIds; // MATCH_IDS, the identities the fixed EQ must return
 
-        GeneratedSchema(IndexTarget target, TypeSpec type, String table, String qualifiedTable, String index,
+        GeneratedSchema(IndexTarget target, TypeSpec type, StorageOptions storage, String table,
+                        String qualifiedTable, String index,
                         String udtName, String indexedColumn, List<String> identityColumns,
                         String createTypeCql, String createTableCql, String createIndexCql,
                         List<String> insertCql, String eqQueryCql,
@@ -198,6 +283,7 @@ public final class Cursor2iSchemaGenerator
         {
             this.target = target;
             this.type = type;
+            this.storage = storage;
             this.table = table;
             this.qualifiedTable = qualifiedTable;
             this.index = index;
@@ -218,7 +304,7 @@ public final class Cursor2iSchemaGenerator
 
         public String describe()
         {
-            return target + " / " + type.label;
+            return target + " / " + type.label + " / " + storage.describe();
         }
     }
 
@@ -233,7 +319,10 @@ public final class Cursor2iSchemaGenerator
         int n = 0;
         for (IndexTarget target : IndexTarget.values())
             for (TypeSpec type : TYPES)
-                out.add(build(keyspace, n++, target, type));
+            {
+                out.add(build(keyspace, n, target, type, storageFor(n)));
+                n++;
+            }
         return out;
     }
 
@@ -243,10 +332,12 @@ public final class Cursor2iSchemaGenerator
         Random rnd = new Random(seed);
         IndexTarget target = IndexTarget.values()[rnd.nextInt(IndexTarget.values().length)];
         TypeSpec type = TYPES.get(rnd.nextInt(TYPES.size()));
-        return build(keyspace, (int) (seed & 0x7fffffff), target, type);
+        int n = (int) (seed & 0x7fffffff);
+        return build(keyspace, n, target, type, storageFor(n));
     }
 
-    private static GeneratedSchema build(String keyspace, int n, IndexTarget target, TypeSpec type)
+    private static GeneratedSchema build(String keyspace, int n, IndexTarget target, TypeSpec type,
+                                         StorageOptions storage)
     {
         String table = "tbl_" + n;
         String index = "idx_" + n;
@@ -259,35 +350,39 @@ public final class Cursor2iSchemaGenerator
                                : null;
 
         // The identity columns are always int, so the compared projection is type-free.  The indexed
-        // column sits where axis 1 puts it; the index is always a legacy local-table index.
+        // column sits where axis 1 puts it; the index is always a legacy local-table index.  Axis 5 adds
+        // extra regular columns (the row width) and a WITH clause (the clustering order and the compaction
+        // strategy); the format is set on the node before the flush, so it is not part of the DDL.
+        String extraDefs = extraColumnDefs(storage.extraColumns);
         String createTableCql;
         String indexedColumn;
         List<String> identityColumns;
         switch (target)
         {
             case REGULAR:
-                createTableCql = "CREATE TABLE " + qualified + " (id int PRIMARY KEY, idx " + cqlType + ')';
+                createTableCql = "CREATE TABLE " + qualified + " (id int PRIMARY KEY, idx " + cqlType + extraDefs + ')';
                 indexedColumn = "idx";
                 identityColumns = List.of("id");
                 break;
             case CLUSTERING:
-                createTableCql = "CREATE TABLE " + qualified + " (id int, idx " + cqlType + ", PRIMARY KEY (id, idx))";
+                createTableCql = "CREATE TABLE " + qualified + " (id int, idx " + cqlType + extraDefs + ", PRIMARY KEY (id, idx))";
                 indexedColumn = "idx";
                 identityColumns = List.of("id");
                 break;
             case STATIC:
-                createTableCql = "CREATE TABLE " + qualified + " (id int, c int, idx " + cqlType + " STATIC, PRIMARY KEY (id, c))";
+                createTableCql = "CREATE TABLE " + qualified + " (id int, c int, idx " + cqlType + " STATIC" + extraDefs + ", PRIMARY KEY (id, c))";
                 indexedColumn = "idx";
                 identityColumns = List.of("id", "c");
                 break;
             case PARTITION_KEY_COMPONENT:
-                createTableCql = "CREATE TABLE " + qualified + " (id int, part " + cqlType + ", c int, PRIMARY KEY ((id, part), c))";
+                createTableCql = "CREATE TABLE " + qualified + " (id int, part " + cqlType + ", c int" + extraDefs + ", PRIMARY KEY ((id, part), c))";
                 indexedColumn = "part";
                 identityColumns = List.of("id", "c");
                 break;
             default:
                 throw new AssertionError("unhandled target " + target);
         }
+        createTableCql += withClause(target, storage, indexedColumn);
 
         // A legacy index on a frozen collection must target the whole value with full(col); a bare
         // reference defaults to values() and CreateIndexStatement rejects it.  Non-collection types
@@ -298,9 +393,9 @@ public final class Cursor2iSchemaGenerator
 
         List<String> insertCql = new ArrayList<>();
         for (int id : MATCH_IDS)
-            insertCql.add(insertRow(qualified, target, id, type.matchLiteral));
+            insertCql.add(insertRow(qualified, target, id, type.matchLiteral, storage.extraColumns));
         for (int id : NON_MATCH_IDS)
-            insertCql.add(insertRow(qualified, target, id, type.nonMatchLiteral));
+            insertCql.add(insertRow(qualified, target, id, type.nonMatchLiteral, storage.extraColumns));
 
         String eqQueryCql = "SELECT id FROM " + qualified + " WHERE " + indexedColumn + " = " + type.matchLiteral;
 
@@ -322,24 +417,58 @@ public final class Cursor2iSchemaGenerator
         for (int id : MATCH_IDS)
             expectedIds.add(id);
 
-        return new GeneratedSchema(target, type, table, qualified, index, udtName, indexedColumn, identityColumns,
+        return new GeneratedSchema(target, type, storage, table, qualified, index, udtName, indexedColumn,
+                                   identityColumns,
                                    createTypeCql, createTableCql, createIndexCql, insertCql, eqQueryCql,
                                    createTableSqlite, insertSqlite, sqliteRows, eqQuerySqlite, expectedIds);
     }
 
-    private static String insertRow(String qualified, IndexTarget target, int id, String literal)
+    private static String insertRow(String qualified, IndexTarget target, int id, String literal, int extraColumns)
     {
+        String cols = extraColumnList(extraColumns);
+        String vals = extraColumnValues(extraColumns, id);
         switch (target)
         {
             case REGULAR:
             case CLUSTERING:
-                return "INSERT INTO " + qualified + " (id, idx) VALUES (" + id + ", " + literal + ')';
+                return "INSERT INTO " + qualified + " (id, idx" + cols + ") VALUES (" + id + ", " + literal + vals + ')';
             case STATIC:
-                return "INSERT INTO " + qualified + " (id, c, idx) VALUES (" + id + ", 0, " + literal + ')';
+                return "INSERT INTO " + qualified + " (id, c, idx" + cols + ") VALUES (" + id + ", 0, " + literal + vals + ')';
             case PARTITION_KEY_COMPONENT:
-                return "INSERT INTO " + qualified + " (id, part, c) VALUES (" + id + ", " + literal + ", 0)";
+                return "INSERT INTO " + qualified + " (id, part, c" + cols + ") VALUES (" + id + ", " + literal + ", 0" + vals + ')';
             default:
                 throw new AssertionError("unhandled target " + target);
+        }
+    }
+
+    /**
+     * Builds the {@code WITH} clause for a table: the clustering order when the shape has a clustering
+     * column and axis 5 asks for descending order, and the compaction strategy always.  The sstable format
+     * is not a table property; the harness sets it on the node before the flush.
+     */
+    private static String withClause(IndexTarget target, StorageOptions storage, String indexedColumn)
+    {
+        String clusteringCol = clusteringColumn(target, indexedColumn);
+        StringBuilder sb = new StringBuilder(" WITH ");
+        if (clusteringCol != null && storage.reversed)
+            sb.append("CLUSTERING ORDER BY (").append(clusteringCol).append(" DESC) AND ");
+        sb.append("compaction = {'class': '").append(storage.compaction).append("'}");
+        return sb.toString();
+    }
+
+    /** The first clustering column of a shape, or null when the shape has none (REGULAR). */
+    private static String clusteringColumn(IndexTarget target, String indexedColumn)
+    {
+        switch (target)
+        {
+            case CLUSTERING:
+                return indexedColumn; // idx is the clustering column
+            case STATIC:
+            case PARTITION_KEY_COMPONENT:
+                return "c";
+            case REGULAR:
+            default:
+                return null;
         }
     }
 }
