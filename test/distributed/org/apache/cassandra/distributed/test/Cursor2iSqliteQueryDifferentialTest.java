@@ -36,10 +36,12 @@ import static org.junit.Assert.assertEquals;
 /**
  * Layer B query-result differential for legacy-2i reads through the cursor path.
  *
- * <p>This is an in-JVM dtest on {@link Cluster}: it runs real CQL through the real query path, so a
- * legacy-2i read exercises the cursor read path.  It uses SQLite as an independent reference engine and
- * compares query result sets row for row.  It does not read the storage engine directly; the raw-storage
- * cursor-vs-iterator differential (Layer A) is {@code Cursor2iHarryReadDifferentialTest}.</p>
+ * <p>This is an in-JVM dtest on {@link Cluster}: it runs real CQL through the real query path.  Each
+ * cluster sets {@code cursor_reads_enabled = true}, so a legacy-2i read exercises the cursor read path;
+ * the flag defaults to false, so without it the read would take the iterator path.  It uses SQLite as an
+ * independent reference engine and compares query result sets row for row.  It does not read the storage
+ * engine directly; the raw-storage cursor-vs-iterator differential (Layer A) is
+ * {@code Cursor2iHarryReadDifferentialTest}.</p>
  *
  * <p>The harness applies the same write stream, in the same program order and with default (server)
  * timestamps, to both Cassandra and SQLite.  So Cassandra last-write-wins collapses to program order,
@@ -76,7 +78,8 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
         // harness both target the legacy-2i cursor path.
         try (Cluster cluster = builder().withNodes(1)
                                         .withConfig(config -> config.set("default_secondary_index", "legacy_local_table")
-                                                                    .set("default_secondary_index_enabled", "true"))
+                                                                    .set("default_secondary_index_enabled", "true")
+                                                                    .set("cursor_reads_enabled", "true"))
                                         .start();
              SqliteOracle oracle = new SqliteOracle())
         {
@@ -125,7 +128,8 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
     {
         try (Cluster cluster = builder().withNodes(1)
                                         .withConfig(config -> config.set("default_secondary_index", "legacy_local_table")
-                                                                    .set("default_secondary_index_enabled", "true"))
+                                                                    .set("default_secondary_index_enabled", "true")
+                                                                    .set("cursor_reads_enabled", "true"))
                                         .start();
              SqliteOracle oracle = new SqliteOracle())
         {
@@ -174,7 +178,8 @@ public class Cursor2iSqliteQueryDifferentialTest extends TestBaseImpl
 
         try (Cluster cluster = builder().withNodes(1)
                                         .withConfig(config -> config.set("default_secondary_index", "legacy_local_table")
-                                                                    .set("default_secondary_index_enabled", "true"))
+                                                                    .set("default_secondary_index_enabled", "true")
+                                                                    .set("cursor_reads_enabled", "true"))
                                         .start();
              SqliteOracle oracle = new SqliteOracle())
         {
