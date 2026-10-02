@@ -783,9 +783,7 @@ public class CursorCompactor extends CompactionInfo.Holder
             throw new CompactionInterruptedException(getCompactionInfo());
 
         int partitionMergeLimit = prepareAndSortForPartitionMerge();
-        // The round's slot advances have happened, so the steal owed by the last written partition is due. This
-        // sits ahead of the finish() exit because that path consumes the value too, through writerRollover's
-        // setLast; on it the advance came from resetAfterDone rather than from a read.
+        // The round's slot advances have happened, so the steal owed by the last written partition is due.
         takeOwedPartitionSteal();
         if (partitionMergeLimit == 0)
         {
@@ -801,8 +799,7 @@ public class CursorCompactor extends CompactionInfo.Holder
         {
             DecoratedKey key = partitionDescriptor.key();
             // The check begins once a partition has been written, because there is nothing to check against
-            // before that: no output exists to be out of order with, and no writer is created until the first
-            // write, so setLast is unreachable in that window.
+            // before that: no output exists to be out of order with.
             if (hasWrittenPartition() && lastSource != null && currSource != lastSource && lastWrittenKey().compareTo(key) >= 0)
                 throw new IllegalStateException(String.format("Last written key %s >= current key %s", lastWrittenKey(), key));
 
@@ -2270,7 +2267,6 @@ public class CursorCompactor extends CompactionInfo.Holder
     private void maybeSwitchWriter(CompactionAwareWriter writerProvider)
     {
         assert !finished;
-        // Set last key, so this is ready to be closed.
         SSTableWriter newWriter = writerProvider.maybeSwitchWriter(partitionDescriptor.key());
         if (newWriter != null)
         {
@@ -2290,18 +2286,9 @@ public class CursorCompactor extends CompactionInfo.Holder
 
     private void writerRollover()
     {
-        if (ssTableCursorWriter != null) {
+        // The output's last key is already set: writePartitionEnd sets it for every partition.
+        if (ssTableCursorWriter != null)
             totalDataBytesWritten += ssTableCursorWriter.getPosition();
-            // Stamp the output's last key only when a partition was actually written.
-            // lastSource tracks partitions READ, not written, so it must not gate this:
-            // the read-only validation path (mergeNextPartition) can read a partition and
-            // then purge all of it past gc_grace, so nothing is written even though a
-            // partition was read. In that case lastSource is non-null but
-            // hasWrittenPartition() is false, and lastWrittenKey() would assert. Real
-            // (writing) compaction always writes at least one partition, so it stamps.
-            if (hasWrittenPartition())
-                ssTableCursorWriter.setLast(lastWrittenKey().getKey());
-        }
         ssTableCursorWriter = null;
     }
 

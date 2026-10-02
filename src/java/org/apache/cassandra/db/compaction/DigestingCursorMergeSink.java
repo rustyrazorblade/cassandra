@@ -469,12 +469,6 @@ public class DigestingCursorMergeSink implements CursorMergeSink
     }
 
     @Override
-    public void setLast(ByteBuffer key)
-    {
-        // sstable writer first/last-key bookkeeping only - nothing to digest.
-    }
-
-    @Override
     public void setFirst(ByteBuffer key)
     {
         // sstable writer first/last-key bookkeeping only - nothing to digest.

@@ -68,7 +68,5 @@ public interface CursorMergeSink
 
     void updateClusteringMetadata(ClusteringDescriptor clusteringDescriptor);
 
-    void setLast(ByteBuffer key);
-
     void setFirst(ByteBuffer key);
 }

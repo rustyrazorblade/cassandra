@@ -936,12 +936,6 @@ public class SSTableCursorWriter implements AutoCloseable, CursorMergeSink
         }
     }
 
-    public void setLast(ByteBuffer key)
-    {
-        IPartitioner partitioner = ssTableWriter.getPartitioner();
-        ssTableWriter.setLast(partitioner.decorateKey(ByteBufferUtil.clone(key)));
-    }
-
     public void setFirst(ByteBuffer key)
     {
         IPartitioner partitioner = ssTableWriter.getPartitioner();
