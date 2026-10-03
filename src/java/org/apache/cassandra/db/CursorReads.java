@@ -484,7 +484,7 @@ public final class CursorReads
             return false;
 
         TableMetadata metadata = cfs.metadata();
-        if (CursorCompactor.unsupportedMetadata(metadata))
+        if (CursorCompactor.unsupportedMetadata(metadata, false))
             return false;
         // Counter tables are served: the per-partition merge core folds counter cells (marked-local
         // shard clear) byte-for-byte with the iterator path, the same as the single-partition gate.
@@ -525,7 +525,7 @@ public final class CursorReads
         {
             if (!sstable.descriptor.version.isLatestVersion())
                 return false;
-            if (CursorCompactor.unsupportedHeaderColumns(metadata, sstable))
+            if (CursorCompactor.unsupportedHeaderColumns(metadata, sstable, false))
                 return false;
         }
         return true;

@@ -24,6 +24,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
@@ -37,6 +38,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.compaction.CursorCompactor;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -52,6 +54,11 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.btree.BTreeSet;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -326,5 +333,60 @@ public class RangeReadGateTest extends CQLTester
         assertTrue("scenario precondition: there must be no candidate sstables", sstablesFor(cfs, command).isEmpty());
         assertTrue("a memtable-only range read is cursor-supported (zero scouts, memtable object path)",
                    gateAccepts(cfs, command));
+    }
+
+    // ------------------------------------------------------------------ no logging
+
+    /**
+     * The range read gate runs on every range read, so it must not log when it rejects a table.  An
+     * indexed table is always rejected, and a log line per read floods debug.log.
+     */
+    @Test
+    public void indexedTableRangeReadGateDoesNotLog() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v1 bigint, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s (v1) USING 'StorageAttachedIndex'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        execute("INSERT INTO %s (pk, ck, v1) VALUES (?, ?, ?)", 1L, 1L, 1L);
+        flush();
+        assertRangeGateRejectsWithoutLogging(cfs);
+    }
+
+    /**
+     * An sstable that still carries a dropped collection column is rejected for each range read too, so
+     * that rejection must not log either.
+     */
+    @Test
+    public void droppedCollectionRangeReadGateDoesNotLog() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v1 bigint, s set<int>, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        execute("INSERT INTO %s (pk, ck, v1, s) VALUES (?, ?, ?, ?)", 1L, 1L, 1L, set(1));
+        flush();
+        execute("ALTER TABLE %s DROP s");
+        assertRangeGateRejectsWithoutLogging(cfs);
+    }
+
+    private static void assertRangeGateRejectsWithoutLogging(ColumnFamilyStore cfs)
+    {
+        Logger logger = (Logger) LoggerFactory.getLogger(CursorCompactor.class.getName());
+        Level previousLevel = logger.getLevel();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.DEBUG);
+        try
+        {
+            PartitionRangeReadCommand command = rangeCommand(cfs, DataRange.allData(cfs.metadata().partitioner));
+            assertFalse(gateAccepts(cfs, command));
+            assertEquals("the range read gate must not log", 0, appender.list.size());
+        }
+        finally
+        {
+            logger.detachAppender(appender);
+            logger.setLevel(previousLevel);
+        }
     }
 }
