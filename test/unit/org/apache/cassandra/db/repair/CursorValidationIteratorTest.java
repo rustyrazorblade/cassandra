@@ -150,8 +150,8 @@ public class CursorValidationIteratorTest extends CQLTester
     /**
      * The constructor throws a dedicated {@link CursorValidationUnsupportedException} for a schema
      * the cursor path rejects, so the failure names its contract clearly rather than surfacing as a
-     * generic error.  A bare {@code CREATE INDEX} resolves to a CUSTOM index (SAI), which stays
-     * unsupported; a legacy simple-column 2i is now supported and is covered by
+     * generic error.  It uses an explicit CUSTOM index (SAI), which stays unsupported; a legacy
+     * simple-column 2i is now supported and is covered by
      * {@link #cursorValidatesLegacySimpleColumnIndexMatchingLegacy}.
      */
     @Test(expected = CursorValidationUnsupportedException.class)
@@ -163,7 +163,7 @@ public class CursorValidationIteratorTest extends CQLTester
         createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck))");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         cfs.disableAutoCompaction();
-        createIndex("CREATE INDEX ON %s (v)");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
         execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", 1L, 1L, "v");
         flush();
 

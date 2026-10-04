@@ -346,17 +346,19 @@ public class MemtableFlushSupportMatrixTest extends MemtableFlushDifferentialTes
         }
     }
 
+    /** A CUSTOM index (SAI) needs the iterator flush.  A legacy index on a simple column passes
+     *  the shared metadata check, so this uses an explicit CUSTOM index. */
     @Test
-    public void indexedTableFallsBackToIteratorFlush() throws Throwable
+    public void customIndexedTableFallsBackToIteratorFlush() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
-        createIndex("CREATE INDEX ON %s (v)");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
 
         execute("INSERT INTO %s (k, v) VALUES (?, ?)", 1, "hello");
         execute("INSERT INTO %s (k, v) VALUES (?, ?)", 2, "world");
 
-        assertDeclinedThenFlush(cfs, "indexed table must be declined by isSupported");
+        assertDeclinedThenFlush(cfs, "a CUSTOM-indexed table must be declined by isSupported");
 
         assertRows(execute("SELECT k, v FROM %s WHERE v = ?", "hello"), row(1, "hello"));
         assertRows(execute("SELECT k, v FROM %s WHERE v = ?", "world"), row(2, "world"));

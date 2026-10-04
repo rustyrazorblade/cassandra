@@ -246,13 +246,14 @@ public class CursorSupportMatrixTest extends CQLTester
         assertSupported("CREATE TABLE %s (pk bigint, ck bigint, c counter, s counter static, PRIMARY KEY (pk, ck))");
     }
 
-    /** An indexed table keeps the iterator path. */
+    /** A table with a CUSTOM index (SAI) keeps the iterator path.  A legacy index on a simple
+     *  column is supported, so this uses an explicit CUSTOM index. */
     @Test
-    public void secondaryIndexUnsupported()
+    public void customIndexUnsupported()
     {
         createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE INDEX ON %s (v)");
-        assertTrue("expected index to disqualify cursor compaction",
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
+        assertTrue("expected a CUSTOM index to disqualify cursor compaction",
                    CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
     }
 
