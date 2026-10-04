@@ -405,6 +405,15 @@ public final class CursorRangeReads
         /** Skips the peeked partition's body, advancing the scout to the next partition header. */
         void advance()
         {
+            // Stop at the sstable's last key.  For an sstable opened early, the byte range can run
+            // past it into partitions not yet in the index, the last one only partly written.  The
+            // iterator path stops here too: SSTableScanner.makeBounds clamps to getLast().
+            if (current != null && current.compareTo(sstable.getLast()) >= 0)
+            {
+                state = DONE;
+                current = null;
+                return;
+            }
             state = cursor.skipPartition();
             current = null;
         }
