@@ -724,7 +724,7 @@ public class Cursor2iBurnDifferentialTest extends CQLTester
                     "WITH compaction = {'class':'UnifiedCompactionStrategy'} " +
                     "AND memtable = 'trie' " +
                     "AND gc_grace_seconds = 864000");
-        createIndex("CREATE INDEX ON %s(v)");
+        createIndex("CREATE INDEX ON %s(v) USING 'legacy_local_table'");
 
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         cfs.disableAutoCompaction();

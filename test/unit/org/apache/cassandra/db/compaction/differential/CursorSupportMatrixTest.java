@@ -252,7 +252,7 @@ public class CursorSupportMatrixTest extends CQLTester
     public void simpleRegularColumnIndexSupported()
     {
         createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE INDEX ON %s (v)");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
         assertFalse("a simple regular-column legacy index must not disqualify cursor compaction",
                     CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
     }
@@ -262,7 +262,7 @@ public class CursorSupportMatrixTest extends CQLTester
     public void simpleStaticColumnIndexSupported()
     {
         createTable("CREATE TABLE %s (pk bigint, s text static, ck bigint, v text, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE INDEX ON %s (s)");
+        createIndex("CREATE INDEX ON %s (s) USING 'legacy_local_table'");
         assertFalse("a simple static-column legacy index must not disqualify cursor compaction",
                     CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
     }
@@ -272,7 +272,7 @@ public class CursorSupportMatrixTest extends CQLTester
     public void clusteringColumnIndexSupported()
     {
         createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE INDEX ON %s (ck)");
+        createIndex("CREATE INDEX ON %s (ck) USING 'legacy_local_table'");
         assertFalse("a clustering-column legacy index must not disqualify cursor compaction",
                     CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
     }
@@ -282,7 +282,7 @@ public class CursorSupportMatrixTest extends CQLTester
     public void partitionKeyComponentIndexSupported()
     {
         createTable("CREATE TABLE %s (pk1 bigint, pk2 bigint, v text, PRIMARY KEY ((pk1, pk2)))");
-        createIndex("CREATE INDEX ON %s (pk1)");
+        createIndex("CREATE INDEX ON %s (pk1) USING 'legacy_local_table'");
         assertFalse("a partition-key-component legacy index must not disqualify cursor compaction",
                     CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
     }
@@ -323,7 +323,7 @@ public class CursorSupportMatrixTest extends CQLTester
     public void complexColumnLegacyIndexUnsupported()
     {
         createTable("CREATE TABLE %s (pk bigint, ck bigint, m map<text, bigint>, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE INDEX ON %s (values(m))");
+        createIndex("CREATE INDEX ON %s (values(m)) USING 'legacy_local_table'");
         assertTrue("a legacy index on a complex column must keep the iterator path",
                    CursorCompactor.unsupportedMetadata(getCurrentColumnFamilyStore().metadata()));
     }
@@ -336,7 +336,7 @@ public class CursorSupportMatrixTest extends CQLTester
     public void strictLivenessIndexedTableUnsupported()
     {
         createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE INDEX ON %s (v)");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
         TableMetadata real = getCurrentColumnFamilyStore().metadata();
         assertFalse("guard: the plain indexed table must be supported before we force strict liveness",
                     CursorCompactor.unsupportedMetadata(real));

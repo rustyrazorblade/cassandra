@@ -46,6 +46,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -78,6 +79,7 @@ public class Cursor2iRandomizedDifferentialTest extends CQLTester
 
     private boolean cursorCompactionWasEnabled;
     private String selectedFormatWas;
+    private String defaultSecondaryIndexWas;
 
     @Before
     public void selectBtiAndSnapshot()
@@ -85,6 +87,11 @@ public class Cursor2iRandomizedDifferentialTest extends CQLTester
         cursorCompactionWasEnabled = DatabaseDescriptor.cursorCompactionEnabled();
         selectedFormatWas = DatabaseDescriptor.getSelectedSSTableFormat().name();
         DatabaseDescriptor.setSelectedSSTableFormat("bti");
+        // This test exercises legacy 2i on the cursor compaction path. The test-latest profile
+        // defaults CREATE INDEX to SAI, which has no per-index backing table. Force the legacy
+        // index so a bare CREATE INDEX builds a legacy_local_table index.
+        defaultSecondaryIndexWas = DatabaseDescriptor.getDefaultSecondaryIndex();
+        DatabaseDescriptor.setDefaultSecondaryIndex(CassandraIndex.NAME);
     }
 
     @After
@@ -92,6 +99,7 @@ public class Cursor2iRandomizedDifferentialTest extends CQLTester
     {
         DatabaseDescriptor.setCursorCompactionEnabled(cursorCompactionWasEnabled);
         DatabaseDescriptor.setSelectedSSTableFormat(selectedFormatWas);
+        DatabaseDescriptor.setDefaultSecondaryIndex(defaultSecondaryIndexWas);
     }
 
     @Test

@@ -233,7 +233,7 @@ public class CursorReadGateTest extends CursorReadDifferentialTester
         // (CursorCompactor.unsupportedMetadata allows it), so a base-table read of such a table is
         // cursor-served, not a fallback shape.  This is the read side of the 2i cursor support.
         createTable("CREATE TABLE %s (pk bigint, ck bigint, v1 bigint, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE INDEX ON %s (v1)");
+        createIndex("CREATE INDEX ON %s (v1) USING 'legacy_local_table'");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         cfs.disableAutoCompaction();
         for (long ck = 0; ck < 10; ck++)
@@ -252,7 +252,7 @@ public class CursorReadGateTest extends CursorReadDifferentialTester
         // (CursorCompactor.unsupportedMetadata rejects it), so the base-table read falls back to the
         // iterator.  Preserves the fallback coverage the old blanket indexed-table gate provided.
         createTable("CREATE TABLE %s (pk bigint, ck bigint, m map<text, text>, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE INDEX ON %s (values(m))");
+        createIndex("CREATE INDEX ON %s (values(m)) USING 'legacy_local_table'");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         cfs.disableAutoCompaction();
         for (long ck = 0; ck < 10; ck++)
@@ -265,14 +265,29 @@ public class CursorReadGateTest extends CursorReadDifferentialTester
     }
 
     /**
-     * The read gate runs on every read, so it must not log when it rejects a table.  An indexed
-     * table is always rejected, and a log line per read floods debug.log.
+     * The read gate runs on every read, so it must not log when it rejects a table.  A legacy
+     * index on a collection column is rejected, and a log line per read floods debug.log.
      */
     @Test
-    public void indexedTableReadGateDoesNotLog() throws Throwable
+    public void complexColumnIndexedTableReadGateDoesNotLog() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, m map<text, text>, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s (values(m)) USING 'legacy_local_table'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        execute("UPDATE %s SET m['k'] = ? WHERE pk = ? AND ck = ?", "v", 1L, 1L);
+        flush();
+        assertReadGateRejectsWithoutLogging(cfs);
+    }
+
+    /**
+     * A table with a CUSTOM index (SAI) is rejected too, so that rejection must not log either.
+     */
+    @Test
+    public void customIndexedTableReadGateDoesNotLog() throws Throwable
     {
         createTable("CREATE TABLE %s (pk bigint, ck bigint, v1 bigint, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE INDEX ON %s (v1)");
+        createIndex("CREATE CUSTOM INDEX ON %s (v1) USING 'StorageAttachedIndex'");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         cfs.disableAutoCompaction();
         execute("INSERT INTO %s (pk, ck, v1) VALUES (?, ?, ?)", 1L, 1L, 1L);
