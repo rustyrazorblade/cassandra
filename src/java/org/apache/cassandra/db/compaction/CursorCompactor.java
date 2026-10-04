@@ -569,7 +569,7 @@ public class CursorCompactor extends CompactionInfo.Holder
     private final DataOutputBuffer indexValueBuffer = new DataOutputBuffer();
     // The table's clustering types, used to rebuild a row's clustering for the index transaction.
     // Null unless maintainLegacyIndexes is true.
-    private List<AbstractType<?>> clusteringTypesList;
+    private AbstractType<?>[] clusteringTypesList;
     // One reusable base-key holder per compaction, refilled with a fresh key-bytes clone at each
     // partition start. The legacy index path reads only getKey(); it never reads the token. So the
     // holder carries a shared sentinel token, which avoids the per-partition Token and
