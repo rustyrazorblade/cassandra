@@ -31,10 +31,15 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CounterId;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Differential coverage for COUNTER tables.  Counter merge differs from normal reconciliation:
@@ -298,6 +303,150 @@ public class CounterDifferentialCompactionTest extends DifferentialCompactionTes
 
         // compact: the single marked-local cell must be cleared, matching the iterator
         assertCursorMatchesIteratorAcrossGenerations(cfs);
+    }
+
+    /**
+     * A regular and a static counter dropped after several sstables of increments. Every cell is at
+     * or below the drop time, so the read drops them all, and the kept counters still merge.
+     */
+    @Test
+    public void droppedCounterColumns() throws Exception
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, c1 counter, c2 counter, s1 counter static, " +
+                    "s2 counter static, PRIMARY KEY (pk, ck)) WITH gc_grace_seconds = 864000");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+
+        for (int round = 0; round < 3; round++)
+        {
+            incrementAll(round);
+            flush();
+        }
+
+        execute("ALTER TABLE %s DROP (c2, s2)");
+
+        for (long pk = 0; pk < 4; pk++)
+        {
+            execute("UPDATE %s SET s1 = s1 + 1 WHERE pk = ?", pk);
+            for (long ck = 0; ck < 5; ck++)
+                execute("UPDATE %s SET c1 = c1 + 1 WHERE pk = ? AND ck = ?", pk, ck);
+        }
+        flush();
+
+        String json = allJson(assertCursorMatchesIteratorAcrossGenerations(cfs));
+        assertEquals("cells of a dropped counter at or below the drop time must not survive",
+                     0, countOccurrences(json, cellName("c2")) + countOccurrences(json, cellName("s2")));
+        assertTrue("the kept counters must survive", countOccurrences(json, cellName("c1")) > 0);
+    }
+
+    /**
+     * As {@link #droppedCounterColumns}, but the drop time sits between the first sstable and the
+     * next two. A counter write cannot take USING TIMESTAMP, so the drop takes it instead. Cells
+     * of the later sstables are above the drop time, survive the read, and merge across sstables.
+     */
+    @Test
+    public void droppedCounterColumnsWithCellsAboveDropTime() throws Exception
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, c1 counter, c2 counter, s1 counter static, " +
+                    "s2 counter static, PRIMARY KEY (pk, ck)) WITH gc_grace_seconds = 864000");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+
+        incrementAll(0);
+        flush();
+        long dropTime = ClientState.getTimestamp();
+        for (int round = 1; round < 3; round++)
+        {
+            incrementAll(round);
+            flush();
+        }
+
+        execute("ALTER TABLE %s DROP (c2, s2) USING TIMESTAMP " + dropTime);
+
+        String json = allJson(assertCursorMatchesIteratorAcrossGenerations(cfs));
+        assertTrue("cells of a dropped regular counter above the drop time must survive",
+                   countOccurrences(json, cellName("c2")) > 0);
+        assertTrue("cells of a dropped static counter above the drop time must survive",
+                   countOccurrences(json, cellName("s2")) > 0);
+    }
+
+    /** The dropped counter was the table's only regular column; some cells are above the drop time. */
+    @Test
+    public void droppedOnlyRegularCounterColumn() throws Exception
+    {
+        // big/SSTableReversedIterator reads buffered rows back through BTreeRow.filter, which keeps only
+        // the schema's columns, while forward BIG and BTI pass the dropped column through the wildcard fetches()
+        reverseSliceReadback = !BigFormat.isSelected();
+
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, c counter, PRIMARY KEY (pk, ck)) " +
+                    "WITH gc_grace_seconds = 864000");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+
+        long dropTime = 0;
+        for (int round = 0; round < 3; round++)
+        {
+            for (long pk = 0; pk < 4; pk++)
+                for (long ck = 0; ck < 5; ck++)
+                    execute("UPDATE %s SET c = c + ? WHERE pk = ? AND ck = ?", ck + round, pk, ck);
+            flush();
+            if (round == 0)
+                dropTime = ClientState.getTimestamp();
+        }
+
+        execute("ALTER TABLE %s DROP c USING TIMESTAMP " + dropTime);
+
+        String json = allJson(assertCursorMatchesIteratorAcrossGenerations(cfs));
+        assertTrue("cells of the dropped counter above the drop time must survive",
+                   countOccurrences(json, cellName("c")) > 0);
+    }
+
+    /**
+     * The dropped counter was the table's only static column; some cells are above the drop time.
+     * The iterator discards a static row when the schema has no static column, so the cursor must
+     * drop these cells too.
+     */
+    @Test
+    public void droppedOnlyStaticCounterColumn() throws Exception
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, c counter, s counter static, PRIMARY KEY (pk, ck)) " +
+                    "WITH gc_grace_seconds = 864000");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+
+        long dropTime = 0;
+        for (int round = 0; round < 3; round++)
+        {
+            for (long pk = 0; pk < 4; pk++)
+            {
+                execute("UPDATE %s SET s = s + ? WHERE pk = ?", pk + round + 1, pk);
+                for (long ck = 0; ck < 5; ck++)
+                    execute("UPDATE %s SET c = c + ? WHERE pk = ? AND ck = ?", ck + round, pk, ck);
+            }
+            flush();
+            if (round == 0)
+                dropTime = ClientState.getTimestamp();
+        }
+
+        execute("ALTER TABLE %s DROP s USING TIMESTAMP " + dropTime);
+
+        assertCursorMatchesIteratorAcrossGenerations(cfs);
+    }
+
+    /** Increments c1, c2, s1 and s2 of the dropped-counter tables above, by amounts that depend on round. */
+    private void incrementAll(int round)
+    {
+        for (long pk = 0; pk < 4; pk++)
+        {
+            execute("UPDATE %s SET s1 = s1 + ?, s2 = s2 + ? WHERE pk = ?", pk + round + 1, pk * 7 + round, pk);
+            for (long ck = 0; ck < 5; ck++)
+                execute("UPDATE %s SET c1 = c1 + ?, c2 = c2 + ? WHERE pk = ? AND ck = ?", ck + round, -ck - round, pk, ck);
+        }
+    }
+
+    private static String cellName(String column)
+    {
+        return "\"name\":\"" + column + '"';
     }
 
     /** Purge boundary for counter tombstones: gcBefore at and past the deletion second. */

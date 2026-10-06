@@ -268,16 +268,16 @@ public class CursorCompactor extends CompactionInfo.Holder
      *   dropped SIMPLE column                     cursor    SUPPORTED
      *   dropped MULTI-CELL column, re-added       cursor    SUPPORTED
      *   dropped MULTI-CELL column, still dropped  iterator  NOT SUPPORTED here, and BROKEN there
-     *   dropped COUNTER column                    iterator  NOT SUPPORTED here
+     *   dropped COUNTER column                    cursor    SUPPORTED
      *
      * A dropped SIMPLE column never fires the gate, and
      * {@code DroppedColumnDifferentialCompactionTest} covers it. Neither does a re-added multi-cell
      * column, because the gate tests {@code metadata.getColumn(name) == null} and a re-add puts the
      * column back in the schema; {@code droppedThenReaddedComplexColumnDeletionNotResurrected}
-     * covers that. A dropped COUNTER column has no cursor support at all: {@link #mergeCells} throws
-     * for a counter cell, and {@link #unsupportedSchema} rejects a counter the schema still has. The
-     * iterator path handles it. The remaining shape, a multi-cell column still out of the schema, is
-     * the reason this gate exists.
+     * covers that. A dropped COUNTER column is a simple column, so it never fires the gate either.
+     * The reader applies the drop filter to it as to any simple column, and {@code mergeCounterCells}
+     * merges the cells that survive; {@code CounterDifferentialCompactionTest} covers it. The
+     * remaining shape, a multi-cell column still out of the schema, is the reason this gate exists.
      *
      * THE DROPPED MULTI-CELL CASE, AND WHY THE FALLBACK TARGET IS NOT SAFE EITHER
      *
@@ -319,10 +319,10 @@ public class CursorCompactor extends CompactionInfo.Holder
         // RegularAndStaticColumns iterates statics then regulars, so this covers both
         for (ColumnMetadata column : reader.header.columns())
         {
-            if (isDroppedMultiCellOrCounterColumn(metadata, column, reader.header.getType(column)))
+            if (isDroppedMultiCellColumn(metadata, column, reader.header.getType(column)))
             {
                 LOGGER.debug("Cursor compaction for table: {} keyspace: {} is not supported. REASON: A multi-cell " +
-                             "or counter column dropped from the schema is still carried in the header of {}, which " +
+                             "column dropped from the schema is still carried in the header of {}, which " +
                              "the cursor path does not yet cover. column={}",
                              metadata.name, metadata.keyspace, reader.descriptor, column);
                 return true;
@@ -332,16 +332,15 @@ public class CursorCompactor extends CompactionInfo.Holder
     }
 
     /**
-     * True if {@code column} is a complex or counter column that the schema has dropped.
+     * True if {@code column} is a complex column that the schema has dropped.
      *
      * @param diskType the type the header records for {@code column}. Test this type as well as
      *                 the schema type, because the reader decodes against the header type.
      */
-    private static boolean isDroppedMultiCellOrCounterColumn(TableMetadata metadata, ColumnMetadata column, AbstractType<?> diskType)
+    private static boolean isDroppedMultiCellColumn(TableMetadata metadata, ColumnMetadata column, AbstractType<?> diskType)
     {
-        boolean isMultiCellOrCounter = column.isComplex() || column.isCounterColumn()
-                                      || (diskType != null && (diskType.isMultiCell() || diskType.isCounter()));
-        return isMultiCellOrCounter && metadata.getColumn(column.name) == null;
+        boolean isMultiCell = column.isComplex() || (diskType != null && diskType.isMultiCell());
+        return isMultiCell && metadata.getColumn(column.name) == null;
     }
 
     private static final Logger LOGGER = LoggerFactory.getLogger(CursorCompactor.class.getName());

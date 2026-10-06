@@ -120,6 +120,12 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
         return false;
     }
 
+    /**
+     * Whether {@link #assertEveryRowReadableThroughASlice} also seeks each row with a reverse slice.
+     * A scenario turns it off only for a read the format itself answers differently in reverse.
+     */
+    protected boolean reverseSliceReadback = true;
+
     public static final class CapturedSSTable
     {
         final Path dir;                 // copied component files, named by component
@@ -621,7 +627,7 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
                 pending.advance(sstable, key, entry, unfiltereds, granularity);
 
                 assertPartitionDeletionReadableFromIndexEntry(sstable, key, entry, partitionDeletion);
-                assertEveryProbeReturnsExactly(sstable, metadata, fetchAll, key, probes, cellsComparable);
+                assertEveryProbeReturnsExactly(sstable, metadata, fetchAll, key, probes, cellsComparable, reverseSliceReadback);
             }
         }
         pending.finish(sstable, granularity);
@@ -658,15 +664,17 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
         }
     }
 
-    /** Every probe row of one partition, seeked in both directions. */
+    /** Every probe row of one partition, seeked forward, and in reverse when {@code alsoReversed}. */
     private static void assertEveryProbeReturnsExactly(SSTableReader sstable, TableMetadata metadata,
                                                        ColumnFilter fetchAll, DecoratedKey key,
-                                                       List<Row> probes, boolean cellsComparable)
+                                                       List<Row> probes, boolean cellsComparable,
+                                                       boolean alsoReversed)
     {
         for (Row expected : probes)
         {
             assertSliceReturnsExactly(sstable, metadata, fetchAll, key, expected, false, cellsComparable);
-            assertSliceReturnsExactly(sstable, metadata, fetchAll, key, expected, true, cellsComparable);
+            if (alsoReversed)
+                assertSliceReturnsExactly(sstable, metadata, fetchAll, key, expected, true, cellsComparable);
         }
     }
 

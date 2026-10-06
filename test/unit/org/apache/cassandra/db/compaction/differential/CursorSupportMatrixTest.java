@@ -403,13 +403,13 @@ public class CursorSupportMatrixTest extends CQLTester
                    isSupportedNow(plain));
     }
 
-    /** A dropped counter column stays gated: the cursor path has no counter merge. */
+    /** A dropped counter column that a header still lists compacts through the cursor. */
     @Test
-    public void droppedCounterUnsupportedFromHeaders() throws Exception
+    public void droppedCounterSupportedFromHeaders() throws Exception
     {
         Assume.assumeTrue("requires the BIG sstable format", BigFormat.isSelected());
 
-        // one counter only, so the drop leaves no counter in the schema for unsupportedSchema to catch
+        // one counter only, so the drop leaves no counter in the schema
         createTable("CREATE TABLE %s (pk bigint, ck bigint, c counter, PRIMARY KEY (pk, ck))");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         cfs.disableAutoCompaction();
@@ -421,8 +421,7 @@ public class CursorSupportMatrixTest extends CQLTester
 
         execute("ALTER TABLE %s DROP c");
 
-        assertFalse("the dropped counter must leave the metadata check satisfied, which is exactly " +
-                    "why the header check is needed",
+        assertFalse("the dropped counter must leave the metadata check satisfied",
                     CursorCompactor.unsupportedMetadata(cfs.metadata()));
 
         boolean anyHeaderStillHasIt = false;
@@ -432,9 +431,9 @@ public class CursorSupportMatrixTest extends CQLTester
         assertTrue("expected a pre-drop sstable header to still list the dropped counter",
                    anyHeaderStillHasIt);
 
-        assertFalse("cursor compaction must refuse a table whose input headers still carry a " +
-                    "counter column; the cursor has no counter merge",
-                    isSupportedNow(cfs));
+        assertTrue("cursor compaction must accept a table whose input headers still carry a " +
+                   "dropped counter column",
+                   isSupportedNow(cfs));
     }
 
     private boolean isSupportedNow(ColumnFamilyStore cfs) throws Exception
