@@ -142,7 +142,7 @@ public class RandomDifferentialCompactionTest extends DifferentialCompactionTest
         JavaRandom qtRandom = new JavaRandom(seed);
         Random workload = new Random(seed);
 
-        TableMetadata metadata = generateSupportedMetadata(qtRandom, workload);
+        TableMetadata metadata = generateSupportedMetadata(seed, qtRandom, workload);
 
         maybeCreateUDTs(metadata);
         String createTableCql = metadata.toCqlString(true, false, false)
@@ -190,9 +190,14 @@ public class RandomDifferentialCompactionTest extends DifferentialCompactionTest
     }
 
     /** Generates a random table restricted to the surface the cursor pipeline supports. */
-    private static TableMetadata generateSupportedMetadata(JavaRandom qtRandom, Random workload)
+    private static TableMetadata generateSupportedMetadata(long seed, JavaRandom qtRandom, Random workload)
     {
-        Gen<String> udtName = Generators.unique(IDENTIFIER_GEN);
+        // Every example shares KEYSPACE, and the user types are created with IF NOT EXISTS, so a name
+        // reused by a later example would bind it to an earlier type of another shape. The seed suffix
+        // keeps names apart across examples without drawing from the random source, so a replayed seed
+        // still generates the same schema.
+        String suffix = "_" + Long.toHexString(seed);
+        Gen<String> udtName = Generators.unique(IDENTIFIER_GEN).map(name -> name + suffix);
         TypeGenBuilder safePrimary = AbstractTypeGenerators.withoutUnsafeEquality().withUDTNames(udtName);
         TableMetadata metadata;
         do
