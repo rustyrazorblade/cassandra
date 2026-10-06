@@ -367,6 +367,8 @@ public class CursorCompactor extends CompactionInfo.Holder
     private final StatefulCursor[] sstableCursors;
     private final boolean[] sstableCursorsEqualsNext;
     private final boolean hasStaticColumns;
+    // false once the last static column is dropped, though input headers may still list it
+    private final boolean schemaHasStaticColumns;
     private final boolean enforceStrictLiveness;
 
     /**
@@ -481,6 +483,7 @@ public class CursorCompactor extends CompactionInfo.Holder
 
         TableMetadata metadata = metadata();
         this.hasStaticColumns = anyStaticColumns(this.sstables);
+        this.schemaHasStaticColumns = !metadata.staticColumns().isEmpty();
         /**
          * Pipeline should end up similar to the one in {@link CompactionIterator}:
          * [MERGED -> ?TopPartitionTracker -> GarbageSkipper -> Purger -> org.apache.cassandra.db.transform.DuplicateRowChecker -> Abortable] -> next()
@@ -654,10 +657,21 @@ public class CursorCompactor extends CompactionInfo.Holder
             return;
 
         int staticRowMergeLimit = prepareAndSortStaticForMerge(partitionMergeLimit);
+        boolean staticRowMerged = false;
         if (staticRowMergeLimit != 0)
         {
-            // No steal here: this call's return value is not consumed.
-            mergeRows(staticRowMergeLimit, activeDeletion, true, false);
+            // Like UnfilteredRowIterators.mergeStaticRows: with no static column in the schema, the
+            // whole static row is discarded, even cells above the drop time.
+            if (schemaHasStaticColumns)
+            {
+                // No steal here: this call's return value is not consumed.
+                mergeRows(staticRowMergeLimit, activeDeletion, true, false);
+                staticRowMerged = true;
+            }
+            else
+            {
+                skipRows(staticRowMergeLimit, true);
+            }
             // Required. A cursor left at UNFILTERED_END still holds the static descriptor, and
             // STATIC_CLUSTERING sorts ahead of every row, so the unfiltered loop re-merges the
             // consumed position as a phantom row. The output is unaffected; rowMergeCounters is
@@ -666,7 +680,7 @@ public class CursorCompactor extends CompactionInfo.Holder
         }
         if (isPartitionStarted())
         {
-            if (staticRowMergeLimit == 0) ssTableCursorWriter.writeEmptyStaticRow();
+            if (!staticRowMerged) ssTableCursorWriter.writeEmptyStaticRow();
             partitionHeaderLength = (int) (ssTableCursorWriter.getPosition() - ssTableCursorWriter.getPartitionStart());
         }
     }
@@ -848,7 +862,7 @@ public class CursorCompactor extends CompactionInfo.Holder
         if (isRowDropped && enforceStrictLiveness
             && (mergedRow.hasDeletionAtNow || anyMergedCellDeadAtNow(rowMergeLimit, rowActiveDeletion, isStatic)))
         {
-            skipRowsOnStrictLiveness(rowMergeLimit, isStatic);
+            skipRows(rowMergeLimit, isStatic);
         }
         else
             isRowDropped = mergeAndWriteRow(rowMergeLimit, rowActiveDeletion, isRowDropped, isStatic, isFirstUnfiltered);
@@ -1000,7 +1014,7 @@ public class CursorCompactor extends CompactionInfo.Holder
         }
     }
 
-    private void skipRowsOnStrictLiveness(int rowMergeLimit, boolean isStatic) throws IOException
+    private void skipRows(int rowMergeLimit, boolean isStatic) throws IOException
     {
         for (int i = 0; i < rowMergeLimit; i++)
         {
