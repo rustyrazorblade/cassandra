@@ -710,7 +710,8 @@ public class CursorCompactor extends CompactionInfo.Holder
         // only runs from close(), which never runs on a constructor that throws. If anything below
         // fails (e.g. an I/O error opening the partial-range cursors), unregister here before
         // rethrowing so a failed setup doesn't leave a phantom nodetool compactionstats entry that
-        // never clears.
+        // never clears. It also closes any cursors already opened.
+        StatefulCursor[] cursors = null;
         try
         {
             TableMetadata metadata = metadata();
@@ -720,7 +721,8 @@ public class CursorCompactor extends CompactionInfo.Holder
             this.hasStaticColumns = anyStaticColumns;
             this.schemaHasStaticColumns = !metadata.staticColumns().isEmpty();
 
-            this.sstableCursors = convertSSTablesToPartialRangeCursors(boundsBySSTable, DatabaseDescriptor.getCompactionReadDiskAccessMode());
+            cursors = convertSSTablesToPartialRangeCursors(boundsBySSTable, DatabaseDescriptor.getCompactionReadDiskAccessMode());
+            this.sstableCursors = cursors;
             this.sstableCursorsEqualsNext = new boolean[sstables.size()];
             this.enforceStrictLiveness = controller.cfs.metadata.get().enforceStrictLiveness();
             this.probeCursorOrder = enforceStrictLiveness ? new StatefulCursor[sstableCursors.length] : null;
@@ -736,6 +738,8 @@ public class CursorCompactor extends CompactionInfo.Holder
         }
         catch (Throwable t)
         {
+            if (cursors != null)
+                Throwables.closeNonNullAndAddSuppressed(t, cursors);
             activeCompactions.finishCompaction(this);
             throw t;
         }
