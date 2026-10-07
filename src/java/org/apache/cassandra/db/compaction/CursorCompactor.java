@@ -497,22 +497,33 @@ public class CursorCompactor extends CompactionInfo.Holder
          * {@link CompactionIterator#CompactionIterator(OperationType, List, AbstractCompactionController, long, TimeUUID, ActiveCompactionsTracker)}
          */
 
-        this.sstableCursors = convertScannersToCursors(scanners, sstables, DatabaseDescriptor.getCompactionReadDiskAccessMode());
-        this.sstableCursorsEqualsNext = new boolean[sstables.size()];
-        this.enforceStrictLiveness = controller.cfs.metadata.get().enforceStrictLiveness();
-        this.probeCursorOrder = new StatefulCursor[sstableCursors.length];
-        this.probeEqualsNext = new boolean[sstableCursors.length];
-        this.probeCursorState = new int[sstableCursors.length];
-        this.probeComplexDeletion = DeletionTime.ReusableDeletionTime.live();
+        StatefulCursor[] cursors = convertScannersToCursors(scanners, sstables, DatabaseDescriptor.getCompactionReadDiskAccessMode());
+        // close() never runs on a constructor that throws, so a failure below must close the cursors itself
+        try
+        {
+            this.sstableCursors = cursors;
+            this.sstableCursorsEqualsNext = new boolean[sstables.size()];
+            this.enforceStrictLiveness = controller.cfs.metadata.get().enforceStrictLiveness();
+            this.probeCursorOrder = new StatefulCursor[sstableCursors.length];
+            this.probeEqualsNext = new boolean[sstableCursors.length];
+            this.probeCursorState = new int[sstableCursors.length];
+            this.probeComplexDeletion = DeletionTime.ReusableDeletionTime.live();
 
-        purger = new Purger(type, controller);
+            purger = new Purger(type, controller);
 
-        lastWrittenPartition = new PartitionDescriptor(metadata.partitioner.createReusableKey(0));
-        lastWrittenUnfiltered = new UnfilteredDescriptor(metadata.comparator.subtypes());
-        // A steal moves a descriptor between cursors, and to the write-side instance built from
-        // the table comparator above. Each parses a clustering with its own clusteringTypes, so
-        // all of them must parse identically.
-        assert clusteringParsingAgrees() : "the cursors disagree on how to parse a clustering: " + metadata;
+            lastWrittenPartition = new PartitionDescriptor(metadata.partitioner.createReusableKey(0));
+            lastWrittenUnfiltered = new UnfilteredDescriptor(metadata.comparator.subtypes());
+            // A steal moves a descriptor between cursors, and to the write-side instance built from
+            // the table comparator above. Each parses a clustering with its own clusteringTypes, so
+            // all of them must parse identically.
+            assert clusteringParsingAgrees() : "the cursors disagree on how to parse a clustering: " + metadata;
+        }
+        catch (RuntimeException | Error e)
+        {
+            Throwables.closeNonNullAndAddSuppressed(e, cursors);
+            activeCompactions.finishCompaction(this);
+            throw e;
+        }
     }
 
     /**
