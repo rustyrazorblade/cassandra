@@ -111,6 +111,8 @@ public class RandomDifferentialCompactionTest extends DifferentialCompactionTest
     /** Run-level index-block coverage; asserted at the end of {@link #randomizedDifferential}. */
     private int examplesWithRowIndex;
     private int rowIndexPartitions;
+    /** Examples that are not counter examples; only these count toward the row index coverage. */
+    private int nonCounterExamples;
 
     @Test
     public void randomizedDifferential() throws Throwable
@@ -124,12 +126,12 @@ public class RandomDifferentialCompactionTest extends DifferentialCompactionTest
         runner.run(this::runOneExample);
 
         // assert the soak actually built a row index somewhere, so it does not silently cover nothing
-        logger.info("{} of {} examples produced a partition with a row index; {} indexed " +
-                    "partitions in total", examplesWithRowIndex, EXAMPLES, rowIndexPartitions);
-        assertTrue("no example produced a partition with a row index over " + EXAMPLES + " examples (run seed " +
-                   runner.startSeed + "): every partition stayed below column_index_size, so the writer built " +
-                   "no row index and none was read back",
-                   examplesWithRowIndex > 0);
+        logger.info("{} of {} non-counter examples produced a partition with a row index; {} indexed " +
+                    "partitions in total", examplesWithRowIndex, nonCounterExamples, rowIndexPartitions);
+        assertTrue("no example produced a partition with a row index over " + nonCounterExamples +
+                   " non-counter examples (run seed " + runner.startSeed + "): every partition stayed below " +
+                   "column_index_size, so the writer built no row index and none was read back",
+                   nonCounterExamples == 0 || examplesWithRowIndex > 0);
     }
 
     /** Generates a row whose clustering fits the 64KiB key limit, redrawing until it does. */
@@ -164,6 +166,7 @@ public class RandomDifferentialCompactionTest extends DifferentialCompactionTest
             runCounterExample(seed, workload);
             return;
         }
+        nonCounterExamples++;
 
         TableMetadata metadata = generateSupportedMetadata(seed, qtRandom, workload);
 
