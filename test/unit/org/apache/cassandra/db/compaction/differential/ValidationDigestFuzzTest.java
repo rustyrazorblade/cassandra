@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Digest;
@@ -55,10 +56,14 @@ import static org.junit.Assert.assertTrue;
  * row width, tombstone shape, purge/clock mode) and asserts per-partition digest parity between
  * the legacy compaction-iterator path and the cursor path.
  *
- * <p>Follows the RandomSchemaTest.Builder idiom: a default seed from System.currentTimeMillis(),
- * a fixed-seed override for regression tests, and a PropertyError that prints the seed on failure.
+ * <p>The run seed defaults to System.currentTimeMillis() and is logged.  A failure throws a
+ * PropertyError with the run seed, the example index, and that example's dataSeed and clockSeed.
+ * Replay with -Dcassandra.test.differential.seed=S, and add
+ * -Dcassandra.test.differential.example_index=I to run only example I.  Plain ant does not pass these
+ * properties to the forked test JVM, so run through test-isolated.sh, or pass them inside
+ * -Dtest.jvm.args.  nowInSec comes from the wall clock, so a replay draws a new one.
  *
- * <p>The strategy in TESTING.md requires three things this test honours:
+ * <p>The test does three things:
  * <ul>
  *   <li>Every example forces at least one deletion feature and one collection feature.  These are
  *       the paths where the two validation paths can diverge, so they are never absent.</li>
@@ -68,7 +73,7 @@ import static org.junit.Assert.assertTrue;
  *       because QuickTheories shrinking is off repo-wide (CASSANDRA-15554).</li>
  * </ul>
  *
- * <p>This is a unit-tier smoke check: a small example count and fixed checked-in seeds.  The empty
+ * <p>This is a unit-tier smoke check with a small example count.  The empty
  * partition edge lives in the matrix, not here, because every fuzz example carries data to force
  * its features.  Counters, statics, UDTs, and tuples are covered by the matrix base.  Wide,
  * block-indexed and 100K-plus partitions belong in test/long and test/burn.
@@ -79,7 +84,7 @@ public class ValidationDigestFuzzTest extends CQLTester
     // failure is reduced and persisted as a regression test.
     private static final long[] REGRESSION_SEEDS = new long[0];
 
-    // Small example count for the unit-tier smoke check.  test/long uses a larger count.
+    // Small example count for the unit-tier smoke check.
     private static final int EXAMPLES_UNIT = 10;
 
     // Bounded resamples before an example is skipped.  A draw that resolves empty or unsupported
@@ -92,8 +97,9 @@ public class ValidationDigestFuzzTest extends CQLTester
     @Test
     public void fuzzValidationDigestParity() throws Throwable
     {
-        long seed = System.currentTimeMillis();
-        logger.info("fuzzValidationDigestParity seed={}", seed);
+        long seed = CassandraRelevantProperties.TEST_DIFFERENTIAL_SEED.getLong(System.currentTimeMillis());
+        logger.info("fuzzValidationDigestParity seed={}; replay with -D{}={}",
+                    seed, CassandraRelevantProperties.TEST_DIFFERENTIAL_SEED.getKey(), seed);
         runFuzz(seed, EXAMPLES_UNIT);
     }
 
@@ -112,10 +118,15 @@ public class ValidationDigestFuzzTest extends CQLTester
         Random dataSeedRng = new Random(seed);
         Random clockSeedRng = new Random(seed ^ 0x5EED5EEDL);
 
-        for (int i = 0; i < examples; i++)
+        // with an example index set, still draw the earlier examples' seeds, so example I gets the same ones
+        int onlyExample = CassandraRelevantProperties.TEST_DIFFERENTIAL_EXAMPLE_INDEX.getInt(-1);
+        for (int i = 0; i < Math.max(examples, onlyExample + 1); i++)
         {
             long dataSeed = dataSeedRng.nextLong();
             long clockSeed = clockSeedRng.nextLong();
+            if (onlyExample >= 0 && i != onlyExample)
+                continue;
+            logger.info("fuzzValidationDigestParity example={} dataSeed={} clockSeed={}", i, dataSeed, clockSeed);
             runExample(seed, dataSeed, clockSeed, i);
         }
     }
@@ -130,6 +141,7 @@ public class ValidationDigestFuzzTest extends CQLTester
         for (int attempt = 0; attempt < MAX_RESAMPLE_ATTEMPTS; attempt++)
         {
             Example example = drawExample(dataRng, clockRng);
+            logger.debug("fuzzValidationDigestParity example={} attempt={} drew {}", index, attempt, example);
             try
             {
                 verify(example);
@@ -139,9 +151,10 @@ public class ValidationDigestFuzzTest extends CQLTester
             {
                 // Empty or unsupported draw.  Resample from the advanced RNG.
             }
-            catch (AssertionError failure)
+            catch (Throwable failure)
             {
-                Example minimal = shrink(example);
+                // any failure, not only an assertion, must carry the seed
+                Example minimal = failure instanceof AssertionError ? shrink(example) : example;
                 logger.error("fuzzValidationDigestParity minimized failing example to {}", minimal);
                 throw new PropertyError(seed, dataSeed, clockSeed, index, minimal, failure);
             }
@@ -282,8 +295,8 @@ public class ValidationDigestFuzzTest extends CQLTester
     // Hand-rolled greedy shrinker that runs automatically on failure.  It repeatedly tries one
     // reduction; it keeps the reduction only if the same assertion still fails.  A reduction that
     // passes, or that turns the run unsupported (SkipExample), is rejected, because a
-    // legacy-vs-legacy run hides the bug.  The pinned clock and timestamps never change, so a
-    // reduction stays reproducible.
+    // legacy-vs-legacy run hides the bug.  Every reduction keeps the example's nowInSec and the
+    // fixed write timestamps, so it is compared under the same conditions.
     private Example shrink(Example failing)
     {
         Example best = failing;
@@ -453,16 +466,17 @@ public class ValidationDigestFuzzTest extends CQLTester
         }
     }
 
-    /**
-     * PropertyError wrapping an assertion failure, printing the seed and the minimized example.
-     * Follows the RandomSchemaTest.PropertyError idiom.
-     */
+    /** Wraps a failure with the seeds and the minimized example, and says how to replay it. */
     public static class PropertyError extends AssertionError
     {
         public PropertyError(long seed, long dataSeed, long clockSeed, int exampleIndex, Example minimal, Throwable cause)
         {
-            super(String.format("Fuzz failure at example %d: seed=%d dataSeed=%d clockSeed=%d minimal=%s",
-                                exampleIndex, seed, dataSeed, clockSeed, minimal), cause);
+            super(String.format("Fuzz failure at example %d: seed=%d dataSeed=%d clockSeed=%d minimal=%s; replay with " +
+                                "-D%s=%d -D%s=%d through test-isolated.sh or -Dtest.jvm.args: %s",
+                                exampleIndex, seed, dataSeed, clockSeed, minimal,
+                                CassandraRelevantProperties.TEST_DIFFERENTIAL_SEED.getKey(), seed,
+                                CassandraRelevantProperties.TEST_DIFFERENTIAL_EXAMPLE_INDEX.getKey(), exampleIndex,
+                                cause), cause);
         }
     }
 }

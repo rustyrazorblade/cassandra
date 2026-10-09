@@ -682,6 +682,8 @@ public enum CassandraRelevantProperties
     TEST_DIFFERENTIAL_BLOCK_BOUNDARY_SWEEP("cassandra.test.differential.block_boundary.sweep", "160"),
     /** Number of generated examples the randomized differential soak runs; must be > 0. */
     TEST_DIFFERENTIAL_EXAMPLES("cassandra.test.differential.examples"),
+    /** Runs only this example index of a seeded fuzz run, so one failing example replays alone. */
+    TEST_DIFFERENTIAL_EXAMPLE_INDEX("cassandra.test.differential.example_index"),
     /**
      * Preserves a failed differential comparison's captured sstables for post-mortem instead of deleting
      * them. Off by default: the burn scenarios' captures are multi-GB and would fill a CI disk.
