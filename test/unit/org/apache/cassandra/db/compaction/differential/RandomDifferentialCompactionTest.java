@@ -60,6 +60,11 @@ import static org.junit.Assert.assertTrue;
 /**
  * Randomized soak for the cursor-vs-iterator differential harness: random supported schemas and
  * multi-round workloads flushed into overlapping sstables, then byte+logical comparison of both paths.
+ *
+ * Reproducing a failure: every failure message carries its seed. Rerun with
+ * -Dcassandra.test.differential.seed=N (the failing seed becomes example 0), or plug it into
+ * {@code withFixedSeed} below. Plain ant does not pass the property to the forked test JVM, so run
+ * through test-isolated.sh, or pass it inside -Dtest.jvm.args.
  */
 public class RandomDifferentialCompactionTest extends DifferentialCompactionTester
 {
@@ -106,14 +111,15 @@ public class RandomDifferentialCompactionTest extends DifferentialCompactionTest
         long nowMicros = TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis());
         assertTrue("the explicit-timestamp pool must sit above the wall clock: TIE_POOL_BASE=" +
                    TIE_POOL_BASE + " nowMicros=" + nowMicros, TIE_POOL_BASE > nowMicros);
-        new SeedRunner(EXAMPLES).run(this::runOneExample);
+        SeedRunner runner = new SeedRunner(EXAMPLES);
+        runner.run(this::runOneExample);
 
         // assert the soak actually built a row index somewhere, so it does not silently cover nothing
         logger.info("{} of {} examples produced a partition with a row index; {} indexed " +
                     "partitions in total", examplesWithRowIndex, EXAMPLES, rowIndexPartitions);
-        assertTrue("no example produced a partition with a row index over " + EXAMPLES +
-                   " examples: every partition stayed below column_index_size, so BtiCursorIndexWriter " +
-                   "took trieRoot -1 everywhere and no row trie was written or read back",
+        assertTrue("no example produced a partition with a row index over " + EXAMPLES + " examples (run seed " +
+                   runner.startSeed + "): every partition stayed below column_index_size, so the writer built " +
+                   "no row index and none was read back",
                    examplesWithRowIndex > 0);
     }
 
@@ -692,6 +698,8 @@ public class RandomDifferentialCompactionTest extends DifferentialCompactionTest
         private static final long mask = (1L << 48) - 1;
 
         private long seed = CassandraRelevantProperties.TEST_DIFFERENTIAL_SEED.getLong(System.currentTimeMillis());
+        /** The seed of example 0, which replays the whole run. */
+        private long startSeed;
         private final int examples;
 
         SeedRunner(int examples)
@@ -714,6 +722,9 @@ public class RandomDifferentialCompactionTest extends DifferentialCompactionTest
 
         void run(SeededTest test) throws Throwable
         {
+            startSeed = seed;
+            logger.info("randomizedDifferential run seed={}; replay with -D{}={}",
+                        startSeed, CassandraRelevantProperties.TEST_DIFFERENTIAL_SEED.getKey(), startSeed);
             for (int i = 0; i < examples; i++)
             {
                 if (i > 0)
@@ -730,7 +741,9 @@ public class RandomDifferentialCompactionTest extends DifferentialCompactionTest
                 catch (Throwable t)
                 {
                     // keep the cause's detail in the top-level message, the only one junit XML preserves reliably
-                    throw new AssertionError("Failure for seed " + seed + " (example " + i + "): " + t.getMessage(), t);
+                    throw new AssertionError("Failure for seed " + seed + " (example " + i + "); replay with -D" +
+                                             CassandraRelevantProperties.TEST_DIFFERENTIAL_SEED.getKey() + '=' + seed +
+                                             " through test-isolated.sh or -Dtest.jvm.args: " + t.getMessage(), t);
                 }
             }
         }

@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.harry.ColumnSpec;
@@ -54,8 +55,12 @@ public class HarryDifferentialCompactionTest extends DifferentialCompactionTeste
         // Check format support before entering withRandom, which would turn a skip into a failure.
         assumeCursorSupportedFormatSelected();
 
-        long seed = System.currentTimeMillis();
-        logger.info("harryTombstoneHistories seed={}", seed);
+        // replay with -Dcassandra.test.differential.seed=N, through test-isolated.sh or -Dtest.jvm.args
+        String seedProperty = CassandraRelevantProperties.TEST_DIFFERENTIAL_SEED.getKey();
+        boolean pinned = CassandraRelevantProperties.TEST_DIFFERENTIAL_SEED.isPresent();
+        long seed = CassandraRelevantProperties.TEST_DIFFERENTIAL_SEED.getLong(System.currentTimeMillis());
+        logger.info("harryTombstoneHistories seed={} ({}); replay with -D{}={}",
+                    seed, pinned ? "from " + seedProperty : "from the clock", seedProperty, seed);
         withRandom(seed, rng -> {
             String ks = "harry_diff_ks" + idGen.incrementAndGet();
             String table = "tbl" + idGen.incrementAndGet();
