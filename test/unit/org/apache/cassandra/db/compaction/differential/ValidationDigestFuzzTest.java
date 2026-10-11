@@ -53,8 +53,9 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * Seeded fuzz tester for validation digest parity.  Samples the content cube (partition width,
- * row width, tombstone shape, purge/clock mode) and asserts per-partition digest parity between
- * the legacy compaction-iterator path and the cursor path.
+ * row width, tombstone shape, purge/clock mode, kind of repair session) and asserts per-partition
+ * digest parity between the legacy compaction-iterator path and the cursor path, and equal Merkle
+ * trees for a repair session of the drawn kind.
  *
  * <p>The run seed defaults to System.currentTimeMillis() and is logged.  A failure throws a
  * PropertyError with the run seed, the example index, and that example's dataSeed and clockSeed.
@@ -173,8 +174,10 @@ public class ValidationDigestFuzzTest extends CQLTester
         final boolean mixedPurge;     // partition-delete even partitions, so some purge and some survive
         final boolean farFuturePurge;
         final long nowInSec;
+        final SessionValidationParity.SessionKind sessionKind;
 
-        Example(int partitions, int rowsPerPartition, int tombstoneKind, boolean mixedPurge, boolean farFuturePurge, long nowInSec)
+        Example(int partitions, int rowsPerPartition, int tombstoneKind, boolean mixedPurge, boolean farFuturePurge, long nowInSec,
+                SessionValidationParity.SessionKind sessionKind)
         {
             this.partitions = partitions;
             this.rowsPerPartition = rowsPerPartition;
@@ -182,18 +185,19 @@ public class ValidationDigestFuzzTest extends CQLTester
             this.mixedPurge = mixedPurge;
             this.farFuturePurge = farFuturePurge;
             this.nowInSec = nowInSec;
+            this.sessionKind = sessionKind;
         }
 
         Example with(int newPartitions, int newRowsPerPartition, int newTombstoneKind, boolean newMixedPurge)
         {
-            return new Example(newPartitions, newRowsPerPartition, newTombstoneKind, newMixedPurge, farFuturePurge, nowInSec);
+            return new Example(newPartitions, newRowsPerPartition, newTombstoneKind, newMixedPurge, farFuturePurge, nowInSec, sessionKind);
         }
 
         @Override
         public String toString()
         {
-            return String.format("Example{partitions=%d, rowsPerPartition=%d, tombstoneKind=%d, mixedPurge=%b, farFuturePurge=%b, nowInSec=%d}",
-                                 partitions, rowsPerPartition, tombstoneKind, mixedPurge, farFuturePurge, nowInSec);
+            return String.format("Example{partitions=%d, rowsPerPartition=%d, tombstoneKind=%d, mixedPurge=%b, farFuturePurge=%b, nowInSec=%d, sessionKind=%s}",
+                                 partitions, rowsPerPartition, tombstoneKind, mixedPurge, farFuturePurge, nowInSec, sessionKind);
         }
     }
 
@@ -213,7 +217,10 @@ public class ValidationDigestFuzzTest extends CQLTester
         boolean farFuturePurge = clockRng.nextBoolean();
         long nowInSec = farFuturePurge ? FBUtilities.nowInSeconds() + TimeUnit.DAYS.toSeconds(30)
                                        : FBUtilities.nowInSeconds();
-        return new Example(partitions, rowsPerPartition, tombstoneKind, mixedPurge, farFuturePurge, nowInSec);
+        // drawn last, so the draws above stay the same for a given seed
+        SessionValidationParity.SessionKind[] kinds = SessionValidationParity.SessionKind.values();
+        SessionValidationParity.SessionKind sessionKind = kinds[dataRng.nextInt(kinds.length)];
+        return new Example(partitions, rowsPerPartition, tombstoneKind, mixedPurge, farFuturePurge, nowInSec, sessionKind);
     }
 
     // Build the dataset for an example, guard cursor engagement, and assert per-partition digest
@@ -270,6 +277,9 @@ public class ValidationDigestFuzzTest extends CQLTester
                      legacyDigests.size(), cursorDigests.size());
         for (int p = 0; p < legacyDigests.size(); p++)
             assertArrayEquals("per-partition digest mismatch at partition " + p, legacyDigests.get(p), cursorDigests.get(p));
+
+        // the Merkle trees a repair session of the drawn kind builds, on both paths
+        SessionValidationParity.assertMerkleTreesMatch(cfs, example.sessionKind, example.nowInSec);
     }
 
     private void applyTombstone(int tombstoneKind, int pk, int rowsPerPartition) throws Throwable

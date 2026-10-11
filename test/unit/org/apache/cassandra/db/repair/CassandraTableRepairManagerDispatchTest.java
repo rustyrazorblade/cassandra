@@ -41,6 +41,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -74,6 +75,12 @@ public class CassandraTableRepairManagerDispatchTest extends CQLTester
                                              (TopPartitionTracker.Collector) null);
     }
 
+    private static void assertCounters(long runs, long fallbacks, long runsBefore, long fallbacksBefore)
+    {
+        assertEquals("cursor validation runs", runs, CassandraTableRepairManager.cursorValidationsRun.sum() - runsBefore);
+        assertEquals("cursor validation fallbacks", fallbacks, CassandraTableRepairManager.cursorValidationFallbacks.sum() - fallbacksBefore);
+    }
+
     @Test
     public void dispatchesToCursorWhenEnabledAndSupported() throws Throwable
     {
@@ -85,8 +92,11 @@ public class CassandraTableRepairManagerDispatchTest extends CQLTester
 
         boolean original = DatabaseDescriptor.cursorCompactionEnabled();
         DatabaseDescriptor.setCursorCompactionEnabled(true);
+        long runsBefore = CassandraTableRepairManager.cursorValidationsRun.sum();
+        long fallbacksBefore = CassandraTableRepairManager.cursorValidationFallbacks.sum();
         try (ValidationPartitionIterator iterator = dispatch(cfs))
         {
+            assertCounters(1, 0, runsBefore, fallbacksBefore);
             assertTrue("expected CursorValidationIterator, got " + iterator.getClass(),
                        iterator instanceof CursorValidationIterator);
         }
@@ -107,8 +117,11 @@ public class CassandraTableRepairManagerDispatchTest extends CQLTester
 
         boolean original = DatabaseDescriptor.cursorCompactionEnabled();
         DatabaseDescriptor.setCursorCompactionEnabled(false);
+        long runsBefore = CassandraTableRepairManager.cursorValidationsRun.sum();
+        long fallbacksBefore = CassandraTableRepairManager.cursorValidationFallbacks.sum();
         try (ValidationPartitionIterator iterator = dispatch(cfs))
         {
+            assertCounters(0, 0, runsBefore, fallbacksBefore);
             assertTrue("expected CassandraValidationIterator, got " + iterator.getClass(),
                        iterator instanceof CassandraValidationIterator);
         }
@@ -130,8 +143,11 @@ public class CassandraTableRepairManagerDispatchTest extends CQLTester
 
         boolean original = DatabaseDescriptor.cursorCompactionEnabled();
         DatabaseDescriptor.setCursorCompactionEnabled(true);
+        long runsBefore = CassandraTableRepairManager.cursorValidationsRun.sum();
+        long fallbacksBefore = CassandraTableRepairManager.cursorValidationFallbacks.sum();
         try (ValidationPartitionIterator iterator = dispatch(cfs))
         {
+            assertCounters(0, 1, runsBefore, fallbacksBefore);
             assertTrue("expected CassandraValidationIterator (2i is unsupported), got " + iterator.getClass(),
                        iterator instanceof CassandraValidationIterator);
         }

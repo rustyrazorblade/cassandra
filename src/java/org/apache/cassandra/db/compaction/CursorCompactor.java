@@ -46,7 +46,6 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.DeletionTime.ReusableDeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.SystemKeyspace;
-import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.Cell;
@@ -129,28 +128,40 @@ import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.isState;
  * duplicated from other classes.
  * </p>
  */
-public class CursorCompactor extends CompactionInfo.Holder
+public class CursorCompactor extends CompactionInfo.Holder implements AutoCloseable
 {
     public static boolean isSupported(AbstractCompactionStrategy.ScannerList scanners, AbstractCompactionController controller)
     {
         TableMetadata metadata = controller.cfs.metadata();
-        if (unsupportedMetadata(metadata)) return false;
-
-        if (unsupportedScanners(metadata, scanners))
-            return false;
-        if (!DatabaseDescriptor.getSelectedSSTableFormat().supportsCursorCompaction())
+        String reason = unsupportedReason(scanners, controller);
+        if (reason != null)
         {
-            LOGGER.debug("Cursor compaction is not supported for {}.{}: the selected sstable output format {} does not support it",
-                         metadata.keyspace, metadata.name, DatabaseDescriptor.getSelectedSSTableFormat());
+            LOGGER.debug("Cursor compaction is not supported for {}.{}: {}", metadata.keyspace, metadata.name, reason);
             return false;
         }
+        LOGGER.debug("Cursor compaction for table: {} keyspace: {} is supported.", metadata.name, metadata.keyspace);
+        return true;
+    }
+
+    /**
+     * Why {@link #isSupported} rejects this compaction, or null if it accepts it.  Package-private:
+     * CompactionManager logs it when anticompaction falls back.
+     */
+    static String unsupportedReason(AbstractCompactionStrategy.ScannerList scanners, AbstractCompactionController controller)
+    {
+        TableMetadata metadata = controller.cfs.metadata();
+        String reason = unsupportedMetadataReason(metadata);
+        if (reason != null)
+            return reason;
+
+        reason = unsupportedScannersReason(metadata, scanners);
+        if (reason != null)
+            return reason;
+        if (!DatabaseDescriptor.getSelectedSSTableFormat().supportsCursorCompaction())
+            return "the selected sstable output format " + DatabaseDescriptor.getSelectedSSTableFormat() + " does not support it";
         // TODO: Implement CompactionIterator.GarbageSkipper like functionality
         if (controller.tombstoneOption != CompactionParams.TombstoneOption.NONE)
-        {
-            LOGGER.debug("Cursor compaction is not supported for {}.{}: garbage skipping is not implemented, controller.tombstoneOption={}",
-                         metadata.keyspace, metadata.name, controller.tombstoneOption);
-            return false;
-        }
+            return "garbage skipping is not implemented, controller.tombstoneOption=" + controller.tombstoneOption;
         // Only ColumnFamilyStore.forceCompactionKeysIgnoringGcGrace puts a key in this set, and its
         // shipped caller is nodetool forcecompact. It is therefore the only way a purge is decided
         // with localDeletionTime >= gcBefore (see Purger.shouldPurge), and that is the case the
@@ -167,24 +178,19 @@ public class CursorCompactor extends CompactionInfo.Holder
         // legacy. This path has one purger and cannot, so it declines the table and the iterator
         // path takes it.
         if (isPaxos(controller.cfs) && paxosStatePurging() != legacy)
-        {
-            LOGGER.debug("Cursor compaction is not supported for {}.{}: non-legacy paxos state purging on system.paxos is not supported, paxosStatePurging={}",
-                         metadata.keyspace, metadata.name, DatabaseDescriptor.paxosStatePurging());
-            return false;
-        }
+            return "non-legacy paxos state purging on system.paxos is not supported, paxosStatePurging=" + DatabaseDescriptor.paxosStatePurging();
         if (controller.cfs.shouldIgnoreGcGraceForAnyKey())
-        {
-            LOGGER.debug("Cursor compaction is not supported for {}.{}: ignoring gc_grace_seconds for a key is not supported (nodetool forcecompact)",
-                         metadata.keyspace, metadata.name);
-            return false;
-        }
-        LOGGER.debug("Cursor compaction for table: {} keyspace: {} is supported.", metadata.name, metadata.keyspace);
-
-        return true;
+            return "ignoring gc_grace_seconds for a key is not supported (nodetool forcecompact)";
+        return null;
     }
 
-    /** True if any scanner reads a partial range the cursor cannot bound, or holds an sstable the cursor path cannot read. */
-    private static boolean unsupportedScanners(TableMetadata metadata, AbstractCompactionStrategy.ScannerList scanners)
+    /**
+     * Why a scanner cannot be read by a cursor: it reads a partial range the cursor cannot bound, or
+     * holds an sstable the cursor path cannot read.  Null if none.  Package-private for
+     * LegacySSTableAntiCompactionTest, which checks the version reason on its own.
+     */
+    @VisibleForTesting
+    static String unsupportedScannersReason(TableMetadata metadata, AbstractCompactionStrategy.ScannerList scanners)
     {
         for (ISSTableScanner scanner : scanners.scanners)
         {
@@ -195,32 +201,18 @@ public class CursorCompactor extends CompactionInfo.Holder
             // The instanceof comes first on purpose: isFullRange() calls hasNext(), which seeks to
             // the scanner's first range, and there is no reason to seek for a scanner we accept.
             if (!(scanner instanceof SSTableSimpleScanner) && !scanner.isFullRange())
+                return "partial scanners are supported only for SSTableSimpleScanner, not " + scanner;
+            for (SSTableReader reader : scanner.getBackingSSTables())
             {
-                LOGGER.debug("Cursor compaction is not supported for {}.{}: partial scanners are supported only for SSTableSimpleScanner, not {}",
-                             metadata.keyspace, metadata.name, scanner);
-                return true;
+                Version version = reader.descriptor.version;
+                if (!version.isLatestVersion())
+                    return "sstable version " + version + " is not the latest";
+                String reason = unsupportedHeaderColumnsReason(metadata, reader);
+                if (reason != null)
+                    return reason;
             }
-            if (unsupportedSSTables(metadata, scanner))
-                return true;
         }
-        return false;
-    }
-
-    private static boolean unsupportedSSTables(TableMetadata metadata, ISSTableScanner scanner)
-    {
-        for (SSTableReader reader : scanner.getBackingSSTables())
-        {
-            Version version = reader.descriptor.version;
-            if (!version.isLatestVersion())
-            {
-                LOGGER.debug("Cursor compaction is not supported for {}.{}: sstable version {} is not the latest",
-                             metadata.keyspace, metadata.name, version);
-                return true;
-            }
-            if (unsupportedHeaderColumns(metadata, reader))
-                return true;
-        }
-        return false;
+        return null;
     }
 
     /**
@@ -275,26 +267,27 @@ public class CursorCompactor extends CompactionInfo.Holder
 
     public static boolean unsupportedMetadata(TableMetadata metadata)
     {
+        String reason = unsupportedMetadataReason(metadata);
+        if (reason != null)
+            LOGGER.debug("Cursor compaction is not supported for {}.{}: {}", metadata.keyspace, metadata.name, reason);
+        return reason != null;
+    }
+
+    /** Why {@link #unsupportedMetadata} rejects the table, or null if it accepts it. */
+    private static String unsupportedMetadataReason(TableMetadata metadata)
+    {
         if (metadata.keyspace.equals(SchemaConstants.ACCORD_KEYSPACE_NAME))
-            return true;
+            return "the accord keyspace is not supported";
 
         if (!metadata.partitioner.supportsReusableKeys())
-        {
-            LOGGER.debug("Cursor compaction is not supported for {}.{}: partitioner {} does not support reusable keys",
-                         metadata.keyspace, metadata.name, metadata.partitioner.getClass().getSimpleName());
-            return true;
-        }
+            return "partitioner " + metadata.partitioner.getClass().getSimpleName() + " does not support reusable keys";
 
         if (metadata.indexes.size() != 0)
-        {
-            LOGGER.debug("Cursor compaction is not supported for {}.{}: additional indexes are not supported, metadata.indexes={}",
-                         metadata.keyspace, metadata.name, metadata.indexes);
-            return true;
-        }
+            return "additional indexes are not supported, metadata.indexes=" + metadata.indexes;
 
         if (unsupportedSchema(metadata))
-            return true;
-        return false;
+            return "the schema is not supported";
+        return null;
     }
 
     private static boolean unsupportedSchema(TableMetadata metadata)
@@ -371,19 +364,23 @@ public class CursorCompactor extends CompactionInfo.Holder
      */
     private static boolean unsupportedHeaderColumns(TableMetadata metadata, SSTableReader reader)
     {
+        String reason = unsupportedHeaderColumnsReason(metadata, reader);
+        if (reason != null)
+            LOGGER.debug("Cursor compaction is not supported for {}.{}: {}", metadata.keyspace, metadata.name, reason);
+        return reason != null;
+    }
+
+    /** Why {@link #unsupportedHeaderColumns} rejects the sstable, or null if it accepts it. */
+    private static String unsupportedHeaderColumnsReason(TableMetadata metadata, SSTableReader reader)
+    {
         // RegularAndStaticColumns iterates statics then regulars, so this covers both
         for (ColumnMetadata column : reader.header.columns())
         {
             if (isDroppedMultiCellColumn(metadata, column, reader.header.getType(column)))
-            {
-                LOGGER.debug("Cursor compaction for table: {} keyspace: {} is not supported. REASON: A multi-cell " +
-                             "column dropped from the schema is still carried in the header of {}, which " +
-                             "the cursor path does not yet cover. column={}",
-                             metadata.name, metadata.keyspace, reader.descriptor, column);
-                return true;
-            }
+                return "a multi-cell column dropped from the schema is still carried in the header of " +
+                       reader.descriptor + ", which the cursor path does not yet cover. column=" + column;
         }
-        return false;
+        return null;
     }
 
     /**
@@ -508,19 +505,26 @@ public class CursorCompactor extends CompactionInfo.Holder
     // separately from partitionHeaderLength (a writer-only byte count) so isPartitionStarted() does
     // not force a non-writing CursorMergeSink to fabricate byte positions.
     private boolean partitionStarted = false;
-    private CompactionAwareWriter compactionAwareWriter;
+    private OutputWriterProvider writerProvider;
+
+    // Set only when one merge writes to several outputs at once (anticompaction); see selectOutput.
+    private OutputRouter outputRouter;
+    private OutputWriterProvider[] outputWriterProviders;
+    // The writer of each output; the slot of the current output is stale while it is current.
+    private CursorMergeSink[] outputWriters;
+    private int currentOutput;
 
     public CursorCompactor(OperationType type, List<ISSTableScanner> scanners, AbstractCompactionController controller, long nowInSec, TimeUUID compactionId)
     {
         this(type, scanners, controller, nowInSec, compactionId, ActiveCompactionsTracker.NOOP);
     }
 
-    private CursorCompactor(OperationType type,
-                           List<ISSTableScanner> scanners,
-                           AbstractCompactionController controller,
-                           long nowInSec,
-                           TimeUUID compactionId,
-                           ActiveCompactionsTracker activeCompactions)
+    CursorCompactor(OperationType type,
+                    List<ISSTableScanner> scanners,
+                    AbstractCompactionController controller,
+                    long nowInSec,
+                    TimeUUID compactionId,
+                    ActiveCompactionsTracker activeCompactions)
     {
         this.controller = controller;
         this.type = type;
@@ -537,9 +541,8 @@ public class CursorCompactor extends CompactionInfo.Holder
         // note that we leak `this` from the constructor when calling beginCompaction below, this means we have to get the sstables before
         // calling that to avoid a NPE.
         this.sstables = scanners.stream().map(ISSTableScanner::getBackingSSTables).flatMap(Collection::stream).collect(ImmutableSet.toImmutableSet());
-        // This is always NOOP, but keep it around in case we need it later to match CompactionIterator
+        // NOOP for CompactionTask, which registers the compaction itself; anticompaction passes the real tracker.
         this.activeCompactions = activeCompactions == null ? ActiveCompactionsTracker.NOOP : activeCompactions;
-        this.activeCompactions.beginCompaction(this); // note that CompactionTask also calls this, but CT only creates CompactionIterator with a NOOP ActiveCompactions
 
         TableMetadata metadata = metadata();
         this.hasStaticColumns = anyStaticColumns(this.sstables);
@@ -577,11 +580,14 @@ public class CursorCompactor extends CompactionInfo.Holder
             // the table comparator above. Each parses a clustering with its own clusteringTypes, so
             // all of them must parse identically.
             assert clusteringParsingAgrees() : "the cursors disagree on how to parse a clustering: " + metadata;
+
+            // Last, so a constructor that throws leaves nothing registered: close() never runs for it.
+            this.activeCompactions.beginCompaction(this);
         }
         catch (RuntimeException | Error e)
         {
+            // Registration is the last step above, so a failure here never registered; only the cursors need closing.
             Throwables.closeNonNullAndAddSuppressed(e, cursors);
-            activeCompactions.finishCompaction(this);
             throw e;
         }
     }
@@ -746,11 +752,46 @@ public class CursorCompactor extends CompactionInfo.Holder
     }
 
     /**
+     * Supplies the output sstable writer to the merge loop.  Called before the first unfiltered of
+     * an output partition is written; returns a non-null {@link SSTableWriter} only when output
+     * rolls over to a new sstable, so the merge loop closes out the previous one.  Null means keep
+     * writing to the current one.
+     * {@link org.apache.cassandra.db.compaction.writers.CompactionAwareWriter#maybeSwitchWriter}
+     * implements this contract; anticompaction supplies its own implementation over a bare
+     * {@link org.apache.cassandra.io.sstable.SSTableRewriter}.
+     */
+    public interface OutputWriterProvider
+    {
+        SSTableWriter maybeSwitchWriter(DecoratedKey key);
+
+        /**
+         * Called at every partition boundary that does not switch writers.  Publishes an
+         * early-opened partial of the current output once enough has been written.  The legacy path
+         * gets this from {@link org.apache.cassandra.io.sstable.SSTableRewriter#append} per partition.
+         */
+        void maybeReopenEarly(DecoratedKey key);
+    }
+
+    /**
+     * Picks the output of each partition when one merge writes to several outputs at once.
+     */
+    public interface OutputRouter
+    {
+        /**
+         * Called once for each written partition, in key order, before any of its bytes are written.
+         * The key is reused; it keeps its value only until the next call.
+         *
+         * @return the index of the output, in the array given to {@link #writeNextPartition(OutputWriterProvider[], OutputRouter)}
+         */
+        int outputFor(DecoratedKey key);
+    }
+
+    /**
      * @return false if finished, true if partition is written (which might require multiple partition reads)
      */
-    public boolean writeNextPartition(CompactionAwareWriter compactionAwareWriter) throws IOException {
+    public boolean writeNextPartition(OutputWriterProvider writerProvider) throws IOException {
         while (!finished) {
-            if (tryWriteNextPartition(compactionAwareWriter)) {
+            if (tryWriteNextPartition(writerProvider)) {
                 return true;
             }
         }
@@ -758,8 +799,25 @@ public class CursorCompactor extends CompactionInfo.Holder
     }
 
     /**
+     * Like {@link #writeNextPartition(OutputWriterProvider)}, but every partition goes to the output
+     * that {@code router} picks.  All outputs stay open until the merge ends.  Pass the same
+     * arguments on every call.
+     */
+    public boolean writeNextPartition(OutputWriterProvider[] writerProviders, OutputRouter router) throws IOException
+    {
+        if (outputRouter == null)
+        {
+            outputRouter = router;
+            outputWriterProviders = writerProviders;
+            outputWriters = new CursorMergeSink[writerProviders.length];
+        }
+        assert outputRouter == router && outputWriterProviders == writerProviders : "the outputs changed during the merge";
+        return writeNextPartition(writerProviders[currentOutput]);
+    }
+
+    /**
      * Read-only counterpart to {@link #writeNextPartition}: drives the merge against {@code sink}
-     * without ever touching a {@link CompactionAwareWriter} or writer-rollover machinery
+     * without ever touching an {@link OutputWriterProvider} or writer-rollover machinery
      * ({@link #maybeSwitchWriter}) - e.g. repair validation, which never produces output
      * sstables. Unlike the writing path, {@code sink} is fixed for this compactor's entire
      * lifetime: there is no rollover concept for a non-writing consumer.
@@ -777,7 +835,7 @@ public class CursorCompactor extends CompactionInfo.Holder
     /**
      * @return true if a partition was written
      */
-    private boolean tryWriteNextPartition(CompactionAwareWriter compactionAwareWriter) throws IOException
+    private boolean tryWriteNextPartition(OutputWriterProvider writerProvider) throws IOException
     {
         if (isStopRequested())
             throw new CompactionInterruptedException(getCompactionInfo());
@@ -804,7 +862,7 @@ public class CursorCompactor extends CompactionInfo.Holder
                 throw new IllegalStateException(String.format("Last written key %s >= current key %s", lastWrittenKey(), key));
 
             // needed if we actually write a partition, not used otherwise
-            this.compactionAwareWriter = compactionAwareWriter;
+            this.writerProvider = writerProvider;
 
             purger.resetOnNewPartition(key);
             boolean written = mergePartitions(partitionMergeLimit);
@@ -988,10 +1046,14 @@ public class CursorCompactor extends CompactionInfo.Holder
 
     private void startPartition(DeletionTime toWritePartitionDeletion) throws IOException
     {
-        // compactionAwareWriter is null for mergeNextPartition()'s read-only path: ssTableCursorWriter
-        // was already fixed to the sink for this compactor's whole lifetime, no rollover applies.
-        if (compactionAwareWriter != null)
-            maybeSwitchWriter(compactionAwareWriter);
+        // writerProvider is null on mergeNextPartition()'s read-only path, where ssTableCursorWriter
+        // is fixed to the sink for the compactor's lifetime and no rollover applies.
+        if (writerProvider != null)
+        {
+            if (outputRouter != null)
+                selectOutput(outputRouter.outputFor(partitionDescriptor.key()));
+            maybeSwitchWriter(writerProvider);
+        }
         partitionHeaderLength = ssTableCursorWriter.writePartitionStart(
                                     partitionDescriptor.keyBytes(),
                                     partitionDescriptor.keyLength(),
@@ -2260,11 +2322,36 @@ public class CursorCompactor extends CompactionInfo.Holder
         if (!finished)
         {
             finished = true;
-            writerRollover();
+            if (outputWriters == null)
+            {
+                writerRollover();
+                return;
+            }
+            outputWriters[currentOutput] = ssTableCursorWriter;
+            for (int i = 0; i < outputWriters.length; i++)
+            {
+                ssTableCursorWriter = outputWriters[i];
+                outputWriters[i] = null;
+                writerRollover();
+            }
         }
     }
 
-    private void maybeSwitchWriter(CompactionAwareWriter writerProvider)
+    /**
+     * Makes {@code output} the current output.  Its writer stays open while another output is
+     * current, so this only swaps the current writer and provider.
+     */
+    private void selectOutput(int output)
+    {
+        if (output == currentOutput)
+            return;
+        outputWriters[currentOutput] = ssTableCursorWriter;
+        ssTableCursorWriter = outputWriters[output];
+        writerProvider = outputWriterProviders[output];
+        currentOutput = output;
+    }
+
+    private void maybeSwitchWriter(OutputWriterProvider writerProvider)
     {
         assert !finished;
         SSTableWriter newWriter = writerProvider.maybeSwitchWriter(partitionDescriptor.key());
@@ -2827,7 +2914,7 @@ public class CursorCompactor extends CompactionInfo.Holder
      * buffer state on the same thread.
      * <p>
      * An {@link SSTableSimpleScanner} hands its data-file segments to the cursor, so a scanner over part of an
-     * sstable gives a cursor over that part. Any other scanner passed {@link #unsupportedScanners}, so it is a
+     * sstable gives a cursor over that part. Any other scanner passed {@link #unsupportedScannersReason}, so it is a
      * full-range one, and each of its sstables gets a whole-file cursor.
      */
     private static StatefulCursor[] convertScannersToCursors(List<ISSTableScanner> scanners, ImmutableSet<SSTableReader> sstables,

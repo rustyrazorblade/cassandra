@@ -55,7 +55,8 @@ import static org.junit.Assert.assertTrue;
 /**
  * Digest-parity coverage for {@link DigestingCursorMergeSink}.  Runs a matrix of content scenarios
  * (static row, complex column, counter, range tombstone, types) crossed with clock mode (present vs
- * far-future-purge), comparing per-partition digest bytes.  Matches how {@code Validator.rowHash()}
+ * far-future-purge), comparing per-partition digest bytes, and then, for each kind of repair
+ * session, the Merkle trees a session of that kind builds (see {@link SessionValidationParity}).  Matches how {@code Validator.rowHash()}
  * uses digests in production: one fresh {@code Digest.forValidator()} per partition, not one hash
  * across the table.
  *
@@ -473,6 +474,30 @@ public abstract class ValidationDigestParityTestMatrix extends CQLTester
     }
 
     /**
+     * A snapshot session validates the snapshot, not the live set: data flushed after the
+     * snapshot is taken must not reach the Merkle trees on either path.
+     */
+    @Test
+    public void snapshotIsValidatedNotTheLiveSet() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck)) WITH compression = {'enabled': 'false'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (long pk = 0; pk < 10; pk++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, 0L, "v");
+        flush();
+        for (SessionValidationParity.SessionKind kind : List.of(SessionValidationParity.SessionKind.SNAPSHOT,
+                                                                SessionValidationParity.SessionKind.GLOBAL_SNAPSHOT))
+        {
+            SessionValidationParity.assertMerkleTreesMatch(cfs, kind, clockMode.nowInSec(), () -> {
+                for (long pk = 10; pk < 20; pk++)
+                    execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, 0L, "after the snapshot");
+                flush();
+            });
+        }
+    }
+
+    /**
      * Named anchor: asserts a second invariant beyond byte-identity.  The before-expiry and
      * after-expiry digests must DIFFER, proving the boundary is really crossed.
      */
@@ -528,6 +553,9 @@ public abstract class ValidationDigestParityTestMatrix extends CQLTester
                      legacyDigests.size(), cursorDigests.size());
         for (int i = 0; i < legacyDigests.size(); i++)
             assertArrayEquals("per-partition digest mismatch at partition " + i, legacyDigests.get(i), cursorDigests.get(i));
+
+        for (SessionValidationParity.SessionKind kind : SessionValidationParity.SessionKind.values())
+            SessionValidationParity.assertMerkleTreesMatch(cfs, kind, nowInSec);
     }
 
     private List<byte[]> perPartitionDigestsLegacy(ColumnFamilyStore cfs, Collection<SSTableReader> sstables, long gcBefore, long nowInSec) throws Exception

@@ -4956,6 +4956,17 @@ public class DatabaseDescriptor
         conf.cursor_compaction_enabled = cursor_compaction_enabled;
     }
 
+    public static boolean cursorAnticompactionEnabled()
+    {
+        return conf.cursor_anticompaction_enabled;
+    }
+
+    @VisibleForTesting
+    public static void setCursorAnticompactionEnabled(boolean cursor_anticompaction_enabled)
+    {
+        conf.cursor_anticompaction_enabled = cursor_anticompaction_enabled;
+    }
+
     public static boolean enableDropCompactStorage()
     {
         return conf.drop_compact_storage_enabled;

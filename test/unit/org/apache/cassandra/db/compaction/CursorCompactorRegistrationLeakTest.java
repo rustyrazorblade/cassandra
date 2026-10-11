@@ -27,6 +27,7 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.repair.ValidationCompactionController;
+import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader.PartitionPositionBounds;
 import org.apache.cassandra.utils.FBUtilities;
@@ -96,6 +97,46 @@ public class CursorCompactorRegistrationLeakTest extends CQLTester
             assertFalse("a CursorCompactor whose constructor threw after beginCompaction must be unregistered " +
                         "from CompactionManager.instance.active (else it lingers in nodetool compactionstats)",
                         isRegistered(compactionId));
+        }
+    }
+
+    /**
+     * The same for the scanner constructor, which anticompaction builds with the real tracker.  Two
+     * scanners over one sstable make it throw while it opens the cursors.
+     */
+    @Test
+    public void scannerConstructorFailureLeavesNothingRegistered() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, v text, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (long ck = 0; ck < 5; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", 1L, ck, "v" + ck);
+        flush();
+
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        long nowInSec = FBUtilities.nowInSeconds();
+        TimeUUID compactionId = nextTimeUUID();
+        List<ISSTableScanner> scanners = List.of(sstable.getScanner(), sstable.getScanner());
+        try (CompactionController controller = new CompactionController(cfs, Collections.singleton(sstable), cfs.getDefaultGcBefore(nowInSec)))
+        {
+            boolean threw = false;
+            try
+            {
+                new CursorCompactor(OperationType.ANTICOMPACTION, scanners, controller, nowInSec, compactionId,
+                                    CompactionManager.instance.active);
+            }
+            catch (Throwable expected)
+            {
+                threw = true;
+            }
+            assertTrue("the constructor must throw for this scenario, or the test is vacuous", threw);
+            assertFalse("a CursorCompactor whose constructor threw must not be registered", isRegistered(compactionId));
+        }
+        finally
+        {
+            for (ISSTableScanner scanner : scanners)
+                scanner.close();
         }
     }
 }

@@ -22,7 +22,10 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Predicate;
+
+import com.google.common.annotations.VisibleForTesting;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,6 +51,14 @@ import org.apache.cassandra.utils.TimeUUID;
 public class CassandraTableRepairManager implements TableRepairManager
 {
     private static final Logger logger = LoggerFactory.getLogger(CassandraTableRepairManager.class);
+
+    /** Counts validations that run on the cursor path.  Incremented once the cursor iterator is built. */
+    @VisibleForTesting
+    public static final LongAdder cursorValidationsRun = new LongAdder();
+
+    /** Counts validations that tried the cursor path and fell back to the legacy path. */
+    @VisibleForTesting
+    public static final LongAdder cursorValidationFallbacks = new LongAdder();
 
     private final ColumnFamilyStore cfs;
     private final SharedContext ctx;
@@ -80,10 +91,13 @@ public class CassandraTableRepairManager implements TableRepairManager
         {
             try
             {
-                return new CursorValidationIterator(cfs, ctx, ranges, parentId, sessionID, isIncremental, nowInSec, dontPurgeTombstones, topPartitionCollector);
+                CursorValidationIterator iterator = new CursorValidationIterator(cfs, ctx, ranges, parentId, sessionID, isIncremental, nowInSec, dontPurgeTombstones, topPartitionCollector);
+                cursorValidationsRun.increment();
+                return iterator;
             }
             catch (CursorValidationUnsupportedException e)
             {
+                cursorValidationFallbacks.increment();
                 logger.debug("Cursor-backed validation not supported for {}.{}, falling back to the legacy path: {}",
                             cfs.getKeyspaceName(), cfs.getTableName(), e.getMessage());
             }
