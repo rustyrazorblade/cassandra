@@ -166,7 +166,7 @@ final class SessionValidationParity
         ActiveRepairService.instance().registerParentRepairSession(parentId, FBUtilities.getBroadcastAddressAndPort(), List.of(cfs),
                                                                    ranges, kind.isIncremental, UNREPAIRED_SSTABLE, true, kind.previewKind);
         Map<String, String> originalCompaction = cfs.getCompactionParameters();
-        boolean originalCursor = DatabaseDescriptor.cursorCompactionEnabled();
+        boolean originalCursor = DatabaseDescriptor.cursorRepairEnabled();
         List<SSTableReader> marked = markRepairStates(cfs, kind, parentId);
         try
         {
@@ -215,7 +215,7 @@ final class SessionValidationParity
         }
         finally
         {
-            DatabaseDescriptor.setCursorCompactionEnabled(originalCursor);
+            DatabaseDescriptor.setCursorRepairEnabled(originalCursor);
             cfs.setCompactionParameters(originalCompaction);
             if (!marked.isEmpty())
                 cfs.getCompactionStrategyManager().mutateRepaired(marked, UNREPAIRED_SSTABLE, NO_PENDING_REPAIR, false);
@@ -230,7 +230,7 @@ final class SessionValidationParity
                                                    List<Range<Token>> ranges, long nowInSec, boolean dontPurge, boolean cursor,
                                                    String where) throws Exception
     {
-        DatabaseDescriptor.setCursorCompactionEnabled(cursor);
+        DatabaseDescriptor.setCursorRepairEnabled(cursor);
         long runsBefore = CassandraTableRepairManager.cursorValidationsRun.sum();
         long fallbacksBefore = CassandraTableRepairManager.cursorValidationFallbacks.sum();
         LocalValidation.Result result = LocalValidation.validate(cfs, parentId, sessionId, ranges, kind.isIncremental, kind.previewKind, nowInSec, dontPurge);

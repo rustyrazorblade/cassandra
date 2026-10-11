@@ -98,7 +98,7 @@ public class CompactionBench extends CQLTester
     {
         CQLTester.setUpClass();
         DatabaseDescriptor.setCursorCompactionEnabled(isCursor);
-        DatabaseDescriptor.setCursorAnticompactionEnabled(isCursor);
+        DatabaseDescriptor.setCursorRepairEnabled(isCursor);
         DatabaseDescriptor.setSelectedSSTableFormat(format.toLowerCase());
         DatabaseDescriptor.setCompactionThroughputMebibytesPerSec(10*1024); // no rate limiting
         createSStables();

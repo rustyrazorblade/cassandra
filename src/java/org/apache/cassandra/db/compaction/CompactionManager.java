@@ -171,7 +171,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
     @VisibleForTesting
     public static final LongAdder cursorAnticompactionsRun = new LongAdder();
 
-    /** Counts anticompactions of a group that fell back to the legacy path with cursor anticompaction on. */
+    /** Counts anticompactions of a group that fell back to the legacy path with cursor_repair_enabled on. */
     @VisibleForTesting
     public static final LongAdder cursorAnticompactionFallbacks = new LongAdder();
 
@@ -2241,7 +2241,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                                                          long nowInSec,
                                                          BooleanSupplier isCancelled)
     {
-        if (!DatabaseDescriptor.cursorAnticompactionEnabled())
+        if (!DatabaseDescriptor.cursorRepairEnabled())
             return null;
         String reason = CursorCompactor.unsupportedReason(scanners, controller);
         if (reason != null)

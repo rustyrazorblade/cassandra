@@ -75,8 +75,8 @@ public class CassandraTableRepairManager implements TableRepairManager
     }
 
     /**
-     * Tries the cursor-backed path first when enabled, falling back to
-     * {@link CassandraValidationIterator} when the toggle is off or when
+     * Tries the cursor-backed path first when {@code cursor_repair_enabled} is on, falling back to
+     * {@link CassandraValidationIterator} when it is off or when
      * {@link CursorValidationIterator} determines, against the real sstable set it acquires, that
      * {@link org.apache.cassandra.db.compaction.CursorCompactor#isValidationSupported} rejects it.
      * It does not pre-check support here: the real sstable set is only known after acquiring it
@@ -87,7 +87,7 @@ public class CassandraTableRepairManager implements TableRepairManager
     @Override
     public ValidationPartitionIterator getValidationIterator(Collection<Range<Token>> ranges, TimeUUID parentId, TimeUUID sessionID, boolean isIncremental, long nowInSec, boolean dontPurgeTombstones, TopPartitionTracker.Collector topPartitionCollector) throws IOException, NoSuchRepairSessionException
     {
-        if (DatabaseDescriptor.cursorCompactionEnabled())
+        if (DatabaseDescriptor.cursorRepairEnabled())
         {
             try
             {

@@ -81,7 +81,7 @@ public class CursorRepairMixedClusterTest extends TestBaseImpl
                                       .withConfig(config -> CursorIncrementalRepairTestBase.productionStorage(config).with(NETWORK, GOSSIP)
                                                                   .set("hinted_handoff_enabled", false)
                                                                   .set("cursor_compaction_enabled", config.num() <= 2)
-                                                                  .set("cursor_anticompaction_enabled", config.num() <= 2)
+                                                                  .set("cursor_repair_enabled", config.num() <= 2)
                                                                   .set("sstable", Map.of("selected_format", format)))
                                       .start())
         {

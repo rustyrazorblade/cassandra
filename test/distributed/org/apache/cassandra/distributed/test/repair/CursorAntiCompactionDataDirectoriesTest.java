@@ -87,7 +87,7 @@ public class CursorAntiCompactionDataDirectoriesTest extends TestBaseImpl
                               .withDynamicPortAllocation(true)
                               .withDataDirCount(2)
                               .withConfig(config -> CursorIncrementalRepairTestBase.productionStorage(config).set("cursor_compaction_enabled", true)
-                                                          .set("cursor_anticompaction_enabled", true))
+                                                          .set("cursor_repair_enabled", true))
                               .start());
         CursorIncrementalRepairTestBase.assertProductionStorage(cluster);
     }
@@ -177,7 +177,7 @@ public class CursorAntiCompactionDataDirectoriesTest extends TestBaseImpl
             }
             finally
             {
-                DatabaseDescriptor.setCursorAnticompactionEnabled(true);
+                DatabaseDescriptor.setCursorRepairEnabled(true);
                 if (scratch != null)
                     org.apache.cassandra.io.util.FileUtils.deleteRecursive(new org.apache.cassandra.io.util.File(scratch));
             }
@@ -192,7 +192,7 @@ public class CursorAntiCompactionDataDirectoriesTest extends TestBaseImpl
     /** Anticompacts the live set in a session of its own, on one path. */
     private static void anticompact(ColumnFamilyStore cfs, RangesAtEndpoint ranges, boolean cursor)
     {
-        DatabaseDescriptor.setCursorAnticompactionEnabled(cursor);
+        DatabaseDescriptor.setCursorRepairEnabled(cursor);
         TimeUUID session = TimeUUID.Generator.nextTimeUUID();
         ActiveRepairService.instance().registerParentRepairSession(session, FBUtilities.getBroadcastAddressAndPort(), List.of(cfs),
                                                                    ImmutableSet.copyOf(ranges.ranges()), true, ActiveRepairService.UNREPAIRED_SSTABLE,

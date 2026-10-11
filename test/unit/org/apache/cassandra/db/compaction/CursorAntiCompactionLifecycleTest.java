@@ -83,16 +83,16 @@ public class CursorAntiCompactionLifecycleTest extends CQLTester
     public void setUp()
     {
         originalFormat = DatabaseDescriptor.getSelectedSSTableFormat();
-        originalEnabled = DatabaseDescriptor.cursorAnticompactionEnabled();
+        originalEnabled = DatabaseDescriptor.cursorRepairEnabled();
         DatabaseDescriptor.setSelectedSSTableFormat(format);
-        DatabaseDescriptor.setCursorAnticompactionEnabled(true);
+        DatabaseDescriptor.setCursorRepairEnabled(true);
     }
 
     @After
     public void tearDown()
     {
         DatabaseDescriptor.setSelectedSSTableFormat(originalFormat);
-        DatabaseDescriptor.setCursorAnticompactionEnabled(originalEnabled);
+        DatabaseDescriptor.setCursorRepairEnabled(originalEnabled);
     }
 
     /** {@code isCancelled} turns true part way through the merge. */

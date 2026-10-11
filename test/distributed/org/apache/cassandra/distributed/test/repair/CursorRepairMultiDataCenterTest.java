@@ -49,7 +49,7 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * Repair options on two data centers, nodes 1 and 2 in dc1 with two replicas and nodes 3 and 4
- * in dc2 with one replica, on BIG and BTI, with cursor validation and cursor anticompaction on:
+ * in dc2 with one replica, on BIG and BTI, with cursor_repair_enabled on:
  * {@code -dc} and {@code -hosts} over one range from node 1; from every node in turn, the whole
  * cluster, {@code -dcpar}, sequential repair (which validates snapshots) and full repair; and from
  * node 1, previews of the unrepaired data and of all data.  Each step first writes a row that
@@ -110,7 +110,7 @@ public class CursorRepairMultiDataCenterTest extends TestBaseImpl
                                                                   .set("hinted_handoff_enabled", false)
                                                                   .set("transient_replication_enabled", true)
                                                                   .set("cursor_compaction_enabled", true)
-                                                                  .set("cursor_anticompaction_enabled", true)
+                                                                  .set("cursor_repair_enabled", true)
                                                                   .set("sstable", Map.of("selected_format", format)))
                                       .start())
         {
@@ -133,7 +133,7 @@ public class CursorRepairMultiDataCenterTest extends TestBaseImpl
                                       .withConfig(config -> CursorIncrementalRepairTestBase.productionStorage(config).with(NETWORK, GOSSIP)
                                                                   .set("hinted_handoff_enabled", false)
                                                                   .set("cursor_compaction_enabled", true)
-                                                                  .set("cursor_anticompaction_enabled", true)
+                                                                  .set("cursor_repair_enabled", true)
                                                                   .set("sstable", Map.of("selected_format", format)))
                                       .start())
         {

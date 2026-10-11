@@ -66,8 +66,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Two clusters, one with cursor validation and cursor anticompaction on and one with both off, get
- * the same seeded workload with fixed timestamps and the same incremental repairs, round after
+ * Two clusters, one with cursor_repair_enabled on (cursor validation and cursor anticompaction)
+ * and one with it off, get the same seeded workload with fixed timestamps and the same incremental repairs, round after
  * round, with autocompaction on and a writer that loads another table all the time.  The
  * workload has row deletions, range deletions and cells with a long TTL.  The rounds take turns:
  * a repair from one node, {@code -pr} from every node, a subrange, and a session that fails on one
@@ -263,7 +263,7 @@ public class BurnCursorIncrementalRepairTwoClustersTest extends TestBaseImpl
                       .withConfig(config -> CursorIncrementalRepairTestBase.productionStorage(config).with(NETWORK, GOSSIP)
                                                   .set("hinted_handoff_enabled", false)
                                                   .set("cursor_compaction_enabled", cursor)
-                                                  .set("cursor_anticompaction_enabled", cursor)
+                                                  .set("cursor_repair_enabled", cursor)
                                                   .set("sstable", Map.of("selected_format", format)))
                       .start();
         CursorIncrementalRepairTestBase.assertProductionStorage(cluster);
@@ -397,8 +397,8 @@ public class BurnCursorIncrementalRepairTwoClustersTest extends TestBaseImpl
         return cluster.get(node).callOnInstance(() -> {
             ColumnFamilyStore cfs = Keyspace.open("ks").getColumnFamilyStore(TABLE);
             CursorIncrementalRepairTestBase.awaitNoCompaction(cfs);
-            boolean original = DatabaseDescriptor.cursorCompactionEnabled();
-            DatabaseDescriptor.setCursorCompactionEnabled(cursorPath);
+            boolean original = DatabaseDescriptor.cursorRepairEnabled();
+            DatabaseDescriptor.setCursorRepairEnabled(cursorPath);
             long runsBefore = CassandraTableRepairManager.cursorValidationsRun.sum();
             long fallbacksBefore = CassandraTableRepairManager.cursorValidationFallbacks.sum();
             List<Range<Token>> ranges = new ArrayList<>(StorageService.instance.getLocalReplicas("ks").ranges());
@@ -422,7 +422,7 @@ public class BurnCursorIncrementalRepairTwoClustersTest extends TestBaseImpl
             finally
             {
                 ActiveRepairService.instance().removeParentRepairSession(parent);
-                DatabaseDescriptor.setCursorCompactionEnabled(original);
+                DatabaseDescriptor.setCursorRepairEnabled(original);
             }
         });
     }

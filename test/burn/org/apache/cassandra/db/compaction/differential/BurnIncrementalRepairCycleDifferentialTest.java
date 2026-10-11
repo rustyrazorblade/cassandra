@@ -376,8 +376,8 @@ public class BurnIncrementalRepairCycleDifferentialTest extends DifferentialComp
     private static byte[] validate(ColumnFamilyStore cfs, RangesAtEndpoint ranges, TimeUUID parentId, boolean incremental, PreviewKind previewKind,
                                    long nowInSec, boolean cursor) throws Exception
     {
-        boolean originalCursor = DatabaseDescriptor.cursorCompactionEnabled();
-        DatabaseDescriptor.setCursorCompactionEnabled(cursor);
+        boolean originalCursor = DatabaseDescriptor.cursorRepairEnabled();
+        DatabaseDescriptor.setCursorRepairEnabled(cursor);
         ActiveRepairService.instance().registerParentRepairSession(parentId, FBUtilities.getBroadcastAddressAndPort(), List.of(cfs),
                                                                    ranges.ranges(), incremental, UNREPAIRED_SSTABLE, true, previewKind);
         long runsBefore = CassandraTableRepairManager.cursorValidationsRun.sum();
@@ -394,7 +394,7 @@ public class BurnIncrementalRepairCycleDifferentialTest extends DifferentialComp
         finally
         {
             ActiveRepairService.instance().removeParentRepairSession(parentId);
-            DatabaseDescriptor.setCursorCompactionEnabled(originalCursor);
+            DatabaseDescriptor.setCursorRepairEnabled(originalCursor);
         }
     }
 }

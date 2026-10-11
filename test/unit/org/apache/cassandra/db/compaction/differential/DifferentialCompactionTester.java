@@ -732,7 +732,7 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
     protected static AntiCompactionRun antiCompactGroup(ColumnFamilyStore cfs, Set<SSTableReader> inputs, RangesAtEndpoint ranges, TimeUUID pendingRepair,
                                                         boolean cursor, BooleanSupplier isCancelled, long nowInSec, long gcBefore)
     {
-        DatabaseDescriptor.setCursorAnticompactionEnabled(cursor);
+        DatabaseDescriptor.setCursorRepairEnabled(cursor);
         assertFalse("scenario produced no input sstables", inputs.isEmpty());
         long runsBefore = CompactionManager.cursorAnticompactionsRun.sum();
         long fallbacksBefore = CompactionManager.cursorAnticompactionFallbacks.sum();
@@ -744,7 +744,7 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
             returned = CompactionManager.instance.antiCompactGroup(cfs, ranges, txn, pendingRepair, isCancelled, nowInSec, gcBefore);
         }
         assertEquals("cursor anticompaction fell back to the legacy path", 0, CompactionManager.cursorAnticompactionFallbacks.sum() - fallbacksBefore);
-        assertEquals((cursor ? "the cursor path did not run" : "the cursor path ran with cursor anticompaction off") +
+        assertEquals((cursor ? "the cursor path did not run" : "the cursor path ran with cursor_repair_enabled off") +
                      "; this run would not compare the two paths",
                      cursor ? 1 : 0, CompactionManager.cursorAnticompactionsRun.sum() - runsBefore);
         return new AntiCompactionRun(returned, CompactionManager.cursorAnticompactionPartitionsWritten.sum() - writtenBefore);
@@ -811,7 +811,7 @@ public abstract class DifferentialCompactionTester extends DifferentialCorpusDri
     protected static void runAntiCompactionSession(ColumnFamilyStore cfs, RangesAtEndpoint ranges, TimeUUID session,
                                                    boolean cursor, int expectedGroups) throws Exception
     {
-        DatabaseDescriptor.setCursorAnticompactionEnabled(cursor);
+        DatabaseDescriptor.setCursorRepairEnabled(cursor);
         ActiveRepairService.instance().registerParentRepairSession(session, FBUtilities.getBroadcastAddressAndPort(), List.of(cfs),
                                                                    ImmutableSet.copyOf(ranges.ranges()), true, ActiveRepairService.UNREPAIRED_SSTABLE,
                                                                    true, PreviewKind.NONE);

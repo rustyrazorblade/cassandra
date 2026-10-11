@@ -49,8 +49,8 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.AUTOCOMPACTION_ON_STARTUP_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_AVAILABLE_PROCESSORS;
-import static org.apache.cassandra.config.CassandraRelevantProperties.CURSOR_ANTICOMPACTION_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CURSOR_COMPACTION_ENABLED;
+import static org.apache.cassandra.config.CassandraRelevantProperties.CURSOR_REPAIR_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.FILE_CACHE_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_PAXOS_REPAIR_ON_TOPOLOGY_CHANGE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_PAXOS_REPAIR_ON_TOPOLOGY_CHANGE_KEYSPACES;
@@ -720,7 +720,7 @@ public class Config
 
     public boolean cursor_compaction_enabled = CURSOR_COMPACTION_ENABLED.getBoolean();
 
-    public boolean cursor_anticompaction_enabled = CURSOR_ANTICOMPACTION_ENABLED.getBoolean();
+    public boolean cursor_repair_enabled = CURSOR_REPAIR_ENABLED.getBoolean();
 
     public volatile boolean use_statements_enabled = true;
 

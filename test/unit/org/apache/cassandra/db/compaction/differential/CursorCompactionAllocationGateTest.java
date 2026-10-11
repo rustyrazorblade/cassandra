@@ -123,13 +123,13 @@ public class CursorCompactionAllocationGateTest extends DifferentialCompactionTe
         void run() throws Exception;
     }
 
-    /** Runs {@code body} with preemptive open disabled, then restores it and cursorCompactionEnabled. */
+    /** Runs {@code body} with preemptive open disabled, then restores it, cursor_compaction_enabled and cursor_repair_enabled. */
     private void withMeasurementEnv(ThrowingRunnable body) throws Exception
     {
         int originalPreemptiveOpen = DatabaseDescriptor.getSSTablePreemptiveOpenIntervalInMiB();
         DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(-1);
         boolean originalCursorEnabled = DatabaseDescriptor.cursorCompactionEnabled();
-        boolean originalCursorAnticompactionEnabled = DatabaseDescriptor.cursorAnticompactionEnabled();
+        boolean originalCursorRepairEnabled = DatabaseDescriptor.cursorRepairEnabled();
         try
         {
             body.run();
@@ -138,7 +138,7 @@ public class CursorCompactionAllocationGateTest extends DifferentialCompactionTe
         {
             DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(originalPreemptiveOpen);
             DatabaseDescriptor.setCursorCompactionEnabled(originalCursorEnabled);
-            DatabaseDescriptor.setCursorAnticompactionEnabled(originalCursorAnticompactionEnabled);
+            DatabaseDescriptor.setCursorRepairEnabled(originalCursorRepairEnabled);
         }
     }
 

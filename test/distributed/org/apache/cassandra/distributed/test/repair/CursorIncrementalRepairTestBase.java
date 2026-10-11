@@ -68,9 +68,10 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 /**
- * Incremental repair on a real cluster, with cursor validation and cursor anticompaction both on:
- * 4 nodes, RF 3, num_tokens 4 unless a subclass sets it.  With RF below the node count, every node holds data outside the
- * ranges it repairs, so every repair runs real anticompaction.  Each scenario checks, on every
+ * Incremental repair on a real cluster, with cursor_repair_enabled on (cursor validation and
+ * cursor anticompaction): 4 nodes, RF 3, num_tokens 4 unless a subclass sets it.  With RF below
+ * the node count, every node holds data outside the ranges it repairs, so every repair runs real
+ * anticompaction.  Each scenario checks, on every
  * node, which path the validations and the anticompactions took and that a supported table never
  * falls back; and, after each repair, that the replicas agree, that no sstable is left pending,
  * and that the files on disk match the live sstables.  A subclass picks the sstable format, and
@@ -128,7 +129,7 @@ public abstract class CursorIncrementalRepairTestBase extends TestBaseImpl
                          .withConfig(config -> productionStorage(config).with(NETWORK, GOSSIP)
                                                      .set("hinted_handoff_enabled", false)
                                                      .set("cursor_compaction_enabled", true)
-                                                     .set("cursor_anticompaction_enabled", true)
+                                                     .set("cursor_repair_enabled", true)
                                                      .set("sstable", Map.of("selected_format", format)))
                          .start();
         assertProductionStorage(cluster);
@@ -1171,20 +1172,23 @@ public abstract class CursorIncrementalRepairTestBase extends TestBaseImpl
         }
     }
 
-    /** Each combination of cursor_compaction_enabled and cursor_anticompaction_enabled takes the paths it names. */
+    /**
+     * Each combination of cursor_compaction_enabled and cursor_repair_enabled: cursor_repair_enabled
+     * alone decides whether validation and anticompaction take the cursor path.
+     */
     @Test
     public void settingsMatrix()
     {
         try
         {
-            for (boolean cursorValidation : new boolean[]{ true, false })
+            for (boolean cursorCompaction : new boolean[]{ true, false })
             {
-                for (boolean cursorAnticompaction : new boolean[]{ true, false })
+                for (boolean cursorRepair : new boolean[]{ true, false })
                 {
                     for (int node = 1; node <= NODES; node++)
                         cluster.get(node).runOnInstance(() -> {
-                            DatabaseDescriptor.setCursorCompactionEnabled(cursorValidation);
-                            DatabaseDescriptor.setCursorAnticompactionEnabled(cursorAnticompaction);
+                            DatabaseDescriptor.setCursorCompactionEnabled(cursorCompaction);
+                            DatabaseDescriptor.setCursorRepairEnabled(cursorRepair);
                         });
                     String keyspace = newKeyspace();
                     createTable(keyspace, "t");
@@ -1193,14 +1197,14 @@ public abstract class CursorIncrementalRepairTestBase extends TestBaseImpl
                     for (int node = 1; node <= NODES; node++)
                         repair(node, keyspace, null);
                     Counts after = Counts.now();
-                    String where = "cursor_compaction_enabled=" + cursorValidation + " cursor_anticompaction_enabled=" + cursorAnticompaction;
+                    String where = "cursor_compaction_enabled=" + cursorCompaction + " cursor_repair_enabled=" + cursorRepair;
                     for (int node = 1; node <= NODES; node++)
                     {
                         assertEquals(where + ": node " + node + " fell back in validation", 0, after.delta(before, node, VALIDATION_FALLBACKS));
                         assertEquals(where + ": node " + node + " fell back in anticompaction", 0, after.delta(before, node, ANTICOMPACTION_FALLBACKS));
-                        assertEquals(where + ": node " + node + " cursor validation", cursorValidation, after.delta(before, node, VALIDATIONS) > 0);
-                        assertEquals(where + ": node " + node + " cursor anticompaction", cursorAnticompaction, after.delta(before, node, ANTICOMPACTIONS) > 0);
-                        assertEquals(where + ": node " + node + " cursor partitions written", cursorAnticompaction, after.delta(before, node, PARTITIONS_WRITTEN) > 0);
+                        assertEquals(where + ": node " + node + " cursor validation", cursorRepair, after.delta(before, node, VALIDATIONS) > 0);
+                        assertEquals(where + ": node " + node + " cursor anticompaction", cursorRepair, after.delta(before, node, ANTICOMPACTIONS) > 0);
+                        assertEquals(where + ": node " + node + " cursor partitions written", cursorRepair, after.delta(before, node, PARTITIONS_WRITTEN) > 0);
                     }
                     assertRepairedState(keyspace, "t", true);
                 }
@@ -1211,7 +1215,7 @@ public abstract class CursorIncrementalRepairTestBase extends TestBaseImpl
             for (int node = 1; node <= NODES; node++)
                 cluster.get(node).runOnInstance(() -> {
                     DatabaseDescriptor.setCursorCompactionEnabled(true);
-                    DatabaseDescriptor.setCursorAnticompactionEnabled(true);
+                    DatabaseDescriptor.setCursorRepairEnabled(true);
                 });
         }
     }
@@ -1385,20 +1389,14 @@ public abstract class CursorIncrementalRepairTestBase extends TestBaseImpl
             for (boolean cursor : new boolean[]{ false, true })
             {
                 for (int node = 1; node <= NODES; node++)
-                    cluster.get(node).runOnInstance(() -> {
-                        DatabaseDescriptor.setCursorCompactionEnabled(cursor);
-                        DatabaseDescriptor.setCursorAnticompactionEnabled(cursor);
-                    });
+                    cluster.get(node).runOnInstance(() -> DatabaseDescriptor.setCursorRepairEnabled(cursor));
                 assertConcurrentSessions(cursor);
             }
         }
         finally
         {
             for (int node = 1; node <= NODES; node++)
-                cluster.get(node).runOnInstance(() -> {
-                    DatabaseDescriptor.setCursorCompactionEnabled(true);
-                    DatabaseDescriptor.setCursorAnticompactionEnabled(true);
-                });
+                cluster.get(node).runOnInstance(() -> DatabaseDescriptor.setCursorRepairEnabled(true));
         }
     }
 

@@ -48,7 +48,7 @@ import static org.junit.Assert.assertTrue;
  * <p>
  * It also confirms the cursor-backed path actually ran, by grepping for
  * {@link org.apache.cassandra.db.repair.CursorValidationIterator}'s log line, both with
- * {@code cursor_compaction_enabled} on (the default) and off.
+ * {@code cursor_repair_enabled} on (the default) and off.
  */
 public class CursorValidationCompactionRepairTest extends TestBaseImpl
 {
@@ -125,7 +125,7 @@ public class CursorValidationCompactionRepairTest extends TestBaseImpl
         verifyConverged(TABLE);
 
         LogResult<List<String>> cursorLogLines = cluster.get(1).logs().grep(mark1, CURSOR_LOG_LINE);
-        assertFalse("expected the cursor-backed validation path to actually run (cursor_compaction_enabled defaults to true) - " +
+        assertFalse("expected the cursor-backed validation path to actually run (cursor_repair_enabled defaults to true) - " +
                    "found no '" + CURSOR_LOG_LINE + "' log line, meaning repair silently used the legacy path instead",
                    cursorLogLines.getResult().isEmpty());
     }
@@ -135,7 +135,7 @@ public class CursorValidationCompactionRepairTest extends TestBaseImpl
     {
         String table = TABLE + "_legacy";
         for (int node = 1; node <= 3; node++)
-            cluster.get(node).runOnInstance(() -> DatabaseDescriptor.setCursorCompactionEnabled(false));
+            cluster.get(node).runOnInstance(() -> DatabaseDescriptor.setCursorRepairEnabled(false));
         try
         {
             populateWithInconsistency(table);
@@ -147,13 +147,13 @@ public class CursorValidationCompactionRepairTest extends TestBaseImpl
             verifyConverged(table);
 
             LogResult<List<String>> cursorLogLines = cluster.get(1).logs().grep(mark1, CURSOR_LOG_LINE);
-            assertTrue("cursor_compaction_enabled=false must not run the cursor-backed validation path",
+            assertTrue("cursor_repair_enabled=false must not run the cursor-backed validation path",
                       cursorLogLines.getResult().isEmpty());
         }
         finally
         {
             for (int node = 1; node <= 3; node++)
-                cluster.get(node).runOnInstance(() -> DatabaseDescriptor.setCursorCompactionEnabled(true));
+                cluster.get(node).runOnInstance(() -> DatabaseDescriptor.setCursorRepairEnabled(true));
         }
     }
 }

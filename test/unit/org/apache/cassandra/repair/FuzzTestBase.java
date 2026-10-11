@@ -419,9 +419,9 @@ public abstract class FuzzTestBase extends CQLTester.InMemory
         long[] now = cursorCounts();
         Assertions.assertThat(now[VALIDATION_FALLBACKS] - before[VALIDATION_FALLBACKS]).describedAs("cursor validation fell back to the legacy path; example %d", example).isZero();
         Assertions.assertThat(now[ANTICOMPACTION_FALLBACKS] - before[ANTICOMPACTION_FALLBACKS]).describedAs("cursor anticompaction fell back to the legacy path; example %d", example).isZero();
-        if (!DatabaseDescriptor.cursorCompactionEnabled())
+        if (!DatabaseDescriptor.cursorRepairEnabled())
             Assertions.assertThat(now[VALIDATIONS] - before[VALIDATIONS]).describedAs("a validation took the cursor path with it off; example %d", example).isZero();
-        if (!DatabaseDescriptor.cursorAnticompactionEnabled())
+        if (!DatabaseDescriptor.cursorRepairEnabled())
             Assertions.assertThat(now[ANTICOMPACTIONS] - before[ANTICOMPACTIONS]).describedAs("an anticompaction took the cursor path with it off; example %d", example).isZero();
     }
 
@@ -435,7 +435,7 @@ public abstract class FuzzTestBase extends CQLTester.InMemory
     static void assertSomeCursorWorkRan(long[] before)
     {
         long[] now = cursorCounts();
-        if (DatabaseDescriptor.cursorCompactionEnabled())
+        if (DatabaseDescriptor.cursorRepairEnabled())
             Assertions.assertThat(now[VALIDATIONS] - before[VALIDATIONS]).describedAs("no validation took the cursor path").isPositive();
     }
 

@@ -48,7 +48,7 @@ import static org.junit.Assert.assertTrue;
  * Pins {@link CassandraTableRepairManager#getValidationIterator}'s dispatch decision, the entry
  * point real repair goes through, across the three cases that matter: cursor validation enabled
  * with a supported table (dispatches to {@link CursorValidationIterator}), disabled via the
- * {@code cursorCompactionEnabled} toggle (falls back to {@link CassandraValidationIterator}), and a
+ * {@code cursor_repair_enabled} toggle (falls back to {@link CassandraValidationIterator}), and a
  * schema the cursor path does not support (a secondary index) even with the toggle on (also falls
  * back).
  */
@@ -90,8 +90,8 @@ public class CassandraTableRepairManagerDispatchTest extends CQLTester
         execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", 1L, 1L, "v");
         flush();
 
-        boolean original = DatabaseDescriptor.cursorCompactionEnabled();
-        DatabaseDescriptor.setCursorCompactionEnabled(true);
+        boolean original = DatabaseDescriptor.cursorRepairEnabled();
+        DatabaseDescriptor.setCursorRepairEnabled(true);
         long runsBefore = CassandraTableRepairManager.cursorValidationsRun.sum();
         long fallbacksBefore = CassandraTableRepairManager.cursorValidationFallbacks.sum();
         try (ValidationPartitionIterator iterator = dispatch(cfs))
@@ -102,7 +102,7 @@ public class CassandraTableRepairManagerDispatchTest extends CQLTester
         }
         finally
         {
-            DatabaseDescriptor.setCursorCompactionEnabled(original);
+            DatabaseDescriptor.setCursorRepairEnabled(original);
         }
     }
 
@@ -115,8 +115,8 @@ public class CassandraTableRepairManagerDispatchTest extends CQLTester
         execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", 1L, 1L, "v");
         flush();
 
-        boolean original = DatabaseDescriptor.cursorCompactionEnabled();
-        DatabaseDescriptor.setCursorCompactionEnabled(false);
+        boolean original = DatabaseDescriptor.cursorRepairEnabled();
+        DatabaseDescriptor.setCursorRepairEnabled(false);
         long runsBefore = CassandraTableRepairManager.cursorValidationsRun.sum();
         long fallbacksBefore = CassandraTableRepairManager.cursorValidationFallbacks.sum();
         try (ValidationPartitionIterator iterator = dispatch(cfs))
@@ -127,7 +127,7 @@ public class CassandraTableRepairManagerDispatchTest extends CQLTester
         }
         finally
         {
-            DatabaseDescriptor.setCursorCompactionEnabled(original);
+            DatabaseDescriptor.setCursorRepairEnabled(original);
         }
     }
 
@@ -141,8 +141,8 @@ public class CassandraTableRepairManagerDispatchTest extends CQLTester
         execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", 1L, 1L, "v");
         flush();
 
-        boolean original = DatabaseDescriptor.cursorCompactionEnabled();
-        DatabaseDescriptor.setCursorCompactionEnabled(true);
+        boolean original = DatabaseDescriptor.cursorRepairEnabled();
+        DatabaseDescriptor.setCursorRepairEnabled(true);
         long runsBefore = CassandraTableRepairManager.cursorValidationsRun.sum();
         long fallbacksBefore = CassandraTableRepairManager.cursorValidationFallbacks.sum();
         try (ValidationPartitionIterator iterator = dispatch(cfs))
@@ -153,7 +153,7 @@ public class CassandraTableRepairManagerDispatchTest extends CQLTester
         }
         finally
         {
-            DatabaseDescriptor.setCursorCompactionEnabled(original);
+            DatabaseDescriptor.setCursorRepairEnabled(original);
         }
     }
 }

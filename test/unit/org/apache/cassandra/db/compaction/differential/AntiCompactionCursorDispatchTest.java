@@ -55,7 +55,7 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * Anticompaction takes the cursor path for exactly the tables that regular cursor compaction
- * supports, and only when {@code cursor_anticompaction_enabled} is on.  The dispatch counter
+ * supports, and only when {@code cursor_repair_enabled} is on.  The dispatch counter
  * {@link CompactionManager#cursorAnticompactionsRun} shows which path ran.
  */
 @RunWith(Parameterized.class)
@@ -76,14 +76,14 @@ public class AntiCompactionCursorDispatchTest extends DifferentialCompactionTest
     public void selectFormat()
     {
         selectSSTableFormat(format);
-        originalEnabled = DatabaseDescriptor.cursorAnticompactionEnabled();
+        originalEnabled = DatabaseDescriptor.cursorRepairEnabled();
     }
 
     @After
     public void restore()
     {
         restoreSelectedFormat();
-        DatabaseDescriptor.setCursorAnticompactionEnabled(originalEnabled);
+        DatabaseDescriptor.setCursorRepairEnabled(originalEnabled);
     }
 
     @Test
@@ -202,7 +202,7 @@ public class AntiCompactionCursorDispatchTest extends DifferentialCompactionTest
         List<Long> tokens = liveTokens(cfs);
         RangesAtEndpoint ranges = ranges(List.of(range(tokens.get(2), tokens.get(10))), List.of(range(tokens.get(10), tokens.get(14))));
 
-        DatabaseDescriptor.setCursorAnticompactionEnabled(true);
+        DatabaseDescriptor.setCursorRepairEnabled(true);
         TimeUUID session = TimeUUID.Generator.nextTimeUUID();
         ActiveRepairService.instance().registerParentRepairSession(session, FBUtilities.getBroadcastAddressAndPort(), List.of(cfs),
                                                                    ImmutableSet.copyOf(ranges.ranges()), true,
@@ -246,7 +246,7 @@ public class AntiCompactionCursorDispatchTest extends DifferentialCompactionTest
     /** @return how many times the cursor path ran */
     private long antiCompactOnce(ColumnFamilyStore cfs, boolean enabled)
     {
-        DatabaseDescriptor.setCursorAnticompactionEnabled(enabled);
+        DatabaseDescriptor.setCursorRepairEnabled(enabled);
         List<Long> tokens = liveTokens(cfs);
         RangesAtEndpoint ranges = ranges(List.of(range(tokens.get(2), tokens.get(10))), List.of(range(tokens.get(10), tokens.get(14))));
         long before = CompactionManager.cursorAnticompactionsRun.sum();

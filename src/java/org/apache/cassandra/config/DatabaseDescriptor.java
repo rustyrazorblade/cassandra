@@ -4956,15 +4956,16 @@ public class DatabaseDescriptor
         conf.cursor_compaction_enabled = cursor_compaction_enabled;
     }
 
-    public static boolean cursorAnticompactionEnabled()
+    /** Whether repair validation and anticompaction use the cursor path, whatever cursor_compaction_enabled says. */
+    public static boolean cursorRepairEnabled()
     {
-        return conf.cursor_anticompaction_enabled;
+        return conf.cursor_repair_enabled;
     }
 
     @VisibleForTesting
-    public static void setCursorAnticompactionEnabled(boolean cursor_anticompaction_enabled)
+    public static void setCursorRepairEnabled(boolean cursor_repair_enabled)
     {
-        conf.cursor_anticompaction_enabled = cursor_anticompaction_enabled;
+        conf.cursor_repair_enabled = cursor_repair_enabled;
     }
 
     public static boolean enableDropCompactStorage()

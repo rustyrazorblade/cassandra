@@ -277,7 +277,7 @@ public class AntiCompactionBytemanTest extends CQLTester
 
     private void assertWriteIOErrorTypeMatchesLegacy(String format) throws Throwable
     {
-        boolean originalEnabled = DatabaseDescriptor.cursorAnticompactionEnabled();
+        boolean originalEnabled = DatabaseDescriptor.cursorRepairEnabled();
         SSTableFormat<?, ?> originalFormat = DatabaseDescriptor.getSelectedSSTableFormat();
         DatabaseDescriptor.setSelectedSSTableFormat(format);
         try
@@ -312,14 +312,14 @@ public class AntiCompactionBytemanTest extends CQLTester
         finally
         {
             DatabaseDescriptor.setSelectedSSTableFormat(originalFormat);
-            DatabaseDescriptor.setCursorAnticompactionEnabled(originalEnabled);
+            DatabaseDescriptor.setCursorRepairEnabled(originalEnabled);
         }
     }
 
     /** Anticompacts the live set on one path and returns what it threw; fails if it threw nothing. */
     private static Throwable writeFailure(ColumnFamilyStore cfs, RangesAtEndpoint ranges, boolean cursor)
     {
-        DatabaseDescriptor.setCursorAnticompactionEnabled(cursor);
+        DatabaseDescriptor.setCursorRepairEnabled(cursor);
         long cursorRunsBefore = CompactionManager.cursorAnticompactionsRun.sum();
         try (LifecycleTransaction txn = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.ANTICOMPACTION))
         {
@@ -342,9 +342,9 @@ public class AntiCompactionBytemanTest extends CQLTester
      */
     private void assertFailureLeavesOriginals(String format, int partitions, int rowsPerPartition, String message) throws Throwable
     {
-        boolean originalEnabled = DatabaseDescriptor.cursorAnticompactionEnabled();
+        boolean originalEnabled = DatabaseDescriptor.cursorRepairEnabled();
         SSTableFormat<?, ?> originalFormat = DatabaseDescriptor.getSelectedSSTableFormat();
-        DatabaseDescriptor.setCursorAnticompactionEnabled(true);
+        DatabaseDescriptor.setCursorRepairEnabled(true);
         DatabaseDescriptor.setSelectedSSTableFormat(format);
         try
         {
@@ -400,7 +400,7 @@ public class AntiCompactionBytemanTest extends CQLTester
         finally
         {
             DatabaseDescriptor.setSelectedSSTableFormat(originalFormat);
-            DatabaseDescriptor.setCursorAnticompactionEnabled(originalEnabled);
+            DatabaseDescriptor.setCursorRepairEnabled(originalEnabled);
         }
     }
 }

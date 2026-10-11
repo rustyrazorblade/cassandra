@@ -51,7 +51,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Anticompaction of the sstables of every legacy version, with cursor anticompaction on.  The
+ * Anticompaction of the sstables of every legacy version, with cursor_repair_enabled on.  The
  * cursor path rejects each version that is not the latest of its format.  The fixtures use
  * ByteOrderedPartitioner, which the cursor path also rejects, so every version falls back to the
  * legacy path and is counted.  The rows read back the same, and the outputs are pending for the
@@ -70,7 +70,7 @@ public class LegacySSTableAntiCompactionTest
     @After
     public void tearDown() throws Exception
     {
-        DatabaseDescriptor.setCursorAnticompactionEnabled(true);
+        DatabaseDescriptor.setCursorRepairEnabled(true);
         for (String version : LegacySSTableTest.legacyVersions)
             LegacySSTableTest.truncateLegacyTables(version);
     }
@@ -78,7 +78,7 @@ public class LegacySSTableAntiCompactionTest
     @Test
     public void anticompactEveryLegacyVersion() throws Exception
     {
-        DatabaseDescriptor.setCursorAnticompactionEnabled(true);
+        DatabaseDescriptor.setCursorRepairEnabled(true);
         for (String version : LegacySSTableTest.legacyVersions)
         {
             LegacySSTableTest.loadLegacyTables(version);
