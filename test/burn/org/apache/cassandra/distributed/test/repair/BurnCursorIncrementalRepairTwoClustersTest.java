@@ -243,6 +243,8 @@ public class BurnCursorIncrementalRepairTwoClustersTest extends TestBaseImpl
                     assertTrue("the session never reached FINALIZE_PROMISED on node " + failing, session != null);
                     String id = session;
                     CursorIncrementalRepairTestBase.awaitDropped(finalizeDropped, failing);
+                    // only the failing node never got the commit, so both clusters end the same way
+                    CursorIncrementalRepairTestBase.awaitFinalizedExcept(cluster, id, failing);
                     cluster.get(failing).runOnInstance(() -> ActiveRepairService.instance().failSession(id, true));
                 }
                 finally

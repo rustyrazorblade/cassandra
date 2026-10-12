@@ -890,6 +890,8 @@ public abstract class CursorIncrementalRepairTestBase extends TestBaseImpl
             assertCursorAntiCompactedAndPending(before, 3, keyspace, "t", sessionId);
             String id = sessionId;
             awaitDropped(finalizeDropped, 3);
+            // only node 3 never got the commit, so only node 3 ends failed
+            awaitFinalizedExcept(cluster, id, 3);
             cluster.get(3).runOnInstance(() -> ActiveRepairService.instance().failSession(id, true));
         }
         finally
@@ -975,6 +977,37 @@ public abstract class CursorIncrementalRepairTestBase extends TestBaseImpl
         while (dropped.get() == 0)
         {
             assertTrue("no finalize commit message to node " + node + " was dropped", System.nanoTime() < deadline);
+            Uninterruptibles.sleepUninterruptibly(50, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /**
+     * Waits, for at most a minute, until every node of {@code on} but {@code failing} that holds the
+     * session has finalized it.  The coordinator sends the finalize commit to every participant;
+     * a failure sent by {@code failing} before the commit reached a node would race with it there.
+     */
+    static void awaitFinalizedExcept(Cluster on, String sessionId, int failing)
+    {
+        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+        while (true)
+        {
+            List<String> notFinalized = new ArrayList<>();
+            for (int node = 1; node <= on.size(); node++)
+            {
+                if (node == failing || on.get(node).isShutdown())
+                    continue;
+                String state = on.get(node).callOnInstance(() -> {
+                    org.apache.cassandra.repair.consistent.LocalSession session =
+                        ActiveRepairService.instance().consistent.local.getSession(TimeUUID.fromString(sessionId));
+                    return session == null ? null : session.getState().name();
+                });
+                if (state != null && !"FINALIZED".equals(state))
+                    notFinalized.add("node " + node + " " + state);
+            }
+            if (notFinalized.isEmpty())
+                return;
+            assertTrue("session " + sessionId + " did not finalize on every node but node " + failing + ": " + notFinalized,
+                       System.nanoTime() < deadline);
             Uninterruptibles.sleepUninterruptibly(50, TimeUnit.MILLISECONDS);
         }
     }
@@ -1474,14 +1507,15 @@ public abstract class CursorIncrementalRepairTestBase extends TestBaseImpl
 
     /** The first line of a log entry in the instance logs: the level, then the thread. */
     private static final java.util.regex.Pattern LOG_ENTRY_START = java.util.regex.Pattern.compile("^(TRACE|DEBUG|INFO|WARN|ERROR)\\s+\\[");
-    /** The line that names an exception, at the top of a stack trace or after "Caused by: ". */
-    private static final java.util.regex.Pattern EXCEPTION_LINE = java.util.regex.Pattern.compile("^(Caused by: )?([\\w.$]+(Exception|Error))(:|$)");
+    /** The line that names an exception: at the top of a stack trace, or after "Caused by: " or "Suppressed: ". */
+    private static final java.util.regex.Pattern EXCEPTION_LINE = java.util.regex.Pattern.compile("^(Caused by: |Suppressed: )?([\\w.$]+(Exception|Error))(:|$)");
 
     /**
-     * The log entries, each a message line and its stack trace lines, that hold a stack frame in
-     * cursor code.  An entry whose exception is CompactionInterruptedException is left out: a
-     * session's anticompaction stops a running compaction, and the legacy path logs the same entry
-     * at the same stop points, with its own frames.
+     * The log entries, each a message line and its stack trace lines ("Caused by" and "Suppressed"
+     * included), that hold a stack frame in cursor code.  An entry whose exception, or an exception
+     * in its cause chain, is CompactionInterruptedException is left out: a session's anticompaction
+     * stops a running compaction, and the legacy path logs the same entry at the same stop points,
+     * with its own frames.
      */
     static List<String> entriesWithCursorFrames(List<String> lines)
     {
@@ -1492,16 +1526,15 @@ public abstract class CursorIncrementalRepairTestBase extends TestBaseImpl
         {
             if (i == lines.size() || LOG_ENTRY_START.matcher(lines.get(i)).find())
             {
-                String exception = null;
+                boolean interrupted = false;
                 boolean cursorFrame = false;
                 for (String line : entry)
                 {
                     java.util.regex.Matcher named = EXCEPTION_LINE.matcher(line.trim());
-                    if (exception == null && named.find())
-                        exception = named.group(2);
+                    interrupted |= named.find() && named.group(2).equals("org.apache.cassandra.db.compaction.CompactionInterruptedException");
                     cursorFrame |= frame.matcher(line).find();
                 }
-                if (cursorFrame && !"org.apache.cassandra.db.compaction.CompactionInterruptedException".equals(exception))
+                if (cursorFrame && !interrupted)
                     found.add(String.join("\n", entry));
                 entry.clear();
             }
@@ -1511,7 +1544,7 @@ public abstract class CursorIncrementalRepairTestBase extends TestBaseImpl
         return found;
     }
 
-    /** An interrupted compaction is skipped; any other exception with a cursor frame is found. */
+    /** An interrupted compaction is skipped, also as a cause; any other exception with a cursor frame is found. */
     @Test
     public void entriesWithCursorFramesSkipsOnlyInterruptedCompactions()
     {
@@ -1528,12 +1561,21 @@ public abstract class CursorIncrementalRepairTestBase extends TestBaseImpl
                                      "INFO  [main] node1 2026-10-11T10:00:00,001 Foo.java:1 - next entry");
         assertEquals(1, entriesWithCursorFrames(other).size());
 
-        // the interrupted compaction's cause does not hide another exception at the top
+        // an interrupted compaction in the cause chain is skipped too
         List<String> caused = List.of("ERROR [CompactionExecutor:1] node1 2026-10-11T10:00:00,000 CassandraDaemon.java:200 - Exception in thread",
                                       "java.lang.RuntimeException: wrapped",
                                       "\tat org.apache.cassandra.db.compaction.CursorCompactor.mergeRows(CursorCompactor.java:1098)",
-                                      "Caused by: org.apache.cassandra.db.compaction.CompactionInterruptedException: Compaction interrupted");
-        assertEquals(1, entriesWithCursorFrames(caused).size());
+                                      "Caused by: org.apache.cassandra.db.compaction.CompactionInterruptedException: Compaction interrupted",
+                                      "\t... 12 more");
+        assertTrue(entriesWithCursorFrames(caused).isEmpty());
+
+        // a suppressed exception and its frames belong to the entry, and are found
+        List<String> suppressed = List.of("WARN  [CompactionExecutor:1] node1 2026-10-11T10:00:00,000 Foo.java:1 - cleanup failed",
+                                          "java.io.IOException: disk",
+                                          "\tat org.apache.cassandra.io.util.FileUtils.close(FileUtils.java:10)",
+                                          "\tSuppressed: java.lang.AssertionError: bad",
+                                          "\t\tat org.apache.cassandra.io.sstable.SSTableCursorWriter.close(SSTableCursorWriter.java:50)");
+        assertEquals(1, entriesWithCursorFrames(suppressed).size());
     }
 
     private static void assertConcurrentSessions(boolean cursor) throws Exception
