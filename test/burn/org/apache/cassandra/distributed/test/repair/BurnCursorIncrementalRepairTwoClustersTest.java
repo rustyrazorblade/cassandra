@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 
@@ -44,7 +45,6 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.impl.INodeProvisionStrategy;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.repair.LocalValidation;
 import org.apache.cassandra.repair.consistent.LocalSessionInfo;
 import org.apache.cassandra.service.ActiveRepairService;
@@ -223,7 +223,7 @@ public class BurnCursorIncrementalRepairTwoClustersTest extends TestBaseImpl
                 int failing = coordinator == 3 ? 1 : 3;
                 // the finalize message stays dropped until the session has failed there, so a
                 // late message cannot finalize it on one cluster and not on the other
-                cluster.filters().inbound().to(failing).messagesMatching((from, to, msg) -> msg.verb() == Verb.FINALIZE_COMMIT_MSG.id).drop();
+                AtomicInteger finalizeDropped = CursorIncrementalRepairTestBase.dropFinalizeCommit(cluster, failing);
                 try
                 {
                     cluster.get(coordinator).nodetoolResult("repair", "ks", TABLE);
@@ -242,6 +242,7 @@ public class BurnCursorIncrementalRepairTwoClustersTest extends TestBaseImpl
                     }
                     assertTrue("the session never reached FINALIZE_PROMISED on node " + failing, session != null);
                     String id = session;
+                    CursorIncrementalRepairTestBase.awaitDropped(finalizeDropped, failing);
                     cluster.get(failing).runOnInstance(() -> ActiveRepairService.instance().failSession(id, true));
                 }
                 finally
