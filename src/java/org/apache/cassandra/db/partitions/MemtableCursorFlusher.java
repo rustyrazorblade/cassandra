@@ -27,6 +27,7 @@ import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.ClusteringComparator;
@@ -42,6 +43,7 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.ShardedSkipListMemtable;
 import org.apache.cassandra.db.memtable.SkipListMemtable;
+import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
@@ -62,7 +64,7 @@ import org.apache.cassandra.utils.btree.BTree;
  * copy.  It is the memtable-flush counterpart to {@code CursorCompactor}, but with one
  * already-sorted source (a memtable partition) instead of many sstables to merge.
  * <p>
- * It lives in {@code db.partitions} because it reads {@link AtomicBTreePartition#holder()} and
+ * It lives in {@code db.partitions} because it reads {@link AbstractBTreePartition#holder()} and
  * {@link BTreePartitionData}'s package-private fields directly.  Reaching those without a
  * defensive on-heap copy, which is what this path exists to avoid, needs the same package.
  */
@@ -136,29 +138,28 @@ public class MemtableCursorFlusher
      * Decides whether cursor flush can handle this table and memtable.  The metadata-shape gate
      * (Accord keyspace, partitioner, secondary indexes) is delegated to
      * {@code CursorCompactor.unsupportedMetadata}, since this path writes through the same
-     * {@link SSTableCursorWriter}.  On top of that, only {@code SkipListMemtable} and
-     * {@code ShardedSkipListMemtable} with an on-heap allocator are in scope for this pass.  An
-     * unsupported combination falls back to the iterator flush path; it is never a hard failure.
+     * {@link SSTableCursorWriter}.  On top of that, the memtable must be one whose flush set yields
+     * {@link AbstractBTreePartition}s: {@code SkipListMemtable}, {@code ShardedSkipListMemtable} or
+     * {@code TrieMemtable}.  An unsupported combination falls back to the iterator flush path; it
+     * is never a hard failure.
      */
     public static boolean isSupported(TableMetadata metadata, Memtable memtable)
     {
-        if (!(memtable instanceof SkipListMemtable) && !(memtable instanceof ShardedSkipListMemtable))
+        boolean isTrie = memtable instanceof TrieMemtable;
+        if (!isTrie && !(memtable instanceof SkipListMemtable) && !(memtable instanceof ShardedSkipListMemtable))
         {
             LOGGER.debug("Cursor flush is not supported for {}.{}: memtable implementation {} is not supported",
                          metadata.keyspace, metadata.name, memtable.getClass().getSimpleName());
             return false;
         }
 
-        switch (DatabaseDescriptor.getMemtableAllocationType())
+        // TrieMemtable's flush set does not copy to heap on the iterator path either
+        // (TrieMemtable.getFlushSet uses EnsureOnHeap.NOOP), so any allocation type is fine for it.
+        if (!isTrie && !isHeapAllocation(DatabaseDescriptor.getMemtableAllocationType()))
         {
-            case unslabbed_heap_buffers:
-            case unslabbed_heap_buffers_logged:
-            case heap_buffers:
-                break;
-            default:
-                LOGGER.debug("Cursor flush is not supported for {}.{}: memtable allocation type {} is not supported",
-                             metadata.keyspace, metadata.name, DatabaseDescriptor.getMemtableAllocationType());
-                return false;
+            LOGGER.debug("Cursor flush is not supported for {}.{}: memtable allocation type {} is not supported",
+                         metadata.keyspace, metadata.name, DatabaseDescriptor.getMemtableAllocationType());
+            return false;
         }
 
         if (CursorCompactor.unsupportedMetadata(metadata))
@@ -171,6 +172,19 @@ public class MemtableCursorFlusher
         return true;
     }
 
+    private static boolean isHeapAllocation(Config.MemtableAllocationType type)
+    {
+        switch (type)
+        {
+            case unslabbed_heap_buffers:
+            case unslabbed_heap_buffers_logged:
+            case heap_buffers:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     public void flush(Memtable.FlushablePartitionSet<?> toFlush) throws IOException
     {
         boolean isBatchLogTable = toFlush.metadata() == SystemKeyspace.Batches;
@@ -178,16 +192,15 @@ public class MemtableCursorFlusher
         {
             for (Partition partition : toFlush)
             {
-
-                // isSupported() only admits memtables whose partitions are AtomicBTreePartition.
+                // isSupported() only admits memtables whose partitions are AbstractBTreePartition.
                 // Check it here so a future mismatch fails with a clear message, not a bare
                 // ClassCastException.
-                if (!(partition instanceof AtomicBTreePartition))
-                    throw new IllegalStateException("MemtableCursorFlusher requires AtomicBTreePartition partitions, got " +
+                if (!(partition instanceof AbstractBTreePartition))
+                    throw new IllegalStateException("MemtableCursorFlusher requires AbstractBTreePartition partitions, got " +
                                                      partition.getClass().getName() + " - isSupported() should have " +
                                                      "excluded this memtable before flush() was ever called");
 
-                BTreePartitionData data = ((AtomicBTreePartition) partition).holder();
+                BTreePartitionData data = ((AbstractBTreePartition) partition).holder();
                 // Flushing.writeSortedContents' CASSANDRA-4667 skip: a batchlog entry written and
                 // deleted in the same memtable needs no sstable entry.  partitionLevelDeletion()
                 // and hasRows() read the same holder fields.
@@ -203,7 +216,7 @@ public class MemtableCursorFlusher
                 maybeSwitchWriter(key);
                 if (!verifyPartition(key))
                     continue;
-                writePartition((AtomicBTreePartition) partition, data);
+                writePartition((AbstractBTreePartition) partition, data);
                 lastWrittenKey = key;
             }
 
@@ -273,7 +286,7 @@ public class MemtableCursorFlusher
         return SSTableCursorWriter.forFlush(writer);
     }
 
-    private void writePartition(AtomicBTreePartition partition, BTreePartitionData data) throws IOException
+    private void writePartition(AbstractBTreePartition partition, BTreePartitionData data) throws IOException
     {
         setPartitionMetadata(partition.metadata(), data.columns);
         DeletionTime partitionDeletion = data.deletionInfo.getPartitionDeletion();

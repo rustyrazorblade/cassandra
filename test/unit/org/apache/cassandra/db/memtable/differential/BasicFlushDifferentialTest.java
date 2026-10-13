@@ -26,6 +26,7 @@ import org.awaitility.Awaitility;
 import org.junit.Test;
 
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -289,100 +290,113 @@ public class BasicFlushDifferentialTest extends MemtableFlushDifferentialTester
                            });
     }
 
+    // Cells for a dropped column reach the memtable after the drop: a column drop switches the
+    // memtable and flushes the old one, and which metadata that flush sees depends on timing on
+    // both paths.  So each scenario drops the column first and then applies rows built with the
+    // metadata from before the drop, as a mutation built on an older schema would be.
+    private static final long DROP_TS = BASE_TS + 1_000;
+    private static final long FIXED_NOW_IN_SEC = 1_700_000_000L;
+
     /**
-     * A simple column dropped while its cells are still in the memtable.  The drop timestamp is
-     * above every cell's, so both paths must remove them through the table's dropped columns.
+     * Applies one row through the internal write path, built with {@code metadata}.  A null
+     * {@code clustering} writes the static row.
+     */
+    private static void applyRow(TableMetadata metadata, long timestamp, Object key, Object clustering, Object... namesAndValues)
+    {
+        PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, key).timestamp(timestamp).nowInSec(FIXED_NOW_IN_SEC);
+        Row.SimpleBuilder row = clustering == null ? builder.row() : builder.row(clustering);
+        for (int i = 0; i < namesAndValues.length; i += 2)
+            row.add((String) namesAndValues[i], namesAndValues[i + 1]);
+        builder.buildAsMutation().apply();
+    }
+
+    private static TableMetadata metadataOf(String ks, String tbl)
+    {
+        return Schema.instance.getTableMetadata(ks, tbl);
+    }
+
+    /**
+     * Cells of a dropped simple column, older than the drop, are removed through the table's
+     * dropped columns.
      */
     @Test
     public void droppedSimpleColumn() throws Exception
     {
         assertFlushMatches("CREATE TABLE %s (k int, c int, v text, w text, PRIMARY KEY (k, c))",
                            (ks, tbl) -> {
-                               String t = ks + "." + tbl;
+                               TableMetadata beforeDrop = metadataOf(ks, tbl);
+                               schemaChange("ALTER TABLE " + ks + '.' + tbl + " DROP v USING TIMESTAMP " + DROP_TS);
                                long ts = BASE_TS;
                                for (int c = 0; c < 10; c++)
-                                   execute("INSERT INTO " + t + " (k, c, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP " + (ts++),
-                                          1, c, "v-" + c, "w-" + c);
-                               schemaChange("ALTER TABLE " + t + " DROP v USING TIMESTAMP " + (BASE_TS + 1_000));
+                                   applyRow(beforeDrop, ts++, 1, c, "v", "v-" + c, "w", "w-" + c);
                            });
     }
 
-    /** A non-frozen collection dropped while its cells are still in the memtable. */
+    /** Cells and complex deletions of dropped non-frozen collections. */
     @Test
     public void droppedCollectionColumn() throws Exception
     {
         assertFlushMatches("CREATE TABLE %s (k int, c int, m map<int, text>, s set<text>, v text, PRIMARY KEY (k, c))",
                            (ks, tbl) -> {
-                               String t = ks + "." + tbl;
+                               TableMetadata beforeDrop = metadataOf(ks, tbl);
+                               schemaChange("ALTER TABLE " + ks + '.' + tbl + " DROP m USING TIMESTAMP " + DROP_TS);
                                long ts = BASE_TS;
+                               // add() on a collection also writes a complex deletion just below the timestamp.
                                for (int c = 0; c < 10; c++)
-                                   execute("INSERT INTO " + t + " (k, c, m, s, v) VALUES (?, ?, ?, ?, ?) USING TIMESTAMP " + (ts++),
-                                          1, c, map(c, "a", c + 1, "b"), set("x" + c, "y" + c), "v-" + c);
-                               // A complex deletion on one row, so the dropped column also carries one.
-                               execute("UPDATE " + t + " USING TIMESTAMP " + (ts++) + " SET m = ? WHERE k = ? AND c = ?", map(7, "c"), 1, 3);
-                               schemaChange("ALTER TABLE " + t + " DROP m USING TIMESTAMP " + (BASE_TS + 1_000));
+                                   applyRow(beforeDrop, ts++, 1, c, "m", map(c, "a", c + 1, "b"), "s", set("x" + c, "y" + c), "v", "v-" + c);
                            });
     }
 
-    /**
-     * A static column dropped while its cells are still in the memtable, in a table that keeps
-     * another static column.
-     */
+    /** A dropped static column, in a table that keeps another static column. */
     @Test
     public void droppedStaticColumn() throws Exception
     {
         assertFlushMatches("CREATE TABLE %s (k int, c int, s1 text static, s2 text static, v text, PRIMARY KEY (k, c))",
                            (ks, tbl) -> {
-                               String t = ks + "." + tbl;
+                               TableMetadata beforeDrop = metadataOf(ks, tbl);
+                               schemaChange("ALTER TABLE " + ks + '.' + tbl + " DROP s1 USING TIMESTAMP " + DROP_TS);
                                long ts = BASE_TS;
                                for (int k = 0; k < 3; k++)
                                {
-                                   execute("INSERT INTO " + t + " (k, s1, s2) VALUES (?, ?, ?) USING TIMESTAMP " + (ts++), k, "s1-" + k, "s2-" + k);
-                                   execute("INSERT INTO " + t + " (k, c, v) VALUES (?, ?, ?) USING TIMESTAMP " + (ts++), k, 1, "v-" + k);
+                                   applyRow(beforeDrop, ts++, k, null, "s1", "s1-" + k, "s2", "s2-" + k);
+                                   applyRow(beforeDrop, ts++, k, 1, "v", "v-" + k);
                                }
-                               schemaChange("ALTER TABLE " + t + " DROP s1 USING TIMESTAMP " + (BASE_TS + 1_000));
+                           });
+    }
+
+    /** A dropped counter column, in a table that keeps another counter column. */
+    @Test
+    public void droppedCounterColumn() throws Exception
+    {
+        assertFlushMatches("CREATE TABLE %s (k int, c int, a counter, b counter, PRIMARY KEY (k, c))",
+                           (ks, tbl) -> {
+                               TableMetadata beforeDrop = metadataOf(ks, tbl);
+                               schemaChange("ALTER TABLE " + ks + '.' + tbl + " DROP b USING TIMESTAMP " + DROP_TS);
+                               long ts = BASE_TS;
+                               for (int c = 0; c < 5; c++)
+                                   applyRow(beforeDrop, ts++, 1, c, "a", (long) c + 1, "b", (long) c + 2);
                            });
     }
 
     /**
-     * A counter column dropped while its cells are still in the memtable.  Counter cells take the
-     * wall-clock timestamp, so the drop uses the wall clock too and the comparison ignores cell
-     * timestamps.
-     */
-    @Test
-    public void droppedCounterColumn() throws Exception
-    {
-        assertFlushMatchesLogically("CREATE TABLE %s (k int, c int, a counter, b counter, PRIMARY KEY (k, c))",
-                                    (ks, tbl) -> {
-                                        String t = ks + "." + tbl;
-                                        for (int c = 0; c < 5; c++)
-                                            execute("UPDATE " + t + " SET a = a + ?, b = b + ? WHERE k = ? AND c = ?", (long) c + 1, (long) c + 2, 1, c);
-                                        schemaChange("ALTER TABLE " + t + " DROP b");
-                                    }, true);
-    }
-
-    /**
-     * Columns dropped and then re-added with the same type while cells from before the drop are
-     * still in the memtable.  Cells older than the drop are removed; cells newer than the drop,
-     * written before or after the re-add, are kept.
+     * Columns dropped and then re-added with the same type.  Cells older than the drop are
+     * removed; cells newer than the drop are kept, both those built with the old metadata and
+     * those written after the re-add.
      */
     @Test
     public void droppedAndReAddedColumns() throws Exception
     {
         assertFlushMatches("CREATE TABLE %s (k int, c int, v text, m map<int, text>, w text, PRIMARY KEY (k, c))",
                            (ks, tbl) -> {
-                               String t = ks + "." + tbl;
-                               long ts = BASE_TS;
-                               long dropTs = BASE_TS + 1_000;
-                               for (int c = 0; c < 10; c++)
-                                   execute("INSERT INTO " + t + " (k, c, v, m, w) VALUES (?, ?, ?, ?, ?) USING TIMESTAMP " + (ts++),
-                                          1, c, "old-" + c, map(c, "old"), "w-" + c);
-                               // Written before the drop with a timestamp after it: survives the re-add.
-                               execute("INSERT INTO " + t + " (k, c, v, m) VALUES (?, ?, ?, ?) USING TIMESTAMP " + (dropTs + 10),
-                                      1, 20, "newer-than-drop", map(20, "newer"));
-                               schemaChange("ALTER TABLE " + t + " DROP (v, m) USING TIMESTAMP " + dropTs);
+                               String t = ks + '.' + tbl;
+                               TableMetadata beforeDrop = metadataOf(ks, tbl);
+                               schemaChange("ALTER TABLE " + t + " DROP (v, m) USING TIMESTAMP " + DROP_TS);
                                schemaChange("ALTER TABLE " + t + " ADD (v text, m map<int, text>)");
-                               long after = dropTs + 100;
+                               long ts = BASE_TS;
+                               for (int c = 0; c < 10; c++)
+                                   applyRow(beforeDrop, ts++, 1, c, "v", "old-" + c, "m", map(c, "old"), "w", "w-" + c);
+                               applyRow(beforeDrop, DROP_TS + 10, 1, 20, "v", "newer-than-drop", "m", map(20, "newer"));
+                               long after = DROP_TS + 100;
                                for (int c = 5; c < 15; c++)
                                    execute("INSERT INTO " + t + " (k, c, v, m) VALUES (?, ?, ?, ?) USING TIMESTAMP " + (after++),
                                           1, c, "new-" + c, map(c, "new"));
