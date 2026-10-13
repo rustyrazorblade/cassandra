@@ -54,6 +54,7 @@ import org.apache.cassandra.io.sstable.format.SortedTableWriter;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.btree.BTree;
 
 /**
@@ -116,13 +117,18 @@ public class MemtableCursorFlusher
     // row is not counted.
     private int unfilteredsWrittenToPartition;
 
-    // null until the first partition is written; also serves as the "first key set yet?" guard.
-    private ByteBuffer lastKeyBuffer;
+    // The last key written to the current shard, null until its first partition is written; also
+    // serves as the "first key set yet?" guard.  SortedTableWriter keeps the same per writer.
+    private DecoratedKey lastWrittenKey;
+
+    // The writer under the current cursor, for the messages SortedTableWriter.verifyPartition gives.
+    private SortedTableWriter<?, ?> currentWriter;
 
     public MemtableCursorFlusher(OutputWriterProvider writerProvider, TableMetadata metadata)
     {
         this.writerProvider = writerProvider;
-        this.writer = cursorWriterFor(writerProvider.firstWriter());
+        this.currentWriter = writerProvider.firstWriter();
+        this.writer = cursorWriterFor(currentWriter);
         this.descriptor = new UnfilteredDescriptor(metadata.comparator.subtypes());
     }
 
@@ -155,15 +161,6 @@ public class MemtableCursorFlusher
                 return false;
         }
 
-        // The batchlog table needs Flushing's CASSANDRA-4667 special case.  Decline it here and
-        // let the iterator path handle it, rather than duplicate that logic.
-        if (metadata == SystemKeyspace.Batches)
-        {
-            LOGGER.debug("Cursor flush is not supported for {}.{}: the batchlog table is handled by the legacy CASSANDRA-4667 special case only",
-                         metadata.keyspace, metadata.name);
-            return false;
-        }
-
         if (CursorCompactor.unsupportedMetadata(metadata))
         {
             LOGGER.debug("Cursor flush is not supported for {}.{}: rejected by CursorCompactor.unsupportedMetadata",
@@ -176,12 +173,11 @@ public class MemtableCursorFlusher
 
     public void flush(Memtable.FlushablePartitionSet<?> toFlush) throws IOException
     {
+        boolean isBatchLogTable = toFlush.metadata() == SystemKeyspace.Batches;
         try
         {
             for (Partition partition : toFlush)
             {
-                if (partition.isEmpty())
-                    continue;
 
                 // isSupported() only admits memtables whose partitions are AtomicBTreePartition.
                 // Check it here so a future mismatch fails with a clear message, not a bare
@@ -191,12 +187,28 @@ public class MemtableCursorFlusher
                                                      partition.getClass().getName() + " - isSupported() should have " +
                                                      "excluded this memtable before flush() was ever called");
 
-                maybeSwitchWriter(partition.partitionKey());
-                writePartition((AtomicBTreePartition) partition);
+                BTreePartitionData data = ((AtomicBTreePartition) partition).holder();
+                // Flushing.writeSortedContents' CASSANDRA-4667 skip: a batchlog entry written and
+                // deleted in the same memtable needs no sstable entry.  partitionLevelDeletion()
+                // and hasRows() read the same holder fields.
+                if (isBatchLogTable && !data.deletionInfo.getPartitionDeletion().isLive() && !BTree.isEmpty(data.tree))
+                    continue;
+
+                if (partition.isEmpty())
+                    continue;
+
+                DecoratedKey key = partition.partitionKey();
+                // ShardedMultiWriter.append moves to the next shard before the shard's writer checks
+                // the key, so a skipped key can still start a new shard.
+                maybeSwitchWriter(key);
+                if (!verifyPartition(key))
+                    continue;
+                writePartition((AtomicBTreePartition) partition, data);
+                lastWrittenKey = key;
             }
 
-            if (lastKeyBuffer != null)
-                writer.setLast(lastKeyBuffer);
+            if (lastWrittenKey != null)
+                writer.setLast(lastWrittenKey.getKey());
         }
         finally
         {
@@ -217,14 +229,36 @@ public class MemtableCursorFlusher
         if (next == null)
             return;
 
-        if (lastKeyBuffer != null)
-            writer.setLast(lastKeyBuffer);
+        if (lastWrittenKey != null)
+            writer.setLast(lastWrittenKey.getKey());
         writer.close();
 
-        // Clearing lastKeyBuffer makes setFirst fire again for the new shard on the next
+        // Clearing lastWrittenKey makes setFirst fire again for the new shard on the next
         // writePartition.
+        currentWriter = next;
         writer = cursorWriterFor(next);
-        lastKeyBuffer = null;
+        lastWrittenKey = null;
+    }
+
+    /**
+     * The same checks, messages and outcomes as {@code SortedTableWriter.verifyPartition}: a key
+     * longer than 65535 bytes is logged and its partition skipped, and a key that does not sort
+     * after the last one written fails the flush.
+     */
+    private boolean verifyPartition(DecoratedKey key)
+    {
+        assert key != null : "Keys must not be null"; // empty keys ARE allowed b/c of indexed column values
+
+        if (key.getKey().remaining() > FBUtilities.MAX_UNSIGNED_SHORT)
+        {
+            LOGGER.error("Key size {} exceeds maximum of {}, skipping row", key.getKey().remaining(), FBUtilities.MAX_UNSIGNED_SHORT);
+            return false;
+        }
+
+        if (lastWrittenKey != null && lastWrittenKey.compareTo(key) >= 0)
+            throw new RuntimeException(String.format("Last written key %s >= current key %s, writing into %s", lastWrittenKey, key, currentWriter.getFilename()));
+
+        return true;
     }
 
     /**
@@ -239,9 +273,8 @@ public class MemtableCursorFlusher
         return SSTableCursorWriter.forFlush(writer);
     }
 
-    private void writePartition(AtomicBTreePartition partition) throws IOException
+    private void writePartition(AtomicBTreePartition partition, BTreePartitionData data) throws IOException
     {
-        BTreePartitionData data = partition.holder();
         setPartitionMetadata(partition.metadata(), data.columns);
         DeletionTime partitionDeletion = data.deletionInfo.getPartitionDeletion();
         DecoratedKey key = partition.partitionKey();
@@ -250,9 +283,8 @@ public class MemtableCursorFlusher
         keyScratch = ensureCapacity(keyScratch, keyLength);
         ByteBufferUtil.copyBytes(keyBuffer, keyBuffer.position(), keyScratch, 0, keyLength);
 
-        if (lastKeyBuffer == null)
+        if (lastWrittenKey == null)
             writer.setFirst(keyBuffer);
-        lastKeyBuffer = keyBuffer;
 
         int headerLength = writer.writePartitionStart(keyScratch, keyLength, partitionDeletion);
         unfilteredsWrittenToPartition = 0;

@@ -295,11 +295,13 @@ public abstract class MemtableFlushDifferentialTester extends CQLTester
             ColumnFamilyStore cfsB = getColumnFamilyStore(KEYSPACE, tableB);
             assertMemtableUnderTest(cfsB);
             DatabaseDescriptor.setCursorFlushEnabled(true);
+            // Read before populate: a schema change in the scenario (a column drop) starts its own
+            // flush, which can finish before populate returns.
+            long cursorRunsBefore = FlushPipelineCounts.cursorFlushesRun();
             populate.accept(KEYSPACE, tableB);
             assertTrue("scenario's table/memtable does not satisfy MemtableCursorFlusher.isSupported; " +
                        "fix the scenario, not this assertion",
                        MemtableCursorFlusher.isSupported(cfsB.metadata(), cfsB.getCurrentMemtable()));
-            long cursorRunsBefore = FlushPipelineCounts.cursorFlushesRun();
             flush(KEYSPACE, tableB);
             // isSupported() only clears the memtable/allocator gate; the writer-shape gate is
             // checked separately in Flushing and silently falls back to the iterator path.  Confirm
