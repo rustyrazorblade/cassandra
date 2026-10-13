@@ -21,15 +21,14 @@ package org.apache.cassandra.db.memtable.differential;
 import java.util.List;
 import java.util.function.Function;
 
-import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
-import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.memtable.SkipListMemtable;
 import org.apache.cassandra.db.partitions.MemtableCursorFlusher;
 
 import static org.junit.Assert.assertEquals;
@@ -44,21 +43,12 @@ import static org.junit.Assert.assertTrue;
  */
 public class MemtableFlushQueryParityTest extends CQLTester
 {
-    // The cursor flush path requires a heap-based memtable allocator, so pin it rather than let
-    // the config-selected one leak in.  The skiplist memtable is pinned on the DDL below.
-    private Config.MemtableAllocationType originalAllocationType;
-
+    // The memtable pool is fixed when its class loads, so the allocation type comes from the JVM;
+    // see MemtableAllocationGuard.  Each scenario's DDL pins the skiplist memtable.
     @Before
-    public void pinHeapAllocation()
+    public void checkJvmAllocationType()
     {
-        originalAllocationType = DatabaseDescriptor.getMemtableAllocationType();
-        DatabaseDescriptor.getRawConfig().memtable_allocation_type = Config.MemtableAllocationType.heap_buffers;
-    }
-
-    @After
-    public void restoreAllocation()
-    {
-        DatabaseDescriptor.getRawConfig().memtable_allocation_type = originalAllocationType;
+        MemtableAllocationGuard.assertJvmAllocationType();
     }
 
     @Test
@@ -74,6 +64,7 @@ public class MemtableFlushQueryParityTest extends CQLTester
 
         String tableB = createTable(ddl);
         ColumnFamilyStore cfsB = getColumnFamilyStore(KEYSPACE, tableB);
+        MemtableAllocationGuard.assertMemtable(cfsB.getCurrentMemtable(), SkipListMemtable.class);
         DatabaseDescriptor.setCursorFlushEnabled(true);
         try
         {

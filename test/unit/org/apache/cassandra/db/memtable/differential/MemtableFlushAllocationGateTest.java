@@ -25,14 +25,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
-import org.junit.After;
 import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -72,21 +70,12 @@ public class MemtableFlushAllocationGateTest extends CQLTester
     private static final int WARMUP_ITERATIONS = 40;
     private static final int MEASURED_ITERATIONS = 40;
 
-    // The cursor flush path requires a heap-based memtable allocator, so pin it rather than let
-    // the config-selected one leak in.  Each scenario's DDL pins the skiplist memtable.
-    private Config.MemtableAllocationType originalAllocationType;
-
+    // The memtable pool is fixed when its class loads, so the allocation type comes from the JVM;
+    // see MemtableAllocationGuard.  Each scenario's DDL pins the skiplist memtable.
     @Before
-    public void pinHeapAllocation()
+    public void checkJvmAllocationType()
     {
-        originalAllocationType = DatabaseDescriptor.getMemtableAllocationType();
-        DatabaseDescriptor.getRawConfig().memtable_allocation_type = Config.MemtableAllocationType.heap_buffers;
-    }
-
-    @After
-    public void restoreAllocation()
-    {
-        DatabaseDescriptor.getRawConfig().memtable_allocation_type = originalAllocationType;
+        MemtableAllocationGuard.assertJvmAllocationType();
     }
 
     @Test

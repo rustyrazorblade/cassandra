@@ -35,6 +35,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.memtable.FlushPipelineCounts;
 import org.apache.cassandra.db.partitions.MemtableCursorFlusher;
 import org.apache.cassandra.harry.ColumnSpec;
 import org.apache.cassandra.harry.SchemaSpec;
@@ -189,14 +190,16 @@ public class HarryFlushDifferentialTest extends MemtableFlushDifferentialTester
         SchemaSpec schemaA = columns.schemaFor(tableA);
         SchemaSpec schemaB = columns.schemaFor(tableB);
 
-        // Harry's compile() emits its WITH clause conditionally, so the helper pins skiplist and
-        // joins with WITH or AND as the generated DDL needs.
-        createTable(withSkipListMemtable(schemaA.compile()));
-        createTable(withSkipListMemtable(schemaB.compile()));
+        // Harry's compile() emits its WITH clause conditionally, so the helper pins the suite's
+        // memtable and joins with WITH or AND as the generated DDL needs.
+        createTable(withMemtable(schemaA.compile()));
+        createTable(withMemtable(schemaB.compile()));
         ColumnFamilyStore cfsA = Keyspace.open(columns.keyspace).getColumnFamilyStore(tableA);
         ColumnFamilyStore cfsB = Keyspace.open(columns.keyspace).getColumnFamilyStore(tableB);
         cfsA.disableAutoCompaction();
         cfsB.disableAutoCompaction();
+        assertMemtableUnderTest(cfsA);
+        assertMemtableUnderTest(cfsB);
 
         Path scratch = Files.createTempDirectory("differential-flush-harry");
         try
@@ -210,7 +213,10 @@ public class HarryFlushDifferentialTest extends MemtableFlushDifferentialTester
             replay(schemaB, visits);
             assertTrue("trial's table/memtable is not supported by the cursor flush path; fix the schema generation",
                        MemtableCursorFlusher.isSupported(cfsB.metadata(), cfsB.getCurrentMemtable()));
+            long cursorRunsBefore = FlushPipelineCounts.cursorFlushesRun();
             flush(columns.keyspace, tableB);
+            assertTrue("cursor flush path did not run for table " + tableB + "; it fell back to the iterator path",
+                       FlushPipelineCounts.cursorFlushesRun() > cursorRunsBefore);
             CapturedOutput cursorOut = captureAll(cfsB, scratch.resolve("cursor"));
 
             // Logical-only: a DELETE's local_delete_time is wall-clock seconds, and a long replay

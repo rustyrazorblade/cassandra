@@ -280,4 +280,104 @@ public class BasicFlushDifferentialTest extends MemtableFlushDifferentialTester
                                execute("INSERT INTO " + t + " (k, c1, c2, v) VALUES (?, ?, ?, ?) USING TIMESTAMP " + (ts++), 1, "z".repeat(200), ByteBufferUtil.bytes("y".repeat(200)), "long");
                            });
     }
+
+    /**
+     * A simple column dropped while its cells are still in the memtable.  The drop timestamp is
+     * above every cell's, so both paths must remove them through the table's dropped columns.
+     */
+    @Test
+    public void droppedSimpleColumn() throws Exception
+    {
+        assertFlushMatches("CREATE TABLE %s (k int, c int, v text, w text, PRIMARY KEY (k, c))",
+                           (ks, tbl) -> {
+                               String t = ks + "." + tbl;
+                               long ts = BASE_TS;
+                               for (int c = 0; c < 10; c++)
+                                   execute("INSERT INTO " + t + " (k, c, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP " + (ts++),
+                                          1, c, "v-" + c, "w-" + c);
+                               schemaChange("ALTER TABLE " + t + " DROP v USING TIMESTAMP " + (BASE_TS + 1_000));
+                           });
+    }
+
+    /** A non-frozen collection dropped while its cells are still in the memtable. */
+    @Test
+    public void droppedCollectionColumn() throws Exception
+    {
+        assertFlushMatches("CREATE TABLE %s (k int, c int, m map<int, text>, s set<text>, v text, PRIMARY KEY (k, c))",
+                           (ks, tbl) -> {
+                               String t = ks + "." + tbl;
+                               long ts = BASE_TS;
+                               for (int c = 0; c < 10; c++)
+                                   execute("INSERT INTO " + t + " (k, c, m, s, v) VALUES (?, ?, ?, ?, ?) USING TIMESTAMP " + (ts++),
+                                          1, c, map(c, "a", c + 1, "b"), set("x" + c, "y" + c), "v-" + c);
+                               // A complex deletion on one row, so the dropped column also carries one.
+                               execute("UPDATE " + t + " USING TIMESTAMP " + (ts++) + " SET m = ? WHERE k = ? AND c = ?", map(7, "c"), 1, 3);
+                               schemaChange("ALTER TABLE " + t + " DROP m USING TIMESTAMP " + (BASE_TS + 1_000));
+                           });
+    }
+
+    /**
+     * A static column dropped while its cells are still in the memtable, in a table that keeps
+     * another static column.
+     */
+    @Test
+    public void droppedStaticColumn() throws Exception
+    {
+        assertFlushMatches("CREATE TABLE %s (k int, c int, s1 text static, s2 text static, v text, PRIMARY KEY (k, c))",
+                           (ks, tbl) -> {
+                               String t = ks + "." + tbl;
+                               long ts = BASE_TS;
+                               for (int k = 0; k < 3; k++)
+                               {
+                                   execute("INSERT INTO " + t + " (k, s1, s2) VALUES (?, ?, ?) USING TIMESTAMP " + (ts++), k, "s1-" + k, "s2-" + k);
+                                   execute("INSERT INTO " + t + " (k, c, v) VALUES (?, ?, ?) USING TIMESTAMP " + (ts++), k, 1, "v-" + k);
+                               }
+                               schemaChange("ALTER TABLE " + t + " DROP s1 USING TIMESTAMP " + (BASE_TS + 1_000));
+                           });
+    }
+
+    /**
+     * A counter column dropped while its cells are still in the memtable.  Counter cells take the
+     * wall-clock timestamp, so the drop uses the wall clock too and the comparison ignores cell
+     * timestamps.
+     */
+    @Test
+    public void droppedCounterColumn() throws Exception
+    {
+        assertFlushMatchesLogically("CREATE TABLE %s (k int, c int, a counter, b counter, PRIMARY KEY (k, c))",
+                                    (ks, tbl) -> {
+                                        String t = ks + "." + tbl;
+                                        for (int c = 0; c < 5; c++)
+                                            execute("UPDATE " + t + " SET a = a + ?, b = b + ? WHERE k = ? AND c = ?", (long) c + 1, (long) c + 2, 1, c);
+                                        schemaChange("ALTER TABLE " + t + " DROP b");
+                                    }, true);
+    }
+
+    /**
+     * Columns dropped and then re-added with the same type while cells from before the drop are
+     * still in the memtable.  Cells older than the drop are removed; cells newer than the drop,
+     * written before or after the re-add, are kept.
+     */
+    @Test
+    public void droppedAndReAddedColumns() throws Exception
+    {
+        assertFlushMatches("CREATE TABLE %s (k int, c int, v text, m map<int, text>, w text, PRIMARY KEY (k, c))",
+                           (ks, tbl) -> {
+                               String t = ks + "." + tbl;
+                               long ts = BASE_TS;
+                               long dropTs = BASE_TS + 1_000;
+                               for (int c = 0; c < 10; c++)
+                                   execute("INSERT INTO " + t + " (k, c, v, m, w) VALUES (?, ?, ?, ?, ?) USING TIMESTAMP " + (ts++),
+                                          1, c, "old-" + c, map(c, "old"), "w-" + c);
+                               // Written before the drop with a timestamp after it: survives the re-add.
+                               execute("INSERT INTO " + t + " (k, c, v, m) VALUES (?, ?, ?, ?) USING TIMESTAMP " + (dropTs + 10),
+                                      1, 20, "newer-than-drop", map(20, "newer"));
+                               schemaChange("ALTER TABLE " + t + " DROP (v, m) USING TIMESTAMP " + dropTs);
+                               schemaChange("ALTER TABLE " + t + " ADD (v text, m map<int, text>)");
+                               long after = dropTs + 100;
+                               for (int c = 5; c < 15; c++)
+                                   execute("INSERT INTO " + t + " (k, c, v, m) VALUES (?, ?, ?, ?) USING TIMESTAMP " + (after++),
+                                          1, c, "new-" + c, map(c, "new"));
+                           });
+    }
 }

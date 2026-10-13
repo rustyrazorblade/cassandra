@@ -32,7 +32,6 @@ import org.awaitility.Awaitility;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
@@ -395,7 +394,7 @@ public class MemtableFlushSupportMatrixTest extends MemtableFlushDifferentialTes
      */
     private void indexCreatedOverUnflushedData(String indexCql) throws Throwable
     {
-        createTable(withSkipListMemtable("CREATE TABLE %s (k int PRIMARY KEY, v text)"));
+        createTable(withMemtable("CREATE TABLE %s (k int PRIMARY KEY, v text)"));
         DatabaseDescriptor.setCursorFlushEnabled(true);
         try
         {
@@ -441,7 +440,7 @@ public class MemtableFlushSupportMatrixTest extends MemtableFlushDifferentialTes
     @Test
     public void cursorFlusherRejectsWriterWithFlushObservers() throws Throwable
     {
-        createTable(withSkipListMemtable("CREATE TABLE %s (k int PRIMARY KEY, v text)"));
+        createTable(withMemtable("CREATE TABLE %s (k int PRIMARY KEY, v text)"));
         createIndex("CREATE INDEX ON %s (v) USING 'sai'");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
 
@@ -483,47 +482,38 @@ public class MemtableFlushSupportMatrixTest extends MemtableFlushDifferentialTes
         }
     }
 
-    /**
-     * TrieMemtable is out of scope for the cursor flush path.  Checks that it declines cleanly and
-     * still flushes correctly through the iterator fallback.
-     */
+    /** TrieMemtable flushes on the cursor path, and the output matches the iterator path. */
     @Test
-    public void trieMemtableFallsBackToIteratorFlush() throws Throwable
+    public void trieMemtableFlushesOnCursorPath() throws Exception
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text) WITH memtable = 'trie'");
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-
-        execute("INSERT INTO %s (k, v) VALUES (?, ?)", 1, "hello");
-        execute("INSERT INTO %s (k, v) VALUES (?, ?)", 2, "world");
-
-        assertDeclinedThenFlush(cfs, "TrieMemtable must be declined by isSupported");
-
-        assertRows(execute("SELECT k, v FROM %s WHERE k = ?", 1), row(1, "hello"));
-        assertRows(execute("SELECT k, v FROM %s WHERE k = ?", 2), row(2, "world"));
+        assertFlushMatches("CREATE TABLE %s (k int, c int, s text static, v text, m map<int, text>, PRIMARY KEY (k, c)) WITH memtable = 'trie'",
+                           (ks, tbl) -> writeMixedContent(ks + "." + tbl));
     }
 
+    /**
+     * Whatever memtable allocation type this JVM runs, the cursor path runs and its output
+     * matches.  Run the suite once per allocation type; see {@link MemtableAllocationGuard}.
+     */
     @Test
-    public void offHeapAllocatorFallsBackToIteratorFlush() throws Throwable
+    public void jvmAllocationTypeFlushesOnCursorPath() throws Exception
     {
-        Config.MemtableAllocationType original = DatabaseDescriptor.getMemtableAllocationType();
-        DatabaseDescriptor.getRawConfig().memtable_allocation_type = Config.MemtableAllocationType.offheap_objects;
-        try
+        assertFlushMatches("CREATE TABLE %s (k int, c int, s text static, v text, m map<int, text>, PRIMARY KEY (k, c))",
+                           (ks, tbl) -> writeMixedContent(ks + "." + tbl));
+    }
+
+    /** Static, regular, collection and range tombstone content, all with fixed timestamps. */
+    private void writeMixedContent(String t)
+    {
+        AtomicLong ts = ts();
+        for (int k = 0; k < 4; k++)
         {
-            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
-            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-
-            execute("INSERT INTO %s (k, v) VALUES (?, ?)", 1, "hello");
-            execute("INSERT INTO %s (k, v) VALUES (?, ?)", 2, "world");
-
-            assertDeclinedThenFlush(cfs, "an off-heap allocator must be declined by isSupported");
-
-            assertRows(execute("SELECT k, v FROM %s WHERE k = ?", 1), row(1, "hello"));
-            assertRows(execute("SELECT k, v FROM %s WHERE k = ?", 2), row(2, "world"));
+            execute("INSERT INTO " + t + " (k, s) VALUES (?, ?) USING TIMESTAMP " + ts.getAndIncrement(), k, "static-" + k);
+            for (int c = 0; c < 10; c++)
+                execute("INSERT INTO " + t + " (k, c, v, m) VALUES (?, ?, ?, ?) USING TIMESTAMP " + ts.getAndIncrement(),
+                        k, c, "value-" + k + "-" + c, map(c, "a" + c, c + 1, "b" + c));
         }
-        finally
-        {
-            DatabaseDescriptor.getRawConfig().memtable_allocation_type = original;
-        }
+        execute("DELETE FROM " + t + " USING TIMESTAMP " + ts.getAndIncrement() + " WHERE k = ? AND c >= ? AND c < ?", 1, 2, 5);
+        execute("DELETE m[3] FROM " + t + " USING TIMESTAMP " + ts.getAndIncrement() + " WHERE k = ? AND c = ?", 2, 3);
     }
 
     /**

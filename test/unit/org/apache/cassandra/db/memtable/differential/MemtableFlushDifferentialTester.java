@@ -33,10 +33,8 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 import org.apache.commons.io.FileUtils;
-import org.junit.After;
 import org.junit.Before;
 
-import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
@@ -80,23 +78,34 @@ public abstract class MemtableFlushDifferentialTester extends CQLTester
     private long fixedNowInSec = NO_FIXED_NOW;
 
     /**
-     * The cursor flush path accepts only a heap-based memtable allocator, so the suite pins one;
-     * otherwise the ambient config allocator ({@code offheap_objects} under {@code ant
-     * test-latest}) would make every scenario decline the cursor path.
+     * Fails the test unless the JVM really runs the memtable allocation type it was started with.
+     * The memtable pool is fixed when its class loads, so a test that changes the config value
+     * only makes the config lie; see {@link MemtableAllocationGuard}.
      */
-    private Config.MemtableAllocationType originalAllocationType;
-
     @Before
-    public void pinHeapAllocation()
+    public void checkJvmAllocationType()
     {
-        originalAllocationType = DatabaseDescriptor.getMemtableAllocationType();
-        DatabaseDescriptor.getRawConfig().memtable_allocation_type = Config.MemtableAllocationType.heap_buffers;
+        MemtableAllocationGuard.assertJvmAllocationType();
     }
 
-    @After
-    public void restoreAllocation()
+    /**
+     * The memtable configuration from test/conf that this suite pins on every scenario's table,
+     * unless the scenario names its own.  Subclasses override it to run the same scenarios on
+     * another memtable.
+     */
+    protected String memtableConfiguration()
     {
-        DatabaseDescriptor.getRawConfig().memtable_allocation_type = originalAllocationType;
+        return "skiplist";
+    }
+
+    /**
+     * Fails unless {@code cfs}'s current memtable is the class its table's memtable option selects,
+     * with the allocator the JVM's allocation type creates.
+     */
+    protected static void assertMemtableUnderTest(ColumnFamilyStore cfs)
+    {
+        String configuration = cfs.metadata().params.memtable.configurationKey();
+        MemtableAllocationGuard.assertMemtable(cfs.getCurrentMemtable(), MemtableAllocationGuard.memtableClassFor(configuration));
     }
 
     /** Matches a {@code memtable = ...} table option already present in a CREATE TABLE statement. */
@@ -104,22 +113,21 @@ public abstract class MemtableFlushDifferentialTester extends CQLTester
         java.util.regex.Pattern.compile("(?i)\\bmemtable\\s*=");
 
     /**
-     * Pins the SkipList memtable on a scenario's {@code CREATE TABLE}, unless it already names a
-     * memtable.  The cursor flush path accepts only {@code SkipListMemtable} and
-     * {@code ShardedSkipListMemtable}, and a per-table CQL option is the only way to pin it, since
-     * the default is frozen at class load.
+     * Pins {@link #memtableConfiguration()} on a scenario's {@code CREATE TABLE}, unless it
+     * already names a memtable.  A per-table CQL option is the only way to pin it, since the
+     * default is frozen at class load.
      * <p>
      * The option is joined with {@code AND} when the statement already has a {@code WITH} clause,
      * else with {@code WITH}.  A trailing {@code ;} is stripped first, since Harry's generated DDL
      * ends with one and appending past it would be invalid CQL.
      */
-    protected static String withSkipListMemtable(String tableCql)
+    protected String withMemtable(String tableCql)
     {
         if (MEMTABLE_OPTION.matcher(tableCql).find())
             return tableCql;
         String statement = tableCql.replaceFirst(";\\s*$", "");
         String joiner = java.util.regex.Pattern.compile("(?i)\\bWITH\\b").matcher(statement).find() ? " AND " : " WITH ";
-        return statement + joiner + "memtable = 'skiplist'";
+        return statement + joiner + "memtable = '" + memtableConfiguration() + "'";
     }
 
     // A non-frozen list column's cell path is a client-generated TimeUUID assigned before either
@@ -152,13 +160,16 @@ public abstract class MemtableFlushDifferentialTester extends CQLTester
         final Path dir;
         final String json;
         final String statsSummary;
+        // The stats that do not depend on the wall clock, for the logical comparison.
+        final String countsSummary;
         final SortedMap<String, Long> componentSizes = new TreeMap<>();
 
-        CapturedSSTable(Path dir, String json, String statsSummary)
+        CapturedSSTable(Path dir, String json, String statsSummary, String countsSummary)
         {
             this.dir = dir;
             this.json = json;
             this.statsSummary = statsSummary;
+            this.countsSummary = countsSummary;
         }
     }
 
@@ -203,7 +214,7 @@ public abstract class MemtableFlushDifferentialTester extends CQLTester
      */
     private CapturedOutput assertFlushMatchesImpl(String tableCql, BiConsumer<String, String> populate, boolean strict, Consumer<CapturedOutput[]> compare) throws Exception
     {
-        tableCql = withSkipListMemtable(tableCql);
+        tableCql = withMemtable(tableCql);
         Path scratch = Files.createTempDirectory("differential-flush");
         try
         {
@@ -228,6 +239,9 @@ public abstract class MemtableFlushDifferentialTester extends CQLTester
         String cuJson = normalizeForLogicalComparison(allJson(cursor), ignoreCellTimestamps);
         if (!itJson.equals(cuJson))
             fail("LOGICAL divergence (iterator vs cursor):\n" + DifferentialTestUtils.firstJsonDiff(itJson, cuJson));
+        // The JSON dump hides cells the reader skips, such as those of a dropped column, so also
+        // compare the row and cell counts the writer recorded.
+        assertEquals("row and cell counts differ (iterator vs cursor)", allCounts(iterator), allCounts(cursor));
     }
 
     private static String normalizeForLogicalComparison(String json, boolean ignoreCellTimestamps)
@@ -238,6 +252,14 @@ public abstract class MemtableFlushDifferentialTester extends CQLTester
         if (ignoreCellTimestamps)
             json = TSTAMP_FIELD.matcher(json).replaceAll("\"tstamp\":\"normalized\"");
         return json;
+    }
+
+    private static List<String> allCounts(CapturedOutput out)
+    {
+        List<String> counts = new ArrayList<>();
+        for (CapturedSSTable s : out.sstables)
+            counts.add(s.countsSummary);
+        return counts;
     }
 
     private static String allJson(CapturedOutput out)
@@ -263,6 +285,7 @@ public abstract class MemtableFlushDifferentialTester extends CQLTester
         try
         {
             String tableA = createTable(tableCql);
+            assertMemtableUnderTest(getColumnFamilyStore(KEYSPACE, tableA));
             DatabaseDescriptor.setCursorFlushEnabled(false);
             populate.accept(KEYSPACE, tableA);
             flush(KEYSPACE, tableA);
@@ -270,6 +293,7 @@ public abstract class MemtableFlushDifferentialTester extends CQLTester
 
             String tableB = createTable(tableCql);
             ColumnFamilyStore cfsB = getColumnFamilyStore(KEYSPACE, tableB);
+            assertMemtableUnderTest(cfsB);
             DatabaseDescriptor.setCursorFlushEnabled(true);
             populate.accept(KEYSPACE, tableB);
             assertTrue("scenario's table/memtable does not satisfy MemtableCursorFlusher.isSupported; " +
@@ -365,7 +389,11 @@ public abstract class MemtableFlushDifferentialTester extends CQLTester
                               " tombstoneHist=" + stats.estimatedTombstoneDropTime +
                               " cellsPerPartition=" + stats.estimatedCellPerPartitionCount.mean() + "/" + stats.estimatedCellPerPartitionCount.count();
 
-        CapturedSSTable captured = new CapturedSSTable(dir, json, statsSummary);
+        String countsSummary = "estimatedKeys=" + sstable.estimatedKeys() +
+                               " totalRows=" + stats.totalRows +
+                               " totalColumnsSet=" + stats.totalColumnsSet +
+                               " cellsPerPartition=" + stats.estimatedCellPerPartitionCount.mean() + "/" + stats.estimatedCellPerPartitionCount.count();
+        CapturedSSTable captured = new CapturedSSTable(dir, json, statsSummary, countsSummary);
         captured.componentSizes.putAll(copiedSizes);
         return captured;
     }
