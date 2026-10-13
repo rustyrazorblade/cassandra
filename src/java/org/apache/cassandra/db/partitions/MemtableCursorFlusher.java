@@ -34,6 +34,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RangeTombstoneListCursor;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.CursorCompactor;
 import org.apache.cassandra.db.context.CounterContext;
@@ -92,9 +93,13 @@ public class MemtableCursorFlusher
     private final OutputWriterProvider writerProvider;
     // The cursor wrapping the shard currently being written; re-pointed at each shard rollover.
     private SSTableCursorWriter writer;
-    private final TableMetadata metadata;
-    private final ClusteringComparator comparator;
-    private final ColumnFilter selection;
+    // Set per partition from the partition itself, as AbstractBTreePartition.unfilteredIterator()
+    // does on the iterator path: the partition's metadata (which can be newer than the flush set's,
+    // e.g. for the flush a column drop starts) and a filter over the partition's own columns.
+    private TableMetadata metadata;
+    private ClusteringComparator comparator;
+    private ColumnFilter selection;
+    private RegularAndStaticColumns selectionColumns;
 
     // Reused across every row and marker in the flush.
     private final UnfilteredDescriptor descriptor;
@@ -118,9 +123,6 @@ public class MemtableCursorFlusher
     {
         this.writerProvider = writerProvider;
         this.writer = cursorWriterFor(writerProvider.firstWriter());
-        this.metadata = metadata;
-        this.comparator = metadata.comparator;
-        this.selection = ColumnFilter.all(metadata);
         this.descriptor = new UnfilteredDescriptor(metadata.comparator.subtypes());
     }
 
@@ -240,6 +242,7 @@ public class MemtableCursorFlusher
     private void writePartition(AtomicBTreePartition partition) throws IOException
     {
         BTreePartitionData data = partition.holder();
+        setPartitionMetadata(partition.metadata(), data.columns);
         DeletionTime partitionDeletion = data.deletionInfo.getPartitionDeletion();
         DecoratedKey key = partition.partitionKey();
         ByteBuffer keyBuffer = key.getKey();
@@ -261,6 +264,21 @@ public class MemtableCursorFlusher
         // which descriptor still holds.  A partition that wrote none has no trailing block, so null.
         ClusteringDescriptor lastName = unfilteredsWrittenToPartition > 0 ? descriptor : null;
         writer.writePartitionEnd(keyScratch, keyLength, partitionDeletion, headerLength, lastName);
+    }
+
+    /**
+     * Uses the same metadata and column filter for this partition as the iterator path, which
+     * reads both from the partition.  The filter is rebuilt only when the columns change.
+     */
+    private void setPartitionMetadata(TableMetadata partitionMetadata, RegularAndStaticColumns columns)
+    {
+        metadata = partitionMetadata;
+        comparator = partitionMetadata.comparator;
+        if (columns != selectionColumns)
+        {
+            selection = ColumnFilter.all(columns);
+            selectionColumns = columns;
+        }
     }
 
     private void writeStaticRow(BTreePartitionData data, DeletionTime partitionDeletion) throws IOException
