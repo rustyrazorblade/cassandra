@@ -18,13 +18,21 @@
 
 package org.apache.cassandra.db.memtable.differential;
 
+import java.nio.ByteBuffer;
 import java.time.Duration;
 
+import org.apache.commons.lang3.StringUtils;
 import org.awaitility.Awaitility;
 import org.junit.Test;
 
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.utils.FBUtilities;
+
+import static org.junit.Assert.assertEquals;
 
 /**
  * Basic end-to-end checks of the memtable cursor flush path, via
@@ -379,5 +387,34 @@ public class BasicFlushDifferentialTest extends MemtableFlushDifferentialTester
                                    execute("INSERT INTO " + t + " (k, c, v, m) VALUES (?, ?, ?, ?) USING TIMESTAMP " + (after++),
                                           1, c, "new-" + c, map(c, "new"));
                            });
+    }
+
+    /**
+     * A partition key longer than 65535 bytes, which CQL rejects but an internal write does not, is
+     * logged and its partition skipped ({@code SortedTableWriter.verifyPartition}), on both paths.
+     */
+    @Test
+    public void partitionKeyLongerThan64KiBIsSkipped() throws Exception
+    {
+        CapturedOutput iterator = assertFlushMatches("CREATE TABLE %s (k blob, c int, v text, PRIMARY KEY (k, c))",
+                                                     (ks, tbl) -> {
+                                                         TableMetadata metadata = Schema.instance.getTableMetadata(ks, tbl);
+                                                         long ts = BASE_TS;
+                                                         for (int i = 0; i < 3; i++)
+                                                             writeInternally(metadata, ByteBufferUtil.bytes("key-" + i), ts++, "small-" + i);
+                                                         writeInternally(metadata, ByteBuffer.wrap(new byte[FBUtilities.MAX_UNSIGNED_SHORT + 1]), ts, "long-key");
+                                                     });
+        int partitions = 0;
+        for (CapturedSSTable sstable : iterator.sstables)
+            partitions += StringUtils.countMatches(sstable.json, "\"partition\":{");
+        assertEquals("the partition with the long key must be skipped", 3, partitions);
+    }
+
+    /** Writes one row through the internal write path, which does not check the key length. */
+    private static void writeInternally(TableMetadata metadata, ByteBuffer key, long timestamp, String value)
+    {
+        PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, key).timestamp(timestamp);
+        builder.row(1).add("v", value);
+        builder.buildAsMutation().apply();
     }
 }

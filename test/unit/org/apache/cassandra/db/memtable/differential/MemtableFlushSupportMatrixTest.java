@@ -18,8 +18,12 @@
 
 package org.apache.cassandra.db.memtable.differential;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -28,6 +32,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
+import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.awaitility.Awaitility;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -35,21 +41,34 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.unified.ShardedMultiWriter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.memtable.FlushPipelineCounts;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.MemtableCursorFlusher;
+import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.SimpleSSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SortedTableWriter;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.TimeUUID;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -514,6 +533,170 @@ public class MemtableFlushSupportMatrixTest extends MemtableFlushDifferentialTes
         }
         execute("DELETE FROM " + t + " USING TIMESTAMP " + ts.getAndIncrement() + " WHERE k = ? AND c >= ? AND c < ?", 1, 2, 5);
         execute("DELETE m[3] FROM " + t + " USING TIMESTAMP " + ts.getAndIncrement() + " WHERE k = ? AND c = ?", 2, 3);
+    }
+
+    /**
+     * The batchlog flush skips a batch that was written and deleted in the same memtable
+     * (CASSANDRA-4667, {@code Flushing.writeSortedContents}), and the cursor path does the same.
+     */
+    @Test
+    public void batchlogSkipsBatchesWrittenAndDeletedInOneMemtable() throws Throwable
+    {
+        ColumnFamilyStore cfs = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.BATCHES);
+        Path scratch = Files.createTempDirectory("differential-flush-batchlog");
+        try
+        {
+            CapturedOutput iterator = flushBatchlog(cfs, false, scratch.resolve("iterator"));
+            CapturedOutput cursor = flushBatchlog(cfs, true, scratch.resolve("cursor"));
+            assertEquivalentOutputsLogically(iterator, cursor, false);
+            assertEquals("only the batches that were not deleted are flushed",
+                         3, countPartitions(iterator));
+        }
+        finally
+        {
+            cfs.truncateBlocking();
+            FileUtils.deleteDirectory(scratch.toFile());
+        }
+    }
+
+    private CapturedOutput flushBatchlog(ColumnFamilyStore cfs, boolean cursor, Path dir) throws Throwable
+    {
+        cfs.truncateBlocking();
+        AtomicLong ts = ts();
+        for (int i = 0; i < 6; i++)
+        {
+            TimeUUID id = TimeUUID.Generator.atUnixMillis(1_000_000L + i);
+            execute("INSERT INTO system.batches (id, mutations, version) VALUES (?, ?, ?) USING TIMESTAMP " + ts.getAndIncrement(),
+                    id, list(ByteBufferUtil.bytes(i)), 12);
+            if (i % 2 == 0)
+                execute("DELETE FROM system.batches USING TIMESTAMP " + ts.getAndIncrement() + " WHERE id = ?", id);
+        }
+
+        DatabaseDescriptor.setCursorFlushEnabled(cursor);
+        try
+        {
+            if (cursor)
+                assertTrue("the batchlog must be accepted by the cursor flush path",
+                           MemtableCursorFlusher.isSupported(cfs.metadata(), cfs.getCurrentMemtable()));
+            long runsBefore = cursor ? FlushPipelineCounts.cursorFlushesRun() : FlushPipelineCounts.iteratorFlushesRun();
+            cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+            long runsAfter = cursor ? FlushPipelineCounts.cursorFlushesRun() : FlushPipelineCounts.iteratorFlushesRun();
+            assertTrue("the batchlog flush did not take the " + (cursor ? "cursor" : "iterator") + " path", runsAfter > runsBefore);
+        }
+        finally
+        {
+            DatabaseDescriptor.setCursorFlushEnabled(false);
+        }
+        return captureAll(cfs, dir);
+    }
+
+    private static int countPartitions(CapturedOutput out)
+    {
+        int count = 0;
+        for (CapturedSSTable sstable : out.sstables)
+            count += StringUtils.countMatches(sstable.json, "\"partition\":{");
+        return count;
+    }
+
+    /**
+     * A key that does not sort after the last one written fails the flush with the message
+     * {@code SortedTableWriter.verifyPartition} gives, on both paths.
+     */
+    @Test
+    public void outOfOrderKeysFailTheFlush() throws Throwable
+    {
+        createTable(withMemtable("CREATE TABLE %s (k int PRIMARY KEY, v text)"));
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        for (int k = 0; k < 5; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, "v" + k);
+        Memtable memtable = cfs.getCurrentMemtable();
+        Memtable.FlushablePartitionSet<?> reversed = reversedFlushSet(memtable.getFlushSet(null, null));
+
+        withSingleWriter(cfs, writer -> {
+            assertThatThrownBy(() -> {
+                for (Partition partition : reversed)
+                {
+                    try (UnfilteredRowIterator partitionIterator = partition.unfilteredIterator())
+                    {
+                        writer.append(partitionIterator);
+                    }
+                }
+            }).isInstanceOf(RuntimeException.class).hasMessageContaining("Last written key");
+        });
+
+        withSingleWriter(cfs, writer -> {
+            MemtableCursorFlusher flusher = new MemtableCursorFlusher(singleWriterProvider(writer), cfs.metadata());
+            assertThatThrownBy(() -> flusher.flush(reversed))
+                .isInstanceOf(RuntimeException.class).hasMessageContaining("Last written key");
+        });
+    }
+
+    private static Memtable.FlushablePartitionSet<Partition> reversedFlushSet(Memtable.FlushablePartitionSet<?> flushSet)
+    {
+        List<Partition> partitions = new ArrayList<>();
+        for (Partition partition : flushSet)
+            partitions.add(partition);
+        Collections.reverse(partitions);
+        return new Memtable.FlushablePartitionSet<Partition>()
+        {
+            public Memtable memtable() { return flushSet.memtable(); }
+            public PartitionPosition from() { return flushSet.from(); }
+            public PartitionPosition to() { return flushSet.to(); }
+            public CommitLogPosition commitLogLowerBound() { return flushSet.commitLogLowerBound(); }
+            public CommitLogPosition commitLogUpperBound() { return flushSet.commitLogUpperBound(); }
+            public RegularAndStaticColumns columns() { return flushSet.columns(); }
+            public EncodingStats encodingStats() { return flushSet.encodingStats(); }
+            public TableMetadata metadata() { return flushSet.metadata(); }
+            public long partitionCount() { return flushSet.partitionCount(); }
+            public long partitionKeysSize() { return flushSet.partitionKeysSize(); }
+            public long dataSize() { return flushSet.dataSize(); }
+            public Iterator<Partition> iterator() { return partitions.iterator(); }
+        };
+    }
+
+    private interface WriterAction
+    {
+        void accept(SortedTableWriter<?, ?> writer) throws Throwable;
+    }
+
+    /** Runs {@code action} against one new single-shard writer for {@code cfs}, then aborts it. */
+    private static void withSingleWriter(ColumnFamilyStore cfs, WriterAction action) throws Throwable
+    {
+        try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.FLUSH))
+        {
+            Descriptor descriptor = cfs.newSSTableDescriptor(cfs.getDirectories().getDirectoryForNewSSTables());
+            SerializationHeader header = new SerializationHeader(true, cfs.metadata(), cfs.metadata().regularAndStaticColumns(), EncodingStats.NO_STATS);
+            SSTableMultiWriter multiWriter = cfs.createSSTableMultiWriter(descriptor, 1, ActiveRepairService.UNREPAIRED_SSTABLE,
+                                                                          ActiveRepairService.NO_PENDING_REPAIR, false, header, txn);
+            try
+            {
+                action.accept((SortedTableWriter<?, ?>) (multiWriter instanceof ShardedMultiWriter
+                                                        ? ((ShardedMultiWriter) multiWriter).currentWriter()
+                                                        : ((SimpleSSTableMultiWriter) multiWriter).writer()));
+            }
+            finally
+            {
+                multiWriter.abort(null);
+            }
+        }
+    }
+
+    private static MemtableCursorFlusher.OutputWriterProvider singleWriterProvider(SortedTableWriter<?, ?> writer)
+    {
+        return new MemtableCursorFlusher.OutputWriterProvider()
+        {
+            @Override
+            public SortedTableWriter<?, ?> firstWriter()
+            {
+                return writer;
+            }
+
+            @Override
+            public SortedTableWriter<?, ?> maybeSwitchWriter(DecoratedKey key)
+            {
+                return null;
+            }
+        };
     }
 
     /**
