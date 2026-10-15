@@ -30,6 +30,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
@@ -47,6 +48,7 @@ import org.apache.cassandra.io.sstable.SSTableCursorReader;
 import org.apache.cassandra.io.sstable.UnfilteredDescriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader.PartitionPositionBounds;
+import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -547,6 +549,8 @@ public final class CursorReadRecords
                 {
                     value.clear();
                     state = cursor.copyCellValue(value, transfer);
+                    if (cc.cellColumn.isCounterColumn())
+                        clearMarkedLocal(cc.cellColumn, value);
                     hex = Hex.bytesToHex(value.toByteArray());
                 }
                 out.add(cellRecord(cc.cellColumn, path, cc.cellLiveness.timestamp(), cc.cellLiveness.ttl(),
@@ -563,6 +567,24 @@ public final class CursorReadRecords
      * True if the iterator read does not keep the cell.  BTreeRow.Builder.addCell drops a cell at or below
      * the row deletion, and BTreeRow.CellResolver drops a collection element below the complex deletion.
      */
+    /**
+     * The iterator reads counter values with Flag.LOCAL, which clears marked-local shards.  The cursor
+     * reader gives the stored bytes; cursor compaction clears them itself.  Clear them here as the
+     * iterator does, so both reads compare the same value.
+     */
+    private static void clearMarkedLocal(ColumnMetadata column, DataOutputBuffer value) throws IOException
+    {
+        ByteBuffer context;
+        try (DataInputBuffer in = new DataInputBuffer(value.toByteArray()))
+        {
+            context = column.type.readBuffer(in);
+        }
+        if (!CounterContext.instance().shouldClearLocal(context, ByteBufferAccessor.instance))
+            return;
+        value.clear();
+        column.type.writeValue(CounterContext.instance().clearAllLocal(context, ByteBufferAccessor.instance), ByteBufferAccessor.instance, value);
+    }
+
     private static boolean droppedByRowBuilder(DeletionTime rowDeletion, SSTableCursorReader.CellCursor cc)
     {
         long timestamp = cc.cellLiveness.timestamp();
