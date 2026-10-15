@@ -151,9 +151,9 @@ public class SSTableCursorReader implements AutoCloseable
     }
 
     // If true, readRowHeader skips a row that is empty after the dropped-column filter. The
-    // single-partition read path turns this off: it reads rows in reverse by seeking to each row,
-    // where a skip would move on to the row after it in the file, and its merge drops such a row
-    // itself (CursorReadMerger.holdsNothingFetched, CursorReads.PartitionMaterializer.popUnfilteredAt).
+    // single-partition and range read paths turn this off. A reverse read seeks to each row, where
+    // a skip would move on to the row after it in the file. Their merge drops such a row itself
+    // (CursorReadMerger.holdsNothingFetched, CursorReads.PartitionMaterializer.popUnfilteredAt).
     private boolean skipEmptyRows = true;
 
     private SSTableCursorReader keepEmptyRows()
@@ -730,6 +730,15 @@ public class SSTableCursorReader implements AutoCloseable
     }
 
     /**
+     * {@link #forRead} for a range read over the whole data file: it reads nothing until the first
+     * {@link #seekToPartition}, which must come next, and then moves from partition to partition.
+     */
+    public static SSTableCursorReader forRangeRead(SSTableReader reader)
+    {
+        return new SSTableCursorReader(reader, reader.metadata(), null, null, null, false, false).keepEmptyRows().moveToReadAheadOnLongReads();
+    }
+
+    /**
      * A long contiguous read of data that is not in the chunk cache, as a cold scan, reads faster
      * through the read-ahead reader: one large read per buffer and no chunk cache churn.  A read
      * starts on the chunk cache, so a short one never pays a read-ahead fill.  It moves once it
@@ -1042,6 +1051,38 @@ public class SSTableCursorReader implements AutoCloseable
     }
 
     /**
+     * Moves to the start of the partition at {@code position}, in the cursor's segment, ready for
+     * {@link #readPartitionHeader}.  Reads nothing when the cursor is already there, at the end of
+     * the partition before it; otherwise it seeks, so a range read can leave a partition early.
+     * {@link #bytesRead()} counts the bytes walked before the seek, and none for the bytes skipped.
+     */
+    public int seekToPartition(long position)
+    {
+        if (isState(state, PARTITION_START | PARTITION_END) && dataReader.getFilePointer() == position)
+        {
+            resetOnPartitionStart();
+            return state = PARTITION_START;
+        }
+        if (position < segmentStart || position >= segmentEnd)
+            throw new IllegalArgumentException("partition position " + position + " outside the cursor's segment ["
+                                               + segmentStart + ", " + segmentEnd + ')');
+        bytesReadInPreviousSegments += dataReader.getFilePointer() - segmentStart;
+        segmentStart = position;
+        try
+        {
+            seekPartition(position);
+        }
+        catch (IOException e)
+        {
+            return corruptSSTable(e);
+        }
+        if (moveToReadAheadAfter > 0)
+            restartSequentialRead(position);
+        resetOnPartitionStart();
+        return state = PARTITION_START;
+    }
+
+    /**
      * Positions the cursor at an unfiltered's flags byte mid-partition (e.g. a BTI row-index
      * block start) and consumes those flags, leaving the cursor ready for {@link #readRowHeader}
      * / {@link #readTombstoneMarker} exactly as if it had walked there row by row. No
@@ -1302,7 +1343,7 @@ public class SSTableCursorReader implements AutoCloseable
     // no cells and no deletion on disk gives no column. After a skip the reader moves to the next
     // unfiltered, so this can return TOMBSTONE_START or PARTITION_END. The descriptor then still
     // holds the skipped row, so a caller must check the returned state before it uses the descriptor.
-    // A reader made by forRead or forReadInsidePartition does not skip; see skipEmptyRows.
+    // A reader made by forRead, forReadInsidePartition or forRangeRead does not skip; see skipEmptyRows.
     public int readRowHeader(UnfilteredDescriptor unfilteredDescriptor)
     {
         if (state != State.ROW_START) throw new IllegalStateException();
