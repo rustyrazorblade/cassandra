@@ -228,6 +228,8 @@ public class DatabaseDescriptor
 
     private static DiskAccessMode compactionReadDiskAccessMode;
 
+    private static DiskAccessMode rangeReadDiskAccessMode;
+
     private static DiskAccessMode backgroundWriteDiskAccessMode;
 
     private static AbstractCryptoProvider cryptoProvider;
@@ -702,6 +704,8 @@ public class DatabaseDescriptor
                                                "(options: direct/auto) " + conf.compaction_read_disk_access_mode);
         }
         logger.info("compaction_read_disk_access_mode resolved to: {}", compactionReadDiskAccessMode);
+
+        applyRangeReadDiskAccessMode(conf);
 
         /* phi convict threshold for FailureDetector */
         if (conf.phi_convict_threshold < 5 || conf.phi_convict_threshold > 16)
@@ -1329,6 +1333,25 @@ public class DatabaseDescriptor
             logger.info("Global memtable off-heap threshold is 0; memtable_allocation_type {} does not allocate off-heap",
                         conf.memtable_allocation_type);
         }
+    }
+
+    @VisibleForTesting
+    static void applyRangeReadDiskAccessMode(Config config)
+    {
+        if (DiskAccessMode.auto == config.range_read_disk_access_mode)
+        {
+            rangeReadDiskAccessMode = config.disk_access_mode;
+        }
+        else if (DiskAccessMode.direct == config.range_read_disk_access_mode)
+        {
+            rangeReadDiskAccessMode = DiskAccessMode.direct;
+        }
+        else
+        {
+            throw new IllegalArgumentException("Unsupported disk access mode for range_read_disk_access_mode " +
+                                               "(options: direct/auto) " + config.range_read_disk_access_mode);
+        }
+        logger.info("range_read_disk_access_mode resolved to: {}", rangeReadDiskAccessMode);
     }
 
     @VisibleForTesting
@@ -3099,6 +3122,26 @@ public class DatabaseDescriptor
         conf.compressed_read_ahead_buffer_size = createIntKibibyteBoundAndEnsureItIsValidForByteConversion(sizeInKb, "compressed_read_ahead_buffer_size");
     }
 
+    /** Upper bound, in bytes, on the read-ahead buffers kept by all threads for reuse. */
+    public static long getCompressedReadAheadBufferPoolSize()
+    {
+        DataStorageSpec.LongMebibytesBound size = conf.compressed_read_ahead_buffer_pool_size;
+        if (size != null)
+            return size.toBytes();
+
+        Integer compactors = conf.concurrent_compactors;
+        int compactionThreads = compactors == null ? 0 : compactors;
+        // validations above concurrent_compactors need a system property; count them as compactors
+        long threads = (long) conf.concurrent_reads + compactionThreads + Math.min(conf.concurrent_validations, compactionThreads);
+        return 2 * threads * getCompressedReadAheadBufferSize();
+    }
+
+    @VisibleForTesting
+    public static void setCompressedReadAheadBufferPoolSize(DataStorageSpec.LongMebibytesBound size)
+    {
+        conf.compressed_read_ahead_buffer_pool_size = size;
+    }
+
     public static long getMinFreeSpacePerDriveInMebibytes()
     {
         return conf.min_free_space_per_drive.toMebibytes();
@@ -3460,6 +3503,19 @@ public class DatabaseDescriptor
     {
         compactionReadDiskAccessMode = scanDiskAccessMode;
         conf.compaction_read_disk_access_mode = scanDiskAccessMode;
+    }
+
+    /** The disk access mode of the data file reads of a cursor range read. */
+    public static DiskAccessMode getRangeReadDiskAccessMode()
+    {
+        return rangeReadDiskAccessMode;
+    }
+
+    @VisibleForTesting
+    public static void setRangeReadDiskAccessMode(DiskAccessMode diskAccessMode)
+    {
+        rangeReadDiskAccessMode = diskAccessMode;
+        conf.range_read_disk_access_mode = diskAccessMode;
     }
 
     /**
@@ -4954,6 +5010,40 @@ public class DatabaseDescriptor
     public static void setCursorCompactionEnabled(boolean cursor_compaction_enabled)
     {
         conf.cursor_compaction_enabled = cursor_compaction_enabled;
+    }
+
+    /** Whether repair validation and anticompaction use the cursor path, whatever cursor_compaction_enabled says. */
+    public static boolean cursorRepairEnabled()
+    {
+        return conf.cursor_repair_enabled;
+    }
+
+    @VisibleForTesting
+    public static void setCursorRepairEnabled(boolean cursor_repair_enabled)
+    {
+        conf.cursor_repair_enabled = cursor_repair_enabled;
+    }
+
+    public static boolean cursorReadsEnabled()
+    {
+        return conf.cursor_reads_enabled;
+    }
+
+    @VisibleForTesting
+    public static void setCursorReadsEnabled(boolean cursor_reads_enabled)
+    {
+        conf.cursor_reads_enabled = cursor_reads_enabled;
+    }
+
+    public static boolean cursorRangeReadsEnabled()
+    {
+        return conf.cursor_range_reads_enabled;
+    }
+
+    @VisibleForTesting
+    public static void setCursorRangeReadsEnabled(boolean cursor_range_reads_enabled)
+    {
+        conf.cursor_range_reads_enabled = cursor_range_reads_enabled;
     }
 
     public static boolean enableDropCompactStorage()

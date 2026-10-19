@@ -16,29 +16,16 @@
  * limitations under the License.
  */
 
-package org.apache.cassandra.db.compaction.differential;
+package org.apache.cassandra.distributed.test.repair;
 
-import org.junit.After;
-import org.junit.Before;
+import org.junit.BeforeClass;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.io.sstable.format.SSTableFormat;
-
-/** Runs the wide-table scenario on the BTI sstable format. */
-public class BtiPathologicalWideTableDifferentialCompactionTest extends PathologicalWideTableDifferentialCompactionTest
+/** {@link CursorIncrementalRepairTestBase} with the BTI sstable format selected, under load. */
+public class CursorIncrementalRepairUnderLoadBtiTest extends CursorIncrementalRepairTestBase
 {
-    private SSTableFormat<?, ?> originalFormat;
-
-    @Before
-    public void selectBti()
+    @BeforeClass
+    public static void start() throws Exception
     {
-        originalFormat = DatabaseDescriptor.getSelectedSSTableFormat();
-        DatabaseDescriptor.setSelectedSSTableFormat("bti");
-    }
-
-    @After
-    public void restoreFormat()
-    {
-        DatabaseDescriptor.setSelectedSSTableFormat(originalFormat);
+        startCluster("bti", true);
     }
 }

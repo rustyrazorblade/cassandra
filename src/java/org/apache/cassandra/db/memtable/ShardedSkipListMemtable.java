@@ -59,6 +59,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.memory.Cloner;
+import org.apache.cassandra.utils.memory.EnsureOnHeap;
 import org.apache.cassandra.utils.memory.MemtableAllocator;
 
 /**
@@ -239,6 +240,18 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
         // readsListener is ignored as it only accepts sstable signals
     }
 
+    @Override
+    public Iterator<MemtablePartitionData> partitionData(DataRange dataRange)
+    {
+        AbstractBounds<PartitionPosition> keyRange = dataRange.keyRange();
+        boolean isBound = keyRange instanceof Bounds;
+        boolean includeStart = isBound || keyRange instanceof IncludingExcludingBounds;
+        boolean includeStop = isBound || keyRange instanceof Range;
+        EnsureOnHeap ensureOnHeap = allocator.ensureOnHeap();
+        return Iterators.transform(getPartitionIterator(keyRange.left, includeStart, keyRange.right, includeStop),
+                                   partition -> new MemtablePartitionData(partition.partitionKey(), partition.currentData(), ensureOnHeap, partition));
+    }
+
     private Iterator<AtomicBTreePartition> getPartitionIterator(PartitionPosition left, boolean includeStart, PartitionPosition right, boolean includeStop)
     {
         int leftShard = left != null && !left.isMinimum() ? boundaries.getShardForKey(left) : 0;
@@ -263,6 +276,22 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
     {
         int shardIndex = boundaries.getShardForKey(key);
         return shards[shardIndex].partitions.get(key);
+    }
+
+    @Override
+    public boolean readsPartitionData()
+    {
+        return true;
+    }
+
+    @Override
+    public MemtablePartitionData partitionData(DecoratedKey key)
+    {
+        int shardIndex = boundaries.getShardForKey(key);
+        AtomicBTreePartition partition = shards[shardIndex].partitions.get(key);
+        if (partition == null)
+            return null;
+        return new MemtablePartitionData(partition.partitionKey(), partition.currentData(), allocator.ensureOnHeap(), partition);
     }
 
     @Override

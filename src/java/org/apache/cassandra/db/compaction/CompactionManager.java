@@ -35,6 +35,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -93,6 +94,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
+import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.IScrubber;
@@ -160,6 +162,53 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
 
     @VisibleForTesting
     public final AtomicInteger currentlyBackgroundUpgrading = new AtomicInteger(0);
+
+    /**
+     * Counts anticompactions of a group that ran on the cursor path instead of the legacy one.
+     * Tests read it to check which path ran.  It is incremented once the {@link CursorCompactor} is
+     * constructed, before the merge runs, so it is not a success count.
+     */
+    @VisibleForTesting
+    public static final LongAdder cursorAnticompactionsRun = new LongAdder();
+
+    /** Counts anticompactions of a group that fell back to the legacy path with cursor_repair_enabled on. */
+    @VisibleForTesting
+    public static final LongAdder cursorAnticompactionFallbacks = new LongAdder();
+
+    /** Counts the partitions that cursor anticompaction wrote, so tests can check that the cursor wrote the outputs. */
+    @VisibleForTesting
+    public static final LongAdder cursorAnticompactionPartitionsWritten = new LongAdder();
+
+    /** Sees each call to the compaction rate limiter. */
+    @VisibleForTesting
+    public interface RateLimiterListener
+    {
+        /**
+         * @param scannedBytes the scanned bytes that this call covers
+         * @param permits the bytes it acquires from the rate limiter and marks on the throughput meter
+         */
+        void acquired(long scannedBytes, long permits);
+    }
+
+    /**
+     * Set by tests to see what is passed to the compaction rate limiter; null otherwise.  Not
+     * volatile: a test sets it on the thread that then runs the operation.  It sees the calls of
+     * every compaction thread, so a test listener counts only the calls from its own thread.
+     */
+    @VisibleForTesting
+    public static RateLimiterListener rateLimiterListener;
+
+    /**
+     * Counts cleanups that ran through {@link #cursorCleanupOne} rather than falling back to
+     * {@link #iteratorCleanupOne}.  Differential tests read it to confirm the run took the cursor
+     * path, not the legacy one.
+     * <p>
+     * Counts cleanups committed to the cursor path, not completed ones: it is incremented once the
+     * path is chosen, before the {@link CursorCompactor} is constructed.  A later failure leaves a
+     * counted run that produced no output, so this is not a success count.
+     */
+    @VisibleForTesting
+    public static final LongAdder cursorCleanupsRun = new LongAdder();
 
     public static final int NO_GC = Integer.MIN_VALUE;
 
@@ -832,10 +881,25 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             @Override
             public void execute(LifecycleTransaction txn) throws IOException
             {
-                CleanupStrategy cleanupStrategy = CleanupStrategy.get(cfStore, allRanges, transientRanges, txn.onlyOne().isRepaired(), FBUtilities.nowInSeconds());
-                doCleanupOne(cfStore, txn, cleanupStrategy, allRanges, hasIndexes);
+                performCleanupOne(cfStore, txn, allRanges, transientRanges, hasIndexes);
             }
         }, jobs, OperationType.CLEANUP);
+    }
+
+    /**
+     * Cleans one sstable (the transaction's only original) against the ranges this node still owns.
+     * Split out of {@link #performCleanup}'s per-sstable operation so tests can drive the real
+     * production path over an explicit range set, without going through cluster metadata.
+     */
+    @VisibleForTesting
+    public void performCleanupOne(ColumnFamilyStore cfs,
+                                  LifecycleTransaction txn,
+                                  Collection<Range<Token>> allRanges,
+                                  Collection<Range<Token>> transientRanges,
+                                  boolean hasIndexes) throws IOException
+    {
+        CleanupStrategy cleanupStrategy = CleanupStrategy.get(cfs, allRanges, transientRanges, txn.onlyOne().isRepaired(), FBUtilities.nowInSeconds());
+        doCleanupOne(cfs, txn, cleanupStrategy, allRanges, hasIndexes);
     }
 
     public AllSSTableOpStatus performGarbageCollection(final ColumnFamilyStore cfStore, TombstoneOption tombstoneOption, int jobs) throws InterruptedException, ExecutionException
@@ -1628,23 +1692,142 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
 
         long start = nanoTime();
 
-        long totalkeysWritten = 0;
-
         long expectedBloomFilterSize = Math.max(cfs.metadata().params.minIndexInterval,
                                                 SSTableReader.getApproximateKeyCount(txn.originals()));
 
         logger.trace("Expected bloom filter size : {}", expectedBloomFilterSize);
         logger.info("Cleaning up {}", sstable);
 
+        long nowInSec = FBUtilities.nowInSeconds();
+
+        // The cursor path handles only strategies whose filter is a set of token ranges to read
+        // (see cursorCleanupOne) and falls back to the iterator path for the rest.
+        Collection<Range<Token>> cursorRanges = DatabaseDescriptor.cursorCompactionEnabled()
+                                                ? cleanupStrategy.cursorScanRanges()
+                                                : null;
+        if (cursorRanges != null && cursorCleanupOne(cfs, txn, sstable, cursorRanges, expectedBloomFilterSize, nowInSec, start))
+            return;
+
+        iteratorCleanupOne(cfs, txn, sstable, cleanupStrategy, expectedBloomFilterSize, nowInSec, start);
+    }
+
+    /**
+     * Cursor-backed counterpart to {@link #iteratorCleanupOne}.  Cleanup drops data at partition
+     * granularity, and for every strategy the cursor path accepts the filter is just the set of
+     * token ranges to read ({@link CleanupStrategy#cursorScanRanges}), applied via
+     * {@link SSTableReader#getPositionsForRanges}.  So the merge loop needs no per-partition
+     * ownership predicate and no secondary-index notification; the one strategy that notifies
+     * {@code cfs.indexManager} ({@link CleanupStrategy.Full}) is the indexed-table case, which
+     * {@link CursorCompactor#isCleanupSupported} rejects.
+     *
+     * @return false if the cursor path does not apply here and nothing was done, so the caller
+     *         must run the legacy path; true if cleanup completed here
+     */
+    private boolean cursorCleanupOne(ColumnFamilyStore cfs,
+                                     LifecycleTransaction txn,
+                                     SSTableReader sstable,
+                                     Collection<Range<Token>> cursorRanges,
+                                     long expectedBloomFilterSize,
+                                     long nowInSec,
+                                     long start) throws IOException
+    {
+        long totalkeysWritten = 0;
+        List<SSTableReader> finished;
+
+        try (CompactionController controller = new CompactionController(cfs, txn.originals(), cfs.getDefaultGcBefore(nowInSec)))
+        {
+            if (!CursorCompactor.isCleanupSupported(txn.originals(), controller))
+                return false;
+
+            List<SSTableReader.PartitionPositionBounds> bounds = sstable.getPositionsForRanges(cursorRanges);
+            // An sstable can intersect the owned ranges yet hold no key inside them, so nothing
+            // survives cleanup. Leave that case to the legacy path, which drops the sstable via an
+            // empty SSTableRewriter output.
+            if (bounds.isEmpty())
+                return false;
+
+            RateLimiter limiter = getRateLimiter();
+            double compressionRatio = sstable.getCompressionRatio();
+            if (compressionRatio == MetadataCollector.NO_COMPRESSION_RATIO)
+                compressionRatio = 1.0;
+
+            cursorCleanupsRun.increment();
+            // one sstable, so one merge source, as the iterator path's one scanner
+            CursorCompactor compactor = new CursorCompactor(OperationType.CLEANUP, controller,
+                                                            Collections.singletonList(Collections.singletonMap(sstable, bounds)),
+                                                            nowInSec, nextTimeUUID(), active);
+            try (SSTableRewriter writer = SSTableRewriter.construct(cfs, txn, false, sstable.maxDataAge);
+                 Refs<SSTableReader> refs = Refs.ref(Collections.singleton(sstable)))
+            {
+                StatsMetadata metadata = sstable.getSSTableMetadata();
+                // Single output sstable, created lazily on first write and built like the legacy
+                // path's (same directory, key count, repair/transient state, level and header) so
+                // both paths produce identical output. It never rolls over: cleanup does not use
+                // CompactionAwareWriter's disk-boundary/size-based writer switching.
+                SSTableWriter[] output = new SSTableWriter[1];
+                CursorCompactor.OutputWriterProvider writerProvider = new CursorCompactor.OutputWriterProvider()
+                {
+                    @Override
+                    public SSTableWriter prepareForPartition(DecoratedKey key)
+                    {
+                        if (output[0] != null)
+                        {
+                            // Legacy cleanup gets this from SSTableRewriter.append on every partition.
+                            writer.maybeReopenEarly(key);
+                            return null;
+                        }
+                        output[0] = createWriter(cfs, sstable.descriptor.directory, expectedBloomFilterSize,
+                                                 metadata.repairedAt, metadata.pendingRepair, metadata.isTransient, sstable, txn);
+                        writer.switchWriter(output[0]);
+                        compactor.setTargetDirectory(output[0].getFilename());
+                        return output[0];
+                    }
+                };
+
+                long lastBytesScanned = 0;
+                while (compactor.writeNextPartition(writerProvider))
+                {
+                    totalkeysWritten++;
+
+                    long bytesScanned = compactor.getTotalBytesScanned();
+
+                    compactionRateLimiterAcquire(limiter, bytesScanned, lastBytesScanned, compressionRatio);
+
+                    lastBytesScanned = bytesScanned;
+                }
+
+                // flush to ensure we don't lose the tombstones on a restart, since they are not commitlog'd
+                cfs.indexManager.flushAllIndexesBlocking();
+
+                finished = writer.finish();
+            }
+            finally
+            {
+                compactor.close();
+            }
+        }
+
+        logCleanupResult(sstable, finished, totalkeysWritten, start);
+        return true;
+    }
+
+    private void iteratorCleanupOne(ColumnFamilyStore cfs,
+                                    LifecycleTransaction txn,
+                                    SSTableReader sstable,
+                                    CleanupStrategy cleanupStrategy,
+                                    long expectedBloomFilterSize,
+                                    long nowInSec,
+                                    long start) throws IOException
+    {
         File compactionFileLocation = sstable.descriptor.directory;
         RateLimiter limiter = getRateLimiter();
         double compressionRatio = sstable.getCompressionRatio();
         if (compressionRatio == MetadataCollector.NO_COMPRESSION_RATIO)
             compressionRatio = 1.0;
 
+        long totalkeysWritten = 0;
         List<SSTableReader> finished;
 
-        long nowInSec = FBUtilities.nowInSeconds();
         try (SSTableRewriter writer = SSTableRewriter.construct(cfs, txn, false, sstable.maxDataAge);
              ISSTableScanner scanner = cleanupStrategy.getScanner(sstable);
              CompactionController controller = new CompactionController(cfs, txn.originals(), cfs.getDefaultGcBefore(nowInSec));
@@ -1681,24 +1864,31 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             finished = writer.finish();
         }
 
-        if (!finished.isEmpty())
-        {
-            String format = "Cleaned up to %s.  %s to %s (~%d%% of original) for %,d keys.  Time: %,dms.";
-            long dTime = TimeUnit.NANOSECONDS.toMillis(nanoTime() - start);
-            long startsize = sstable.onDiskLength();
-            long endsize = 0;
-            for (SSTableReader newSstable : finished)
-                endsize += newSstable.onDiskLength();
-            double ratio = (double) endsize / (double) startsize;
-            logger.info(String.format(format, finished.get(0).getFilename(), FBUtilities.prettyPrintMemory(startsize),
-                                      FBUtilities.prettyPrintMemory(endsize), (int) (ratio * 100), totalkeysWritten, dTime));
-        }
+        logCleanupResult(sstable, finished, totalkeysWritten, start);
+    }
 
+    private static void logCleanupResult(SSTableReader sstable, List<SSTableReader> finished, long totalkeysWritten, long start)
+    {
+        if (finished.isEmpty())
+            return;
+
+        String format = "Cleaned up to %s.  %s to %s (~%d%% of original) for %,d keys.  Time: %,dms.";
+        long dTime = TimeUnit.NANOSECONDS.toMillis(nanoTime() - start);
+        long startsize = sstable.onDiskLength();
+        long endsize = 0;
+        for (SSTableReader newSstable : finished)
+            endsize += newSstable.onDiskLength();
+        double ratio = (double) endsize / (double) startsize;
+        logger.info(String.format(format, finished.get(0).getFilename(), FBUtilities.prettyPrintMemory(startsize),
+                                  FBUtilities.prettyPrintMemory(endsize), (int) (ratio * 100), totalkeysWritten, dTime));
     }
 
     protected void compactionRateLimiterAcquire(RateLimiter limiter, long bytesScanned, long lastBytesScanned, double compressionRatio)
     {
         long lengthRead = (long) ((bytesScanned - lastBytesScanned) * compressionRatio) + 1;
+        RateLimiterListener listener = rateLimiterListener;
+        if (listener != null)
+            listener.acquired(bytesScanned - lastBytesScanned, lengthRead);
         metrics.bytesCompactedThroughput.mark(lengthRead);
         while (lengthRead >= Integer.MAX_VALUE)
         {
@@ -1739,6 +1929,13 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         public abstract ISSTableScanner getScanner(SSTableReader sstable);
         public abstract UnfilteredRowIterator cleanup(UnfilteredRowIterator partition);
 
+        /**
+         * The token ranges the cursor path must read to reproduce this strategy exactly, or null
+         * if the strategy cannot be expressed as a pure range restriction and so has no cursor
+         * equivalent (see {@link Full}, which reads everything and filters per partition).
+         */
+        public abstract Collection<Range<Token>> cursorScanRanges();
+
         private static final class Bounded extends CleanupStrategy
         {
             private final Collection<Range<Token>> transientRanges;
@@ -1762,6 +1959,12 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             @Override
             public ISSTableScanner getScanner(SSTableReader sstable)
             {
+                return sstable.getScanner(cursorScanRanges(), DatabaseDescriptor.getCompactionReadDiskAccessMode());
+            }
+
+            @Override
+            public Collection<Range<Token>> cursorScanRanges()
+            {
                 //If transient replication is enabled and there are transient ranges
                 //then cleanup should remove any partitions that are repaired and in the transient range
                 //as they should already be synchronized at other full replicas.
@@ -1771,7 +1974,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                 {
                     rangesToScan = Collections2.filter(ranges, range -> !transientRanges.contains(range));
                 }
-                return sstable.getScanner(rangesToScan, DatabaseDescriptor.getCompactionReadDiskAccessMode());
+                return rangesToScan;
             }
 
             @Override
@@ -1795,6 +1998,14 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             public ISSTableScanner getScanner(SSTableReader sstable)
             {
                 return sstable.getScanner(DatabaseDescriptor.getCompactionReadDiskAccessMode());
+            }
+
+            @Override
+            public Collection<Range<Token>> cursorScanRanges()
+            {
+                // Reads every partition so it can notify cfs.indexManager of the ones it drops.
+                // That notification has no cursor-path equivalent, so there is no range to offer.
+                return null;
             }
 
             @Override
@@ -1924,11 +2135,25 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
     }
 
     @VisibleForTesting
-    int antiCompactGroup(ColumnFamilyStore cfs,
-                         RangesAtEndpoint ranges,
-                         LifecycleTransaction txn,
-                         TimeUUID pendingRepair,
-                         BooleanSupplier isCancelled)
+    public int antiCompactGroup(ColumnFamilyStore cfs,
+                                RangesAtEndpoint ranges,
+                                LifecycleTransaction txn,
+                                TimeUUID pendingRepair,
+                                BooleanSupplier isCancelled)
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        return antiCompactGroup(cfs, ranges, txn, pendingRepair, isCancelled, nowInSec, cfs.getDefaultGcBefore(nowInSec));
+    }
+
+    /** As above, with the time and the gcBefore given, so tests can fix the purge decisions of both paths. */
+    @VisibleForTesting
+    public int antiCompactGroup(ColumnFamilyStore cfs,
+                                RangesAtEndpoint ranges,
+                                LifecycleTransaction txn,
+                                TimeUUID pendingRepair,
+                                BooleanSupplier isCancelled,
+                                long nowInSec,
+                                long gcBefore)
     {
         Preconditions.checkArgument(!ranges.isEmpty(), "need at least one full or transient range");
         long groupMaxDataAge = -1;
@@ -1950,7 +2175,6 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         Set<SSTableReader> sstableAsSet = txn.originals();
 
         File destination = cfs.getDirectories().getWriteableLocationAsFile(cfs.getExpectedCompactedFileSize(sstableAsSet, OperationType.ANTICOMPACTION));
-        long nowInSec = FBUtilities.nowInSeconds();
         RateLimiter limiter = getRateLimiter();
 
         /**
@@ -1994,8 +2218,11 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
              SSTableRewriter unrepairedWriter = SSTableRewriter.constructWithoutEarlyOpening(sharedTxn, false, groupMaxDataAge);
 
              AbstractCompactionStrategy.ScannerList scanners = strategy.getScanners(txn.originals());
-             CompactionController controller = new CompactionController(cfs, sstableAsSet, cfs.getDefaultGcBefore(nowInSec));
-             CompactionIterator ci = getAntiCompactionIterator(scanners.scanners, controller, nowInSec, nextTimeUUID(), active, isCancelled))
+             CompactionController controller = new CompactionController(cfs, sstableAsSet, gcBefore);
+             CursorCompactor compactor = maybeGetAntiCompactionCursor(cfs, scanners, controller, nowInSec, isCancelled);
+             CompactionIterator ci = compactor == null
+                                     ? getAntiCompactionIterator(scanners.scanners, controller, nowInSec, nextTimeUUID(), active, isCancelled)
+                                     : null)
         {
             int expectedBloomFilterSize = Math.max(cfs.metadata().params.minIndexInterval, (int)(SSTableReader.getApproximateKeyCount(sstableAsSet)));
 
@@ -2009,9 +2236,15 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             if (compressionRatio == MetadataCollector.NO_COMPRESSION_RATIO)
                 compressionRatio = 1.0;
 
+            if (compactor != null)
+            {
+                assert ci == null : "both the cursor and the legacy merge were built";
+                cursorAntiCompactGroup(compactor, fullWriter, transWriter, unrepairedWriter, fullChecker, transChecker, limiter, compressionRatio);
+            }
+
             long lastBytesScanned = 0;
 
-            while (ci.hasNext())
+            while (ci != null && ci.hasNext())
             {
                 try (UnfilteredRowIterator partition = ci.next())
                 {
@@ -2085,6 +2318,123 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             }
             throw e;
         }
+    }
+
+    /**
+     * The cursor counterpart of the legacy merge loop in {@link #antiCompactGroup}.  One merge
+     * writes to all three writers, and each partition goes to the writer the legacy loop picks.
+     */
+    private void cursorAntiCompactGroup(CursorCompactor compactor,
+                                        SSTableRewriter fullWriter,
+                                        SSTableRewriter transWriter,
+                                        SSTableRewriter unrepairedWriter,
+                                        Predicate<Token> fullChecker,
+                                        Predicate<Token> transChecker,
+                                        RateLimiter limiter,
+                                        double compressionRatio)
+    {
+        CursorCompactor.OutputWriterProvider[] outputs = { antiCompactionOutput(compactor, fullWriter),
+                                                           antiCompactionOutput(compactor, transWriter),
+                                                           antiCompactionOutput(compactor, unrepairedWriter) };
+        // Full before transient, as in the legacy loop.  Both checkers see every key, unlike the legacy
+        // loop: a checker keeps the last token it was given, and the cursor reuses that token object
+        // after the next call.  The answers are the same, because a checker's answer for a token does
+        // not depend on which smaller tokens it saw before.
+        SSTableRewriter[] writers = { fullWriter, transWriter, unrepairedWriter };
+        // The output of the partition being written, to name its file in a write error.
+        int[] currentOutput = { 0 };
+        CursorCompactor.OutputRouter router = key -> {
+            Token token = key.getToken();
+            boolean full = fullChecker.test(token);
+            boolean trans = transChecker.test(token);
+            return currentOutput[0] = full ? 0 : trans ? 1 : 2;
+        };
+
+        try
+        {
+            long lastBytesScanned = 0;
+            long partitionsWritten = 0;
+            while (compactor.writeNextPartition(outputs, router))
+            {
+                partitionsWritten++;
+                long bytesScanned = compactor.getTotalBytesScanned();
+                compactionRateLimiterAcquire(limiter, bytesScanned, lastBytesScanned, compressionRatio);
+                lastBytesScanned = bytesScanned;
+            }
+            // The last call, which returned false, counted the bytes read after the last partition.
+            if (compactor.getTotalBytesScanned() != lastBytesScanned)
+                compactionRateLimiterAcquire(limiter, compactor.getTotalBytesScanned(), lastBytesScanned, compressionRatio);
+            cursorAnticompactionPartitionsWritten.add(partitionsWritten);
+        }
+        catch (IOException e)
+        {
+            // The cursor reader turns its I/O errors into CorruptSSTableException, so this one comes
+            // from the writer.  Throw what the legacy writer throws, for disk_failure_policy, naming
+            // the output sstable, as any of its component writers may have failed.
+            throw new FSWriteError(e, writers[currentOutput[0]].currentWriter().descriptor.baseFile().toString());
+        }
+    }
+
+    /** An output over a rewriter that already has its sstable writer. */
+    private static CursorCompactor.OutputWriterProvider antiCompactionOutput(CursorCompactor compactor, SSTableRewriter writer)
+    {
+        String targetDirectory = writer.currentWriter().getFilename();
+        return new CursorCompactor.OutputWriterProvider()
+        {
+            private boolean started;
+
+            @Override
+            public SSTableWriter prepareForPartition(DecoratedKey key)
+            {
+                // The legacy loop sets this for every partition.
+                compactor.setTargetDirectory(targetDirectory);
+                if (started)
+                {
+                    // The legacy path gets this from SSTableRewriter.append.
+                    writer.maybeReopenEarly(key);
+                    return null;
+                }
+                started = true;
+                return writer.currentWriter();
+            }
+        };
+    }
+
+    /**
+     * The cursor merge for one anticompaction group, or null if cursor anticompaction is off or does
+     * not support this group.  A group that it does not support is counted and logged with the reason.
+     */
+    private CursorCompactor maybeGetAntiCompactionCursor(ColumnFamilyStore cfs,
+                                                         AbstractCompactionStrategy.ScannerList scanners,
+                                                         CompactionController controller,
+                                                         long nowInSec,
+                                                         BooleanSupplier isCancelled)
+    {
+        if (!DatabaseDescriptor.cursorRepairEnabled())
+            return null;
+        String reason = CursorCompactor.unsupportedReason(scanners, controller);
+        if (reason != null)
+        {
+            cursorAnticompactionFallbacks.increment();
+            logger.info("Cursor anticompaction is not supported for {}.{}, so the legacy path runs: {}",
+                        cfs.getKeyspaceName(), cfs.getTableName(), reason);
+            return null;
+        }
+        return getAntiCompactionCursor(scanners.scanners, controller, nowInSec, nextTimeUUID(), active, isCancelled);
+    }
+
+    private static CursorCompactor getAntiCompactionCursor(List<ISSTableScanner> scanners, CompactionController controller, long nowInSec, TimeUUID timeUUID, ActiveCompactionsTracker activeCompactions, BooleanSupplier isCancelled)
+    {
+        CursorCompactor compactor = new CursorCompactor(OperationType.ANTICOMPACTION, scanners, controller, nowInSec, timeUUID, activeCompactions)
+        {
+            @Override
+            public boolean isStopRequested()
+            {
+                return super.isStopRequested() || isCancelled.getAsBoolean();
+            }
+        };
+        cursorAnticompactionsRun.increment();
+        return compactor;
     }
 
     @VisibleForTesting
