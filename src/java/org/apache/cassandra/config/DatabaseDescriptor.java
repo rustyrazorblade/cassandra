@@ -720,6 +720,11 @@ public class DatabaseDescriptor
             throw new ConfigurationException("concurrent_reads must be at least 2, but was " + conf.concurrent_reads, false);
         }
 
+        if (conf.concurrent_bulk_reads != null && conf.concurrent_bulk_reads < 1)
+            throw new ConfigurationException("concurrent_bulk_reads must be at least 1, but was " + conf.concurrent_bulk_reads, false);
+        if (conf.start_flight_sql && (conf.flight_sql_port <= 0 || conf.flight_sql_port > 65535))
+            throw new ConfigurationException("flight_sql_port must be between 1 and 65535, but was " + conf.flight_sql_port, false);
+
         if (conf.concurrent_writes < 2 && TEST_FAIL_MV_LOCKS_COUNT.getString("").isEmpty())
         {
             throw new ConfigurationException("concurrent_writes must be at least 2, but was " + conf.concurrent_writes, false);
@@ -1282,6 +1287,24 @@ public class DatabaseDescriptor
             throw new ConfigurationException("aggregation_subpage_size_in_kb must be >= 0");
 
         setAggregationSubPageSize(getAggregationSubPageSize());
+
+        validateCqlGuardrails();
+    }
+
+    // Validate the arena scratch limits.  A zero or negative cap would reject every query, so fail at
+    // load with a clear message.  cql_arena_aggregation_max_bytes may be null (flat 1 GiB default);
+    // when set it must be positive.
+    private static void validateCqlGuardrails()
+    {
+        if (conf.cql_arena_aggregation_max_bytes != null && conf.cql_arena_aggregation_max_bytes <= 0)
+            throw new ConfigurationException("cql_arena_aggregation_max_bytes must be > 0, but was "
+                                             + conf.cql_arena_aggregation_max_bytes, false);
+        if (conf.cql_arena_aggregation_max_query_bytes <= 0)
+            throw new ConfigurationException("cql_arena_aggregation_max_query_bytes must be > 0, but was "
+                                             + conf.cql_arena_aggregation_max_query_bytes, false);
+        if (conf.cql_arena_aggregation_max_rows <= 0)
+            throw new ConfigurationException("cql_arena_aggregation_max_rows must be > 0, but was "
+                                             + conf.cql_arena_aggregation_max_rows, false);
     }
 
     @VisibleForTesting
@@ -1759,6 +1782,38 @@ public class DatabaseDescriptor
             logInfo("truncate_request_timeout", conf.truncate_request_timeout, LOWEST_ACCEPTED_TIMEOUT);
             conf.truncate_request_timeout = LOWEST_ACCEPTED_TIMEOUT;
         }
+
+        conf.aggregation_scratch_aging_threshold =
+            clampAggregationScratchAgingThreshold(conf.aggregation_scratch_aging_threshold, conf.read_request_timeout);
+    }
+
+    /**
+     * Keep the aging threshold in a usable range: floored at the lowest accepted timeout so 0 cannot
+     * disable opportunistic bypass, and capped strictly below read_request_timeout so a large query
+     * ages in before it has already timed out.
+     */
+    private static DurationSpec.LongMillisecondsBound clampAggregationScratchAgingThreshold(
+        DurationSpec.LongMillisecondsBound value, DurationSpec.LongMillisecondsBound readTimeout)
+    {
+        long ms = value.toMilliseconds();
+        long floorMs = LOWEST_ACCEPTED_TIMEOUT.toMilliseconds();
+        long readMs = readTimeout.toMilliseconds();
+        // Cap strictly below the read timeout; leave at least the floor of headroom.
+        long ceilMs = Math.max(floorMs, readMs - floorMs);
+
+        if (ms < floorMs)
+        {
+            logger.info("aggregation_scratch_aging_threshold {}ms is below the floor {}ms; using {}ms",
+                        ms, floorMs, floorMs);
+            ms = floorMs;
+        }
+        else if (ms >= readMs)
+        {
+            logger.warn("aggregation_scratch_aging_threshold {}ms is not below read_request_timeout {}ms; clamping to {}ms",
+                        ms, readMs, ceilMs);
+            ms = ceilMs;
+        }
+        return new DurationSpec.LongMillisecondsBound(ms);
     }
 
     private static void logInfo(String property, DurationSpec.LongMillisecondsBound actualValue, DurationSpec.LongMillisecondsBound lowestAcceptedValue)
@@ -2732,6 +2787,55 @@ public class DatabaseDescriptor
     public static void setReadRpcTimeout(long timeOutInMillis)
     {
         conf.read_request_timeout = new DurationSpec.LongMillisecondsBound(timeOutInMillis);
+    }
+
+    public static long getAggregationScratchAgingThreshold(TimeUnit unit)
+    {
+        return conf.aggregation_scratch_aging_threshold.to(unit);
+    }
+
+    public static void setAggregationScratchAgingThreshold(long thresholdInMillis)
+    {
+        conf.aggregation_scratch_aging_threshold =
+            clampAggregationScratchAgingThreshold(new DurationSpec.LongMillisecondsBound(thresholdInMillis),
+                                                  conf.read_request_timeout);
+    }
+
+    // Arena scratch limits.  When the matching system property is set, it wins over the cassandra.yaml
+    // value; otherwise the yaml value is used.  When conf is not loaded (some unit tests), the accessors
+    // fall back to the property default.
+
+    /**
+     * Committed-scratch ceiling for arena aggregation, in bytes.  Property overrides yaml; when neither is
+     * set, the supplied default (a flat 1 GiB RAM budget) is used verbatim.
+     */
+    public static long getCqlArenaAggregationMaxBytes(long groundedDefault)
+    {
+        if (CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES.isPresent())
+            return CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES.getLong();
+        if (conf == null || conf.cql_arena_aggregation_max_bytes == null)
+            return groundedDefault;
+        return conf.cql_arena_aggregation_max_bytes;
+    }
+
+    /** Per-query arena scratch cap, in bytes. */
+    public static long getCqlArenaAggregationMaxQueryBytes()
+    {
+        if (CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.isPresent())
+            return CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.getLong();
+        return conf == null
+               ? CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES.getLong()
+               : conf.cql_arena_aggregation_max_query_bytes;
+    }
+
+    /** Maximum rows materialized in the arena for one query. */
+    public static long getCqlArenaAggregationMaxRows()
+    {
+        if (CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS.isPresent())
+            return CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS.getLong();
+        return conf == null
+               ? CassandraRelevantProperties.CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS.getLong()
+               : conf.cql_arena_aggregation_max_rows;
     }
 
     public static long getRangeRpcTimeout(TimeUnit unit)
@@ -3805,6 +3909,74 @@ public class DatabaseDescriptor
      * This is the port used with RPC address for the native protocol to communicate with clients. Now that thrift RPC
      * is no longer in use there is no RPC port.
      */
+    public static boolean startFlightSql()
+    {
+        return conf.start_flight_sql;
+    }
+
+    @VisibleForTesting
+    public static void setStartFlightSql(boolean start)
+    {
+        conf.start_flight_sql = start;
+    }
+
+    public static int getFlightSqlPort()
+    {
+        return conf.flight_sql_port;
+    }
+
+    @VisibleForTesting
+    public static void setFlightSqlPort(int port)
+    {
+        conf.flight_sql_port = port;
+    }
+
+    /** Splits a node runs at once: concurrent_bulk_reads, or min(8, max(2, cores / 8)) when it is not set. */
+    public static int getConcurrentBulkReads()
+    {
+        if (conf.concurrent_bulk_reads != null)
+            return conf.concurrent_bulk_reads;
+        return Math.min(8, Math.max(2, FBUtilities.getAvailableProcessors() / 8));
+    }
+
+    public static long getBulkReadYieldBytes()
+    {
+        return conf.bulk_read_yield_bytes.toBytes();
+    }
+
+    @VisibleForTesting
+    public static void setBulkReadYieldBytes(long bytes)
+    {
+        conf.bulk_read_yield_bytes = new DataStorageSpec.LongBytesBound(bytes);
+    }
+
+    public static long getBulkReadYieldIntervalMillis()
+    {
+        return conf.bulk_read_yield_interval.toMilliseconds();
+    }
+
+    @VisibleForTesting
+    public static void setBulkReadYieldIntervalMillis(long millis)
+    {
+        conf.bulk_read_yield_interval = new DurationSpec.LongMillisecondsBound(millis);
+    }
+
+    public static long getBulkReadClientTimeoutMillis()
+    {
+        return conf.bulk_read_client_timeout.toMilliseconds();
+    }
+
+    public static long getBulkReadBatchSize()
+    {
+        return conf.bulk_read_batch_size.toBytes();
+    }
+
+    @VisibleForTesting
+    public static void setBulkReadBatchSize(long bytes)
+    {
+        conf.bulk_read_batch_size = new DataStorageSpec.LongBytesBound(bytes);
+    }
+
     public static int getNativeTransportPort()
     {
         return NATIVE_TRANSPORT_PORT.getInt(conf.native_transport_port);

@@ -58,11 +58,13 @@ import org.apache.cassandra.utils.FBUtilities;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.EventLoopGroup;
-import io.netty.channel.epoll.EpollEventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.epoll.EpollIoHandler;
 import io.netty.channel.group.ChannelGroup;
 import io.netty.channel.group.ChannelMatcher;
 import io.netty.channel.group.DefaultChannelGroup;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
+import io.netty.util.concurrent.DefaultThreadFactory;
 import io.netty.util.concurrent.GlobalEventExecutor;
 import io.netty.util.internal.logging.InternalLoggerFactory;
 import io.netty.util.internal.logging.Slf4JLoggerFactory;
@@ -95,6 +97,19 @@ public class Server implements CassandraDaemon.Server
     private final PipelineConfigurator pipelineConfigurator;
     private final EventLoopGroup workerGroup;
     private final Dispatcher dispatcher;
+    /**
+     * Creates the worker event loop group for the native transport.  The thread count, thread names, and thread
+     * priority are the same as netty's EpollEventLoopGroup and NioEventLoopGroup defaults.
+     */
+    public static EventLoopGroup newWorkerGroup(boolean useEpoll)
+    {
+        if (useEpoll)
+            return new MultiThreadIoEventLoopGroup(new DefaultThreadFactory("epollEventLoopGroup", Thread.MAX_PRIORITY),
+                                                   EpollIoHandler.newFactory());
+        return new MultiThreadIoEventLoopGroup(new DefaultThreadFactory("nioEventLoopGroup", Thread.MAX_PRIORITY),
+                                               NioIoHandler.newFactory());
+    }
+
     private Server (Builder builder)
     {
         this.socket = builder.getSocket();
@@ -105,10 +120,7 @@ public class Server implements CassandraDaemon.Server
         }
         else
         {
-            if (useEpoll)
-                workerGroup = new EpollEventLoopGroup();
-            else
-                workerGroup = new NioEventLoopGroup();
+            workerGroup = newWorkerGroup(useEpoll);
         }
 
         dispatcher = new Dispatcher(DatabaseDescriptor.useNativeTransportLegacyFlusher());

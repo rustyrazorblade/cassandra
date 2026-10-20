@@ -236,6 +236,90 @@ public class AstShapeTest
         assertEquals(2, limitMarker.ordinal);
     }
 
+    @Test
+    public void tokenRelationsWithQuotedNames()
+    {
+        SelectAst select = (SelectAst) parseSelect("SELECT \"Status\" FROM \"Shop\".\"Sales\" WHERE token(\"Id\", b) > ? AND token(\"Id\", b) <= ?");
+        assertEquals(2, select.where.predicates.size());
+        Expression.Comparison lower = (Expression.Comparison) select.where.predicates.get(0);
+        assertEquals(Expression.Comparison.Operator.GT, lower.operator);
+        Expression.TokenExpr token = (Expression.TokenExpr) lower.left;
+        assertEquals(2, token.partitionKeys.size());
+        assertEquals("Id", getColumnRefName(token.partitionKeys.get(0)));
+        assertEquals("b", getColumnRefName(token.partitionKeys.get(1)));
+        assertEquals(0, ((Expression.BindMarker) lower.right).ordinal);
+        Expression.Comparison upper = (Expression.Comparison) select.where.predicates.get(1);
+        assertEquals(Expression.Comparison.Operator.LTE, upper.operator);
+        assertEquals(1, ((Expression.BindMarker) upper.right).ordinal);
+    }
+
+    @Test
+    public void mapElementContainsAndCustomIndexExpressions()
+    {
+        SelectAst select = (SelectAst) parseSelect("SELECT * FROM tbl WHERE m[?] = ? AND s CONTAINS ? AND m CONTAINS KEY 'k' AND expr(idx, 'q')");
+        assertEquals(4, select.where.predicates.size());
+        Expression.Comparison element = (Expression.Comparison) select.where.predicates.get(0);
+        Expression.ElementAccess access = (Expression.ElementAccess) element.left;
+        assertEquals("m", getColumnRefName(access.base));
+        assertEquals(0, ((Expression.BindMarker) access.index).ordinal);
+        assertEquals(1, ((Expression.BindMarker) element.right).ordinal);
+        Expression.ContainsExpr contains = (Expression.ContainsExpr) select.where.predicates.get(1);
+        assertFalse(contains.isKey);
+        assertEquals("s", getColumnRefName(contains.collection));
+        Expression.ContainsExpr containsKey = (Expression.ContainsExpr) select.where.predicates.get(2);
+        assertTrue(containsKey.isKey);
+        Expression.CustomIndexExpr custom = (Expression.CustomIndexExpr) select.where.predicates.get(3);
+        assertEquals("idx", custom.indexName);
+    }
+
+    @Test
+    public void groupByColumns()
+    {
+        SelectAst select = (SelectAst) parseSelect("SELECT a, count(*) AS n FROM tbl GROUP BY a, \"B\"");
+        assertNotNull(select.groupBy);
+        assertEquals(2, select.groupBy.groupingKeys.size());
+        assertEquals("a", getColumnRefName(select.groupBy.groupingKeys.get(0)));
+    }
+
+    @Test
+    public void relationsWithoutANodeAreUnsupported()
+    {
+        for (String where : new String[]{ "a NOT IN (1, 2)", "a IN ?", "s NOT CONTAINS 1", "a BETWEEN 1 AND 2", "a LIKE 'x'",
+                                          "(a, b) > (1, 2)", "token(a) BETWEEN 1 AND 2" })
+        {
+            try
+            {
+                CqlParser.QueryContext ctx = CQLFragmentParser.parseAnyUnhandled(p -> p.query(), "SELECT * FROM tbl WHERE " + where);
+                AstBuilder.build(ctx);
+                throw new AssertionError("expected UnsupportedAstException for " + where);
+            }
+            catch (org.apache.cassandra.cql3.tree.UnsupportedAstException e)
+            {
+                // expected
+            }
+        }
+    }
+
+    @Test
+    public void selectorFunctionCalls()
+    {
+        SelectAst select = (SelectAst) parseSelect("SELECT token(\"Id\", b), count(*) AS n, sum(\"Amount\") AS s, WRITETIME(v), TTL(v), "
+                                                   + "system.max(v) AS m, \"Amount\" FROM ks.tbl");
+        Expression.FunctionCall token = (Expression.FunctionCall) select.selectItems.get(0).expression;
+        assertEquals("token", token.functionName.getName());
+        assertEquals("Id", getColumnRefName(token.arguments.get(0)));
+        assertEquals("b", getColumnRefName(token.arguments.get(1)));
+        Expression.FunctionCall count = (Expression.FunctionCall) select.selectItems.get(1).expression;
+        assertTrue(count.isCountStar);
+        assertEquals("n", select.selectItems.get(1).alias.toString());
+        Expression.FunctionCall sum = (Expression.FunctionCall) select.selectItems.get(2).expression;
+        assertEquals("Amount", getColumnRefName(sum.arguments.get(0)));
+        assertEquals("writetime", ((Expression.FunctionCall) select.selectItems.get(3).expression).functionName.getName());
+        assertEquals("ttl", ((Expression.FunctionCall) select.selectItems.get(4).expression).functionName.getName());
+        assertEquals("system", ((Expression.FunctionCall) select.selectItems.get(5).expression).functionName.getKeyspace());
+        assertEquals("Amount", getColumnRefName(select.selectItems.get(6).expression));
+    }
+
     private Statement parseSelect(String cql)
     {
         try

@@ -563,7 +563,7 @@ public class InboundConnectionInitiator
                 return;
             }
 
-            if (SslHandler.isEncrypted(in))
+            if (SslHandler.isEncrypted(in, false))
             {
                 // Connection uses SSL/TLS, replace the detection handler with a SslHandler and so use encryption.
                 SslHandler sslHandler = getSslHandler("replacing optional", ctx.channel(), encryptionOptions);
@@ -589,7 +589,7 @@ public class InboundConnectionInitiator
                 return;
             }
 
-            if (SslHandler.isEncrypted(in))
+            if (SslHandler.isEncrypted(in, false))
             {
                 logger.info("Rejected incoming TLS connection before negotiating from {} to {}. TLS is explicitly disabled by configuration.",
                             ctx.channel().remoteAddress(), ctx.channel().localAddress());

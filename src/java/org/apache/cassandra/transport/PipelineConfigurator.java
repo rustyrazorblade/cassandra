@@ -217,7 +217,7 @@ public class PipelineConfigurator
                                 // once more bytes a ready.
                                 return;
                             }
-                            if (SslHandler.isEncrypted(byteBuf))
+                            if (SslHandler.isEncrypted(byteBuf, false))
                             {
                                 // Connection uses SSL/TLS, replace the detection handler with a SslHandler and so use
                                 // encryption.

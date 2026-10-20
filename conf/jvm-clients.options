@@ -23,6 +23,7 @@
 # specific options.                                                       #
 ###########################################################################
 
-# intentionally left empty
+# Netty 4.2 changed the default allocator from pooled to adaptive.  Keep the pooled allocator.
+-Dio.netty.allocator.type=pooled
 
 # The newline in the end of file is intentional

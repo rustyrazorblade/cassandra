@@ -154,6 +154,25 @@ public class Config
     @Replaces(oldName = "read_request_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
     public volatile DurationSpec.LongMillisecondsBound read_request_timeout = new DurationSpec.LongMillisecondsBound("5000ms");
 
+    // Anti-starvation aging threshold for the arena aggregation scratch pool.  A large query that
+    // cannot get a contiguous run may be bypassed by smaller queries only until it has waited this
+    // long; past this point the pool reserves freed capacity for it and admits no new query until it
+    // runs.  Measured from the large query's first admission failure.  Must stay below
+    // read_request_timeout (a query cannot age in after it has already timed out).
+    public volatile DurationSpec.LongMillisecondsBound aggregation_scratch_aging_threshold = new DurationSpec.LongMillisecondsBound("500ms");
+
+    // Arena scratch limits.  Each one keeps its matching cassandra.* system property, which overrides
+    // the value here when it is set (see the accessors in DatabaseDescriptor).  Validation on load
+    // rejects an out-of-range value.
+
+    // Global committed-scratch ceiling for the arena pool, in bytes.  Null (unset) means a flat 1 GiB
+    // default; an explicit value here is used verbatim.  A non-null value must be > 0.
+    public volatile Long cql_arena_aggregation_max_bytes = null;
+    // Per-query arena scratch cap, in bytes.  Must be > 0.
+    public volatile long cql_arena_aggregation_max_query_bytes = 67108864L;
+    // Maximum rows materialized in the arena for one query.  Must be > 0.
+    public volatile long cql_arena_aggregation_max_rows = 1000000L;
+
     @Replaces(oldName = "range_request_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
     public volatile DurationSpec.LongMillisecondsBound range_request_timeout = new DurationSpec.LongMillisecondsBound("10000ms");
 
@@ -369,6 +388,19 @@ public class Config
 
     public boolean start_native_transport = true;
     public int native_transport_port = 9042;
+    /** Whether to start the Arrow Flight SQL server for bulk reads, on rpc_address. */
+    public boolean start_flight_sql = false;
+    public int flight_sql_port = 9044;
+    /** Splits a node runs at once; null means min(8, max(2, cores / 8)). */
+    public Integer concurrent_bulk_reads = null;
+    /** A split ends its read after this much data, at the next partition end, then reads on, so the memtables it holds can be freed. */
+    public volatile DataStorageSpec.LongBytesBound bulk_read_yield_bytes = new DataStorageSpec.LongBytesBound("64MiB");
+    /** A split ends its read after this long, at the next partition end, then reads on. */
+    public volatile DurationSpec.LongMillisecondsBound bulk_read_yield_interval = new DurationSpec.LongMillisecondsBound("1s");
+    /** A split fails with client_too_slow when the client does not take the next batch in this time. */
+    public volatile DurationSpec.LongMillisecondsBound bulk_read_client_timeout = new DurationSpec.LongMillisecondsBound("30s");
+    /** A bulk read batch is sent when its values reach this size; keep it well under the clients' gRPC message limit. */
+    public volatile DataStorageSpec.LongBytesBound bulk_read_batch_size = new DataStorageSpec.LongBytesBound("4MiB");
     public int native_transport_max_threads = 128;
     @Replaces(oldName = "native_transport_max_frame_size_in_mb", converter = Converters.MEBIBYTES_DATA_STORAGE_INT, deprecated = true)
     public DataStorageSpec.IntMebibytesBound native_transport_max_frame_size = new DataStorageSpec.IntMebibytesBound("16MiB");

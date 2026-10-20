@@ -1105,6 +1105,15 @@ start_native_transport: true
 # port for the CQL native transport to listen for clients on
 # For security reasons, you should not expose this port to the internet.  Firewall it if needed.
 native_transport_port: 9042
+
+# Whether to start the Arrow Flight SQL server for bulk reads by analytics engines.
+# It is bound on rpc_address, uses client_encryption_options for TLS, and logs in
+# callers with the configured authenticator.  Nothing is allocated when it is off.
+# start_flight_sql: false
+# flight_sql_port: 9044
+# How many bulk read splits this node runs at once.  The default is
+# min(8, max(2, cores / 8)); raise it on nodes that mostly serve analytics.
+# concurrent_bulk_reads:
 # The maximum threads for handling requests (note that idle threads are stopped
 # after 30 seconds so there is not corresponding minimum setting).
 # native_transport_max_threads: 128

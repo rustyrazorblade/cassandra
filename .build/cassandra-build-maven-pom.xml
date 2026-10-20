@@ -67,6 +67,16 @@
       <artifactId>jimfs</artifactId>
     </dependency>
     <dependency>
+      <!-- declared here so the test classpath uses arrow-vector's commons-codec -->
+      <groupId>commons-codec</groupId>
+      <artifactId>commons-codec</artifactId>
+    </dependency>
+    <dependency>
+      <!-- declared here so checkstyle's own guava does not reach the test classpath -->
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+    </dependency>
+    <dependency>
       <groupId>com.puppycrawl.tools</groupId>
       <artifactId>checkstyle</artifactId>
     </dependency>

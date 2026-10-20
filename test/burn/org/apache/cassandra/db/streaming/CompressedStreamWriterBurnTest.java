@@ -71,7 +71,8 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.EventLoopGroup;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 
@@ -285,7 +286,7 @@ public class CompressedStreamWriterBurnTest
     /** A real TCP server on loopback that counts arriving bytes, checksums them on request, then discards them. */
     private static class Receiver implements AutoCloseable
     {
-        private final EventLoopGroup group = new NioEventLoopGroup(2);
+        private final EventLoopGroup group = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory());
         private final Channel server;
         private volatile CompletableFuture<Result> pending;
         private volatile long expected;

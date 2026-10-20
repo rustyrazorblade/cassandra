@@ -25,6 +25,7 @@ import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableMap;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
@@ -62,6 +63,7 @@ public final class ClusterMetadataDirectoryTable extends AbstractVirtualTable
     private static final String NATIVE_PORT = "native_port";
     private static final String TOKENS = "tokens";
     private static final String MULTI_STEP_OPERATION = "multi_step_operation";
+    private static final String FLIGHT_SQL_PORT = "flight_sql_port";
 
 
     ClusterMetadataDirectoryTable(String keyspace)
@@ -85,6 +87,7 @@ public final class ClusterMetadataDirectoryTable extends AbstractVirtualTable
                            .addRegularColumn(NATIVE_PORT, Int32Type.instance)
                            .addRegularColumn(TOKENS, ListType.getInstance(UTF8Type.instance, false))
                            .addRegularColumn(MULTI_STEP_OPERATION, MapType.getInstance(UTF8Type.instance, UTF8Type.instance, false))
+                           .addRegularColumn(FLIGHT_SQL_PORT, Int32Type.instance)
                            .build());
     }
 
@@ -98,6 +101,8 @@ public final class ClusterMetadataDirectoryTable extends AbstractVirtualTable
             result = result.row(entry.getKey().intValue());
             for (Map.Entry<String, Object> row : entry.getValue().entrySet())
                 result = result.column(row.getKey(), row.getValue());
+            // Nodes do not publish their Flight SQL port, so this is this node's own setting, taken to be the same on every node.
+            result = result.column(FLIGHT_SQL_PORT, DatabaseDescriptor.startFlightSql() ? DatabaseDescriptor.getFlightSqlPort() : null);
         }
         return result;
     }

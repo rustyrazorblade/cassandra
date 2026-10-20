@@ -23,6 +23,7 @@ import java.net.InetSocketAddress;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.spi.SelectorProvider;
 import java.util.List;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeoutException;
@@ -53,12 +54,17 @@ import io.netty.channel.ChannelFactory;
 import io.netty.channel.DefaultSelectStrategyFactory;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.IoEventLoop;
+import io.netty.channel.IoEventLoopGroup;
+import io.netty.channel.IoHandlerFactory;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.ServerChannel;
+import io.netty.channel.SingleThreadIoEventLoop;
 import io.netty.channel.epoll.EpollChannelOption;
-import io.netty.channel.epoll.EpollEventLoopGroup;
+import io.netty.channel.epoll.EpollIoHandler;
 import io.netty.channel.epoll.EpollServerSocketChannel;
 import io.netty.channel.epoll.EpollSocketChannel;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.channel.unix.Errors;
@@ -90,7 +96,7 @@ public final class SocketFactory
     private static final int EVENT_THREADS = INTERNODE_EVENT_THREADS.getInt(FBUtilities.getAvailableProcessors());
 
     /**
-     * The default task queue used by {@code NioEventLoop} and {@code EpollEventLoop} is {@code MpscUnboundedArrayQueue},
+     * The default task queue used by netty event loops is {@code MpscUnboundedArrayQueue},
      * provided by JCTools. While efficient, it has an undesirable quality for a queue backing an event loop: it is
      * not non-blocking, and can cause the event loop to busy-spin while waiting for a partially completed task
      * offer, if the producer thread has been suspended mid-offer.
@@ -104,15 +110,9 @@ public final class SocketFactory
         NIO
         {
             @Override
-            NioEventLoopGroup makeEventLoopGroup(int threadCount, ThreadFactory threadFactory)
+            IoHandlerFactory ioHandlerFactory()
             {
-                return new NioEventLoopGroup(threadCount,
-                                             new ThreadPerTaskExecutor(threadFactory),
-                                             DefaultEventExecutorChooserFactory.INSTANCE,
-                                             SelectorProvider.provider(),
-                                             DefaultSelectStrategyFactory.INSTANCE,
-                                             RejectedExecutionHandlers.reject(),
-                                             capacity -> new ManyToOneConcurrentLinkedQueue<>());
+                return NioIoHandler.newFactory(SelectorProvider.provider(), DefaultSelectStrategyFactory.INSTANCE);
             }
 
             @Override
@@ -130,14 +130,9 @@ public final class SocketFactory
         EPOLL
         {
             @Override
-            EpollEventLoopGroup makeEventLoopGroup(int threadCount, ThreadFactory threadFactory)
+            IoHandlerFactory ioHandlerFactory()
             {
-                return new EpollEventLoopGroup(threadCount,
-                                               new ThreadPerTaskExecutor(threadFactory),
-                                               DefaultEventExecutorChooserFactory.INSTANCE,
-                                               DefaultSelectStrategyFactory.INSTANCE,
-                                               RejectedExecutionHandlers.reject(),
-                                               capacity -> new ManyToOneConcurrentLinkedQueue<>());
+                return EpollIoHandler.newFactory(0, DefaultSelectStrategyFactory.INSTANCE);
             }
 
             @Override
@@ -159,13 +154,47 @@ public final class SocketFactory
             return makeEventLoopGroup(threadCount, new DefaultThreadFactory(threadNamePrefix, true));
         }
 
-        abstract EventLoopGroup makeEventLoopGroup(int threadCount, ThreadFactory threadFactory);
+        EventLoopGroup makeEventLoopGroup(int threadCount, ThreadFactory threadFactory)
+        {
+            return new ManyToOneQueueEventLoopGroup(threadCount, threadFactory, ioHandlerFactory());
+        }
+
+        abstract IoHandlerFactory ioHandlerFactory();
         abstract ChannelFactory<? extends Channel> clientChannelFactory();
         abstract ChannelFactory<? extends ServerChannel> serverChannelFactory();
 
         static Provider optimalProvider()
         {
             return NativeTransportService.useEpoll() ? EPOLL : NIO;
+        }
+    }
+
+    /**
+     * An event loop group whose event loops keep their pending tasks in a {@link ManyToOneConcurrentLinkedQueue}.
+     * The tail task queue is netty's default.  Tasks are rejected when the loop is shut down.
+     */
+    private static final class ManyToOneQueueEventLoopGroup extends MultiThreadIoEventLoopGroup
+    {
+        ManyToOneQueueEventLoopGroup(int threadCount, ThreadFactory threadFactory, IoHandlerFactory ioHandlerFactory)
+        {
+            super(threadCount, new ThreadPerTaskExecutor(threadFactory), DefaultEventExecutorChooserFactory.INSTANCE, ioHandlerFactory);
+        }
+
+        @Override
+        protected IoEventLoop newChild(Executor executor, IoHandlerFactory ioHandlerFactory, Object... args)
+        {
+            return new ManyToOneQueueEventLoop(this, executor, ioHandlerFactory);
+        }
+    }
+
+    private static final class ManyToOneQueueEventLoop extends SingleThreadIoEventLoop
+    {
+        ManyToOneQueueEventLoop(IoEventLoopGroup parent, Executor executor, IoHandlerFactory ioHandlerFactory)
+        {
+            super(parent, executor, ioHandlerFactory,
+                  new ManyToOneConcurrentLinkedQueue<>(),
+                  newTaskQueue0(DEFAULT_MAX_PENDING_TASKS),
+                  RejectedExecutionHandlers.reject());
         }
     }
 

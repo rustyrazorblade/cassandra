@@ -36,8 +36,6 @@ import org.apache.cassandra.utils.NativeLibrary;
 
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.epoll.Epoll;
-import io.netty.channel.epoll.EpollEventLoopGroup;
-import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.util.Version;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.NATIVE_EPOLL_ENABLED;
@@ -66,12 +64,12 @@ public class NativeTransportService
 
         if (useEpoll())
         {
-            workerGroup = new EpollEventLoopGroup();
+            workerGroup = Server.newWorkerGroup(true);
             logger.info("Netty using native Epoll event loop");
         }
         else
         {
-            workerGroup = new NioEventLoopGroup();
+            workerGroup = Server.newWorkerGroup(false);
             logger.info("Netty using Java NIO event loop");
         }
 
@@ -151,8 +149,8 @@ public class NativeTransportService
         return server != null && server.isRunning();
     }
 
-    @VisibleForTesting
-    EventLoopGroup getWorkerGroup()
+    /** The netty event loops of the native transport, or null before it starts; the Flight SQL server shares them. */
+    public EventLoopGroup getWorkerGroup()
     {
         return workerGroup;
     }
