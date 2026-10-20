@@ -115,6 +115,57 @@ public enum CassandraRelevantProperties
     /** The classpath storage configuration file. */
     CASSANDRA_CONFIG("cassandra.config", "cassandra.yaml"),
     /**
+     * Idle-window trim interval, in seconds, for the arena aggregation pool.  A free window untouched
+     * for longer than this is DECOMMITTED (madvise, not unmap): its committed pages return to the OS
+     * while the reservation stays, so a later acquire refaults the pages.  Steady-state traffic keeps
+     * windows warm and never trims.  Default 60 s.  Zero disables trimming.
+     */
+    CASSANDRA_CQL_ARENA_AGGREGATION_IDLE_TRIM_SECONDS("cassandra.cql.arena_aggregation.idle_trim_seconds", "60"),
+    /**
+     * The committed-scratch ceiling for arena aggregation, in bytes - the node RAM budget.  Admission
+     * gates on COMMITTED bytes against this ceiling, not on a count of windows: many small queries run
+     * concurrently until their committed pages approach it.  When unset, the pool uses a flat 1 GiB default
+     * (see ArenaScratchPool.DEFAULT_MAX_BYTES): a container-sound RAM budget that an operator raises on a
+     * large node.  An explicit value here overrides that verbatim.
+     */
+    CASSANDRA_CQL_ARENA_AGGREGATION_MAX_BYTES("cassandra.cql.arena_aggregation.max_bytes", "1073741824"),
+    /**
+     * The address-space cap on concurrent windows for the arena aggregation pool.  Each window is a
+     * lazily-committed reservation of {@code window_bytes}; the pool reserves {@code max_concurrent_windows}
+     * of them at startup with MAP_NORESERVE, so the reservation costs virtual address space, not RAM.
+     * This is a backstop, NOT the concurrency divisor: RAM is bounded by {@code max_bytes} (committed
+     * ceiling).  Set well above {@code max_bytes / window_bytes} so small queries stay RAM-bound, not
+     * slot-bound; it should rarely bind.  Read ONCE at pool construction.  Default 256.
+     */
+    CASSANDRA_CQL_ARENA_AGGREGATION_MAX_CONCURRENT_WINDOWS("cassandra.cql.arena_aggregation.max_concurrent_windows", "256"),
+    /** Maximum bytes per query for arena aggregation (default 64MB) */
+    CASSANDRA_CQL_ARENA_AGGREGATION_MAX_QUERY_BYTES("cassandra.cql.arena_aggregation.max_query_bytes", "67108864"),
+    /** Maximum rows for arena aggregation (default 1000000) */
+    CASSANDRA_CQL_ARENA_AGGREGATION_MAX_ROWS("cassandra.cql.arena_aggregation.max_rows", "1000000"),
+    /**
+     * Inlined normalized-key prefix width, in bytes, for the arena sort index.  The comparator packs
+     * the first bytes of each row's ByteComparable sort key into a single unsigned long and compares
+     * that before it falls back to the full key.  Default 8 (Graefe's proven sweet spot); clamped to
+     * the 1..8 range a long can hold.
+     */
+    CASSANDRA_CQL_ARENA_AGGREGATION_SORT_PREFIX_BYTES("cassandra.cql.arena_aggregation.sort_prefix_bytes", "8"),
+    /**
+     * Physical window size, in bytes, for the arena aggregation pool.  Every acquire draws exactly one
+     * window of this size from a recycled free list, committed lazily on first touch.  It bounds the
+     * largest single resident operation and the per-window address reservation; it is NOT the concurrency
+     * divisor (admission gates on committed bytes against {@code max_bytes}).  Clamped to {@code max_bytes}
+     * so one window always fits the ceiling.  Read ONCE at pool construction.  Default 64 MiB (matches the
+     * per-query cap default).
+     */
+    CASSANDRA_CQL_ARENA_AGGREGATION_WINDOW_BYTES("cassandra.cql.arena_aggregation.window_bytes", "67108864"),
+    /**
+     * Debug-only: on window release, after zeroing the two touched extents, scan the WHOLE window and
+     * fail if any byte is non-zero.  This proves the zeroed extents are a superset of every write, so a
+     * write that bypasses the tracked API (a raw {@code window} write) cannot leak into the next tenant.
+     * OFF by default; it does a full-window scan per release, so enable it only under tests.
+     */
+    CASSANDRA_CQL_ARENA_DEBUG_VERIFY_ZEROING("cassandra.cql.arena_debug.verify_zeroing", "false"),
+    /**
      * The cassandra-foreground option will tell CassandraDaemon whether
      * to close stdout/stderr, but it's up to us not to background.
      * yes/null
@@ -666,6 +717,14 @@ public enum CassandraRelevantProperties
     TEST_ANTICOMPACTION_BURN_RANGES("cassandra.test.anticompaction_burn_ranges", "256"),
     TEST_ANTICOMPACTION_BURN_ROWS("cassandra.test.anticompaction_burn_rows", "100000"),
     TEST_ANTICOMPACTION_BURN_SSTABLES("cassandra.test.anticompaction_burn_sstables", "4"),
+    /** Row count for the arena resident-sort burn test.  Raise it to sort a larger partition. */
+    TEST_ARENA_BURN_ROWS("cassandra.test.arena_burn_rows", "100000"),
+    /** Row count per schema for the arena sort property test. */
+    TEST_ARENA_PROPERTY_ROWS("cassandra.test.arena_property_rows", "300"),
+    /** Number of random schemas the arena sort property test generates. */
+    TEST_ARENA_PROPERTY_SCHEMAS("cassandra.test.arena_property_schemas", "60"),
+    /** Entropy seed for the arena sort property test, so a failure reproduces. */
+    TEST_ARENA_PROPERTY_SEED("cassandra.test.arena_property_seed", "44542312670"),
     TEST_BBFAILHELPER_ENABLED("test.bbfailhelper.enabled"),
     TEST_BLOB_SHARED_SEED("cassandra.test.blob.shared.seed", "42"),
     TEST_BYTEMAN_TRANSFORMATIONS_DEBUG("cassandra.test.byteman.transformations.debug"),
@@ -750,6 +809,8 @@ public enum CassandraRelevantProperties
     TEST_ENCRYPTION("cassandra.test.encryption", "false"),
     TEST_FAIL_MV_LOCKS_COUNT("cassandra.test.fail_mv_locks_count", "0"),
     TEST_FAIL_WRITES_KS("cassandra.test.fail_writes_ks", ""),
+    /** Number of tables in the Flight SQL bulk read catalog and split planning burn tests. */
+    TEST_FLIGHT_BURN_TABLES("cassandra.test.flight_burn_tables", "100000"),
     /** Flush changes of {@link org.apache.cassandra.schema.SchemaKeyspace} after each schema modification. In production,
      * we always do that. However, tests which do not restart nodes may disable this functionality in order to run
      * faster. Note that this is disabled for unit tests but if an individual test requires schema to be flushed, it

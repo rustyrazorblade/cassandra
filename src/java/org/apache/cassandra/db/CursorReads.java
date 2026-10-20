@@ -26,6 +26,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Supplier;
 
@@ -94,6 +95,7 @@ import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import io.netty.util.concurrent.FastThreadLocal;
@@ -5050,13 +5052,15 @@ public final class CursorReads
         private final int failureThreshold;
         private final int warningThreshold;
         private final boolean respectTombstoneThresholds;
+        /** False for a bulk read: it never fails on tombstone_failure_threshold, and warns at most once a minute. */
+        private final boolean failOnTombstones;
         private final boolean enforceStrictLiveness;
 
-        private int liveRows;
-        private int tombstones;
+        private long liveRows;
+        private long tombstones;
         // the counts when the current partition started, for its top partition samples
-        private int liveRowsBeforePartition;
-        private int tombstonesBeforePartition;
+        private long liveRowsBeforePartition;
+        private long tombstonesBeforePartition;
 
         // per-row scratch, reset by startRow / wholeRow
         private long rowMinDeletionTime;
@@ -5070,6 +5074,13 @@ public final class CursorReads
 
         TombstoneScanGuard(ReadCommand command, TableMetrics metric, long startTimeNanos, long nowInSec, DecoratedKey key)
         {
+            this(command, metric, startTimeNanos, nowInSec, key, true);
+        }
+
+        TombstoneScanGuard(ReadCommand command, TableMetrics metric, long startTimeNanos, long nowInSec, DecoratedKey key,
+                           boolean failOnTombstones)
+        {
+            this.failOnTombstones = failOnTombstones;
             this.command = command;
             this.metric = metric;
             this.startTimeNanos = startTimeNanos;
@@ -5101,8 +5112,8 @@ public final class CursorReads
         {
             if (key == null)
                 return;
-            int partitionLiveRows = liveRows - liveRowsBeforePartition;
-            int partitionTombstones = tombstones - tombstonesBeforePartition;
+            int partitionLiveRows = saturatedInt(liveRows - liveRowsBeforePartition);
+            int partitionTombstones = saturatedInt(tombstones - tombstonesBeforePartition);
             if (partitionLiveRows > 0)
                 metric.topReadPartitionRowCount.addSample(key.getKey(), partitionLiveRows);
             if (partitionTombstones > 0)
@@ -5227,6 +5238,17 @@ public final class CursorReads
             countTombstone(clustering);
         }
 
+        private static int saturatedInt(long value)
+        {
+            return (int) Math.min(Integer.MAX_VALUE, value);
+        }
+
+        /** The tombstones counted so far. */
+        long tombstones()
+        {
+            return tombstones;
+        }
+
         private static long minDeletionTime(LivenessInfo info)
         {
             return info.isExpiring() ? info.localExpirationTime() : Cell.MAX_DELETION_TIME;
@@ -5241,7 +5263,7 @@ public final class CursorReads
         public void countTombstone(ClusteringPrefix<?> clustering)
         {
             ++tombstones;
-            if (tombstones > failureThreshold && respectTombstoneThresholds)
+            if (failOnTombstones && tombstones > failureThreshold && respectTombstoneThresholds)
             {
                 String query = command.toCQLString();
                 Tracing.trace("Scanned over {} tombstones for query {}; query aborted (see tombstone_failure_threshold)", failureThreshold, query);
@@ -5249,9 +5271,9 @@ public final class CursorReads
                 if (command.isTrackingWarnings())
                 {
                     MessageParams.remove(ParamType.TOMBSTONE_WARNING);
-                    MessageParams.add(ParamType.TOMBSTONE_FAIL, tombstones);
+                    MessageParams.add(ParamType.TOMBSTONE_FAIL, saturatedInt(tombstones));
                 }
-                throw new TombstoneOverwhelmingException(tombstones, query, command.metadata(), key,
+                throw new TombstoneOverwhelmingException(saturatedInt(tombstones), query, command.metadata(), key,
                                                          clustering != null ? clustering : rowClusteringSource.get());
             }
         }
@@ -5268,13 +5290,20 @@ public final class CursorReads
             samplePartition();
 
             boolean warnTombstones = tombstones > warningThreshold && respectTombstoneThresholds;
-            if (warnTombstones)
+            if (warnTombstones && !failOnTombstones)
+            {
+                NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES,
+                                 "Bulk read of {}.{} read {} live rows and {} tombstone cells in one segment (see tombstone_warn_threshold)",
+                                 command.metadata().keyspace, command.metadata().name, liveRows, tombstones);
+                metric.tombstoneWarnings.inc();
+            }
+            else if (warnTombstones)
             {
                 String msg = String.format(
                     "Read %d live rows and %d tombstone cells for query %1.512s; token %s (see tombstone_warn_threshold)",
                     liveRows, tombstones, command.toCQLString(), key.getToken());
                 if (command.isTrackingWarnings())
-                    MessageParams.add(ParamType.TOMBSTONE_WARNING, tombstones);
+                    MessageParams.add(ParamType.TOMBSTONE_WARNING, saturatedInt(tombstones));
                 else
                     ClientWarn.instance.warn(msg);
                 if (tombstones < failureThreshold)

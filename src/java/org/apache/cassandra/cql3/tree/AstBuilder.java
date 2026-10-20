@@ -118,6 +118,8 @@ public final class AstBuilder
             where = buildWhere(ctx.whereClause());
 
         SelectAst.GroupByAst groupBy = null;
+        if (!ctx.groupByClause().isEmpty())
+            groupBy = buildGroupBy(ctx.groupByClause());
         SelectAst.OrderByAst orderBy = null;
         if (!ctx.orderByClause().isEmpty())
             orderBy = buildOrderBy(ctx.orderByClause());
@@ -178,6 +180,9 @@ public final class AstBuilder
             Expression arith = tryBuildArithmetic(addCtx);
             if (arith != null)
                 return arith;
+            Expression call = tryBuildSelectionFunction(sctx.unaliasedSelector());
+            if (call != null)
+                return call;
         }
 
         // Fallback: ColumnRef
@@ -185,7 +190,7 @@ public final class AstBuilder
         if (raw instanceof Selectable.RawIdentifier)
         {
             Selectable.RawIdentifier ident = (Selectable.RawIdentifier) raw;
-            name = new QualifiedName(null, ident.getText());
+            name = new QualifiedName(null, ident.toFieldIdentifier().toString());
         }
         else
         {
@@ -193,6 +198,74 @@ public final class AstBuilder
         }
 
         return new Expression.ColumnRef(span(sctx), name, raw);
+    }
+
+    /** The selector with no operator, field or element selection, or null. */
+    private static CqlParser.SimpleUnaliasedSelectorContext simpleSelector(CqlParser.UnaliasedSelectorContext ctx)
+    {
+        CqlParser.SelectionAdditionContext addition = ctx.selectionAddition();
+        if (addition == null || addition.selectionMultiplication().size() != 1)
+            return null;
+        CqlParser.SelectionMultiplicationContext multiplication = addition.selectionMultiplication(0);
+        if (multiplication.selectionGroup().size() != 1)
+            return null;
+        CqlParser.SelectionGroupContext group = multiplication.selectionGroup(0);
+        CqlParser.SelectionGroupWithoutFieldContext withoutField;
+        if (group.selectionGroupWithField() != null)
+        {
+            if (group.selectionGroupWithField().selectorModifier().getChildCount() != 0)
+                return null;
+            withoutField = group.selectionGroupWithField().selectionGroupWithoutField();
+        }
+        else
+        {
+            withoutField = group.selectionGroupWithoutField();
+        }
+        return withoutField == null ? null : withoutField.simpleUnaliasedSelector();
+    }
+
+    /**
+     * count(*), WRITETIME, TTL, MAXWRITETIME and calls whose arguments are columns, as FunctionCall nodes
+     * with ColumnRef arguments; null for any other selector.
+     */
+    private Expression tryBuildSelectionFunction(CqlParser.UnaliasedSelectorContext ctx)
+    {
+        CqlParser.SimpleUnaliasedSelectorContext simple = simpleSelector(ctx);
+        if (simple == null || simple.selectionFunction() == null)
+            return null;
+        CqlParser.SelectionFunctionContext f = simple.selectionFunction();
+        if (f.K_COUNT() != null && f.f == null)
+            return new Expression.FunctionCall(span(f), new QualifiedName(null, "count"), new ArrayList<>(), true);
+
+        String cellFunction = f.K_WRITETIME() != null ? "writetime" : f.K_TTL() != null ? "ttl" : f.K_MAXWRITETIME() != null ? "maxwritetime" : null;
+        if (cellFunction != null)
+        {
+            if (f.m != null && f.m.getChildCount() != 0)
+                return null;
+            List<Expression> args = new ArrayList<>();
+            args.add(columnRef(f.c));
+            return new Expression.FunctionCall(span(f), new QualifiedName(null, cellFunction), args, false);
+        }
+
+        if (f.f == null)
+            return null;
+        List<Expression> args = new ArrayList<>();
+        if (f.args != null)
+        {
+            for (CqlParser.UnaliasedSelectorContext arg : f.args.unaliasedSelector())
+            {
+                CqlParser.SimpleUnaliasedSelectorContext argSelector = simpleSelector(arg);
+                if (argSelector == null || argSelector.sident() == null)
+                    return null;
+                args.add(columnRef(argSelector.sident()));
+            }
+        }
+        return new Expression.FunctionCall(span(f), new QualifiedName(f.f.s.keyspace, f.f.s.name), args, false);
+    }
+
+    private Expression columnRef(CqlParser.SidentContext ident)
+    {
+        return new Expression.ColumnRef(span(ident), new QualifiedName(null, ident.id.toFieldIdentifier().toString()), ident.id);
     }
 
     private Expression tryBuildArithmetic(CqlParser.SelectionAdditionContext ctx)
@@ -312,9 +385,35 @@ public final class AstBuilder
                 if (predicate != null)
                     predicates.add(predicate);
             }
+            else if (roeCtx.customIndexExpression() != null)
+            {
+                CqlParser.CustomIndexExpressionContext custom = roeCtx.customIndexExpression();
+                predicates.add(new Expression.CustomIndexExpr(span(custom), custom.idxName().getText(), buildExprFromTerm(custom.t)));
+            }
         }
 
         return new SelectAst.WhereAst(predicates);
+    }
+
+    private SelectAst.GroupByAst buildGroupBy(List<CqlParser.GroupByClauseContext> clauses)
+    {
+        List<Expression> keys = new ArrayList<>();
+        for (CqlParser.GroupByClauseContext clause : clauses)
+        {
+            Expression key = clause.unaliasedSelector() == null ? null : buildGroupingKey(clause.unaliasedSelector());
+            if (key == null)
+                throw new UnsupportedAstException("Unsupported GROUP BY term: " + clause.getText());
+            keys.add(key);
+        }
+        return new SelectAst.GroupByAst(keys);
+    }
+
+    private Expression buildGroupingKey(CqlParser.UnaliasedSelectorContext ctx)
+    {
+        if (ctx.selectionAddition() == null || ctx.selectionAddition().selectionMultiplication().size() != 1)
+            return null;
+        Expression key = tryBuildMultiplication(ctx.selectionAddition().selectionMultiplication(0));
+        return key instanceof Expression.ColumnRef ? key : null;
     }
 
     private SelectAst.OrderByAst buildOrderBy(List<CqlParser.OrderByClauseContext> clauses)
@@ -338,6 +437,37 @@ public final class AstBuilder
 
     private Expression buildRelation(CqlParser.RelationContext ctx)
     {
+        // Parenthesized: ( relation )
+        if (ctx.relation() != null)
+            return buildRelation(ctx.relation());
+
+        // token(a, b) relationType term
+        if (ctx.K_TOKEN() != null && ctx.l != null && ctx.relationType() != null)
+        {
+            List<Expression> keys = new ArrayList<>();
+            for (CqlParser.CidentContext ident : ctx.l.cident())
+                keys.add(new Expression.ColumnRef(span(ident), extractQualifiedName(ident)));
+            Expression token = new Expression.TokenExpr(span(ctx.l), keys);
+            return new Expression.Comparison(span(ctx), token, mapRelationTypeToOperator(ctx.relationType()), buildExprFromTerm(ctx.t));
+        }
+
+        // Map element: cident [ term ] relationType term
+        if (ctx.cident() != null && ctx.key != null && ctx.relationType() != null)
+        {
+            Expression column = new Expression.ColumnRef(span(ctx.cident()), extractQualifiedName(ctx.cident()));
+            Expression element = new Expression.ElementAccess(span(ctx.cident()), column, buildExprFromTerm(ctx.key));
+            return new Expression.Comparison(span(ctx), element, mapRelationTypeToOperator(ctx.relationType()), buildExprFromTerm(ctx.t));
+        }
+
+        // CONTAINS and CONTAINS KEY; NOT CONTAINS has no AST node
+        if (ctx.cident() != null && ctx.rtContainsOperator != null)
+        {
+            if (ctx.rtContainsOperator.K_NOT() != null)
+                throw new UnsupportedAstException("Unsupported relation: " + ctx.getText());
+            Expression column = new Expression.ColumnRef(span(ctx.cident()), extractQualifiedName(ctx.cident()));
+            return new Expression.ContainsExpr(span(ctx), column, buildExprFromTerm(ctx.t), ctx.rtContainsOperator.K_KEY() != null);
+        }
+
         // Simple: cident relationType term
         if (ctx.cident() != null && ctx.relationType() != null && !ctx.term().isEmpty())
         {
@@ -347,9 +477,11 @@ public final class AstBuilder
             return new Expression.Comparison(span(ctx), left, op, right);
         }
 
-        // IN: cident IN ( term, term, ... )
+        // IN: cident IN ( term, term, ... ); NOT IN and IN ? have no AST node
         if (ctx.cident() != null && ctx.inValue != null)
         {
+            if (ctx.rtInOperator.K_NOT() != null || ctx.inValue.terms() == null)
+                throw new UnsupportedAstException("Unsupported relation: " + ctx.getText());
             Expression left = new Expression.ColumnRef(span(ctx.cident()), extractQualifiedName(ctx.cident()));
             List<Expression> values = new ArrayList<>();
 
@@ -379,15 +511,16 @@ public final class AstBuilder
 
         String text = ctx.getText();
         if (text.matches("-?\\d+"))
-            return new Expression.Literal(span(ctx), Long.parseLong(text));
+            return new Expression.Literal(span(ctx), Long.parseLong(text), ctx.raw);
 
         if (text.startsWith("'") && text.endsWith("'"))
         {
             String unquoted = text.substring(1, text.length() - 1).replace("''", "'");
-            return new Expression.Literal(span(ctx), unquoted);
+            return new Expression.Literal(span(ctx), unquoted, ctx.raw);
         }
 
-        throw new UnsupportedAstException("Unsupported term: " + text);
+        // Any other literal: keep its text and the parser-built Term.Raw.
+        return new Expression.Literal(span(ctx), text, ctx.raw);
     }
 
     private Expression buildExprFromIntValue(CqlParser.IntValueContext ctx)
@@ -430,6 +563,9 @@ public final class AstBuilder
 
     private QualifiedName extractQualifiedName(CqlParser.CidentContext ctx)
     {
+        // The parsed identifier: unquoted names are lower case, quoted names keep their case and lose the quotes.
+        if (ctx.id != null)
+            return new QualifiedName(null, ctx.id.toString());
         if (ctx.ident() != null)
             return new QualifiedName(null, ctx.ident().getText());
         return new QualifiedName(null, ctx.getText());

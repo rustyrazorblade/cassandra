@@ -25,6 +25,7 @@ import javax.net.ssl.SSLException;
 
 import org.apache.cassandra.config.EncryptionOptions;
 
+import io.netty.handler.ssl.ApplicationProtocolConfig;
 import io.netty.handler.ssl.CipherSuiteFilter;
 import io.netty.handler.ssl.SslContext;
 
@@ -126,6 +127,19 @@ public interface ISslContextFactory
             default:
                 return createNettySslContext(false, socketType, cipherFilter);
         }
+    }
+
+    /**
+     * Creates Netty's SslContext object that negotiates an application protocol with ALPN, as gRPC needs
+     * for HTTP/2.  The default implementation cannot negotiate one.
+     *
+     * @param applicationProtocols the ALPN configuration, for example HTTP/2 for gRPC
+     * @throws UnsupportedOperationException if this factory cannot configure ALPN
+     */
+    default SslContext createNettySslContext(EncryptionOptions.ClientEncryptionOptions.ClientAuth clientAuth, SocketType socketType,
+                                             CipherSuiteFilter cipherFilter, ApplicationProtocolConfig applicationProtocols) throws SSLException
+    {
+        throw new UnsupportedOperationException(getClass().getName() + " cannot negotiate an application protocol (ALPN)");
     }
 
     /**

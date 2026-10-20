@@ -81,7 +81,8 @@ public class SimpleClientSslContextFactory extends FileBasedSslContextFactory
     public SslContext createNettySslContext(EncryptionOptions.ClientEncryptionOptions.ClientAuth clientAuth, SocketType socketType,
                                             CipherSuiteFilter cipherFilter) throws SSLException
     {
-        SslContextBuilder builder = SslContextBuilder.forClient();
+        // Netty 4.2 turns on hostname verification for clients by default; keep the Netty 4.1 behavior.
+        SslContextBuilder builder = SslContextBuilder.forClient().endpointIdentificationAlgorithm(null);
         // only provide a client certificate if keystore is present.
         if (hasOutboundKeystore())
         {

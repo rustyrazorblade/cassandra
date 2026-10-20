@@ -29,6 +29,7 @@ import io.netty.buffer.AbstractByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.buffer.UnpooledUnsafeDirectByteBuf;
+import io.netty.util.internal.CleanableDirectBuffer;
 
 import static java.lang.Integer.max;
 
@@ -131,13 +132,19 @@ public abstract class BufferPoolAllocator extends AbstractByteBufAllocator
             return newBuffer;
         }
 
+        /**
+         * Netty calls this when the buffer is resized.  Take the new buffer from the pool too.  Its clean() does
+         * nothing: capacity() and deallocate() put the buffer back into the pool.
+         */
         @Override
-        protected ByteBuffer allocateDirect(int initialCapacity)
+        protected CleanableDirectBuffer allocateDirectBuffer(int initialCapacity)
         {
-            return bufferPool.getAtLeast(initialCapacity, BufferType.OFF_HEAP);
+            return new PooledBuffer(bufferPool.getAtLeast(initialCapacity, BufferType.OFF_HEAP));
         }
 
+        /** The pool owns every buffer here, so netty must never free one.  deallocate() puts it back into the pool. */
         @Override
+        @SuppressWarnings("deprecation")
         protected void freeDirect(ByteBuffer buffer)
         {
             // noop
@@ -160,6 +167,28 @@ public abstract class BufferPoolAllocator extends AbstractByteBufAllocator
             adopt.position(readerIndex()).limit(writerIndex());
             wrapped = null;
             return adopt;
+        }
+    }
+
+    /** A buffer from the pool.  The pool owns it, so clean() does nothing. */
+    private static final class PooledBuffer implements CleanableDirectBuffer
+    {
+        private final ByteBuffer buffer;
+
+        PooledBuffer(ByteBuffer buffer)
+        {
+            this.buffer = buffer;
+        }
+
+        @Override
+        public ByteBuffer buffer()
+        {
+            return buffer;
+        }
+
+        @Override
+        public void clean()
+        {
         }
     }
 }

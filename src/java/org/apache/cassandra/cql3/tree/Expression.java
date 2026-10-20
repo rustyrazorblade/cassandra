@@ -101,6 +101,12 @@ public abstract class Expression implements AstNode
             this.value = value;
         }
 
+        public Literal(SourceSpan span, Object value, Object carriedRaw)
+        {
+            super(span, carriedRaw);
+            this.value = value;
+        }
+
         @Override
         public <R> R accept(ExpressionVisitor<R> visitor)
         {

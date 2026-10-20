@@ -158,6 +158,9 @@
 -Dio.netty.allocator.useCacheForAllThreads=true
 -Dio.netty.allocator.maxOrder=11
 
+# Netty 4.2 changed the default allocator from pooled to adaptive.  Keep the pooled allocator.
+-Dio.netty.allocator.type=pooled
+
 
 # NOTE: -Djava.security.manager=allow (present in jvm21-server.options) is FATAL on JDK 25:
 # the Security Manager was permanently disabled by JEP 486, so the flag throws

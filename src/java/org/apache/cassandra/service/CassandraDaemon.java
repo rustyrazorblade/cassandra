@@ -59,6 +59,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.JMXServerOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.selection.arena.ArenaScratchPool;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SizeEstimatesRecorder;
@@ -76,11 +77,13 @@ import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.db.virtual.VirtualSchemaKeyspace;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.flight.FlightSqlService;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Locator;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
+import org.apache.cassandra.metrics.CepGuardrailMetrics;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.net.StartupClusterConnectivityChecker;
 import org.apache.cassandra.schema.Schema;
@@ -219,6 +222,7 @@ public class CassandraDaemon
     static final CassandraDaemon instance = new CassandraDaemon();
 
     private volatile NativeTransportService nativeTransportService;
+    private volatile FlightSqlService flightSqlService;
     private JMXConnectorServer jmxServer;
 
     private final boolean runManaged;
@@ -268,6 +272,11 @@ public class CassandraDaemon
         NativeLibrary.tryMlockall();
 
         AsyncProfilerService.instance();
+
+        // Create the arena scratch pool once, now that the config is loaded.  Keep this after
+        // tryMlockall: mlockall(MCL_CURRENT) would fault in the whole reserved range.
+        ArenaScratchPool.getInstance();
+        CepGuardrailMetrics.init();
 
         Keyspace.setInitialized();
         CommitLog.instance.start();
@@ -783,6 +792,38 @@ public class CassandraDaemon
         }
         else
             logger.info("Not starting native transport as requested. Use JMX (StorageService->startNativeTransport()) or nodetool (enablebinary) to start it");
+
+        if (DatabaseDescriptor.startFlightSql())
+            startFlightSql();
+    }
+
+    /** Starts the Arrow Flight SQL server for bulk reads, on the native transport's event loops when they exist. */
+    public synchronized void startFlightSql()
+    {
+        if (flightSqlService != null)
+            return;
+        try
+        {
+            flightSqlService = FlightSqlService.start(nativeTransportService == null ? null : nativeTransportService.getWorkerGroup());
+        }
+        catch (IOException e)
+        {
+            throw new RuntimeException("Failed to start the Arrow Flight SQL server on port " + DatabaseDescriptor.getFlightSqlPort(), e);
+        }
+    }
+
+    public synchronized void stopFlightSql()
+    {
+        if (flightSqlService == null)
+            return;
+        flightSqlService.stop();
+        flightSqlService = null;
+    }
+
+    @VisibleForTesting
+    public FlightSqlService flightSqlService()
+    {
+        return flightSqlService;
     }
 
     /**
@@ -814,6 +855,7 @@ public class CassandraDaemon
     @VisibleForTesting
     public void destroyClientTransports()
     {
+        stopFlightSql();
         stopNativeTransport();
         if (nativeTransportService != null)
             nativeTransportService.destroy();

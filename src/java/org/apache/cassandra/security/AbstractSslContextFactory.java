@@ -32,6 +32,7 @@ import com.google.common.collect.ImmutableList;
 
 import org.apache.cassandra.config.EncryptionOptions;
 
+import io.netty.handler.ssl.ApplicationProtocolConfig;
 import io.netty.handler.ssl.CipherSuiteFilter;
 import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.OpenSsl;
@@ -190,6 +191,13 @@ abstract public class AbstractSslContextFactory implements ISslContextFactory
     public SslContext createNettySslContext(EncryptionOptions.ClientEncryptionOptions.ClientAuth clientAuth, SocketType socketType,
                                             CipherSuiteFilter cipherFilter) throws SSLException
     {
+        return createNettySslContext(clientAuth, socketType, cipherFilter, null);
+    }
+
+    @Override
+    public SslContext createNettySslContext(EncryptionOptions.ClientEncryptionOptions.ClientAuth clientAuth, SocketType socketType,
+                                            CipherSuiteFilter cipherFilter, ApplicationProtocolConfig applicationProtocols) throws SSLException
+    {
         /*
             There is a case where the netty/openssl combo might not support using KeyManagerFactory. Specifically,
             I've seen this with the netty-tcnative dynamic openssl implementation. Using the netty-tcnative
@@ -207,7 +215,9 @@ abstract public class AbstractSslContextFactory implements ISslContextFactory
         else
         {
             KeyManagerFactory kmf = buildOutboundKeyManagerFactory();
-            builder = SslContextBuilder.forClient().keyManager(kmf);
+            // Netty 4.2 turns on hostname verification for clients by default.  Turn it off here:
+            // SocketFactory.newSslHandler turns it on when require_endpoint_verification is set.
+            builder = SslContextBuilder.forClient().keyManager(kmf).endpointIdentificationAlgorithm(null);
         }
 
         builder.sslProvider(getSslProvider()).protocols(getAcceptedProtocols());
@@ -219,6 +229,9 @@ abstract public class AbstractSslContextFactory implements ISslContextFactory
 
         if (clientAuth != NOT_REQUIRED)
             builder.trustManager(buildTrustManagerFactory());
+
+        if (applicationProtocols != null)
+            builder.applicationProtocolConfig(applicationProtocols);
 
         return builder.build();
     }

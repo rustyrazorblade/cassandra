@@ -69,13 +69,17 @@ public final class CursorRangeScan
     private final DataLimits.Counter counter;
     /** The caller's filter, ANDed with the command's row filter; null for none. */
     private final ReconciledRowFilter extraFilter;
+    /** Whether the scan fails past tombstone_failure_threshold, as a CQL read does; a bulk read does not. */
+    private final boolean failOnTombstones;
     private DecoratedKey lastPartitionKey;
+    private long tombstonesScanned;
     private boolean done;
     private long iteratorLegsOpened;
     private long segments;
 
-    private CursorRangeScan(PartitionRangeReadCommand command, ColumnFamilyStore cfs, ReconciledRowFilter extraFilter)
+    private CursorRangeScan(PartitionRangeReadCommand command, ColumnFamilyStore cfs, ReconciledRowFilter extraFilter, boolean failOnTombstones)
     {
+        this.failOnTombstones = failOnTombstones;
         this.command = command;
         this.cfs = cfs;
         this.metadata = cfs.metadata();
@@ -99,6 +103,17 @@ public final class CursorRangeScan
      */
     public static CursorRangeScan open(PartitionRangeReadCommand command, ReconciledRowFilter filter) throws CursorReadUnsupportedException
     {
+        return open(command, filter, true);
+    }
+
+    /**
+     * {@link #open(PartitionRangeReadCommand, ReconciledRowFilter)}, with the choice of failing past
+     * {@code tombstone_failure_threshold}.  A bulk read, which reads a whole token range, passes false: it
+     * counts the tombstones ({@link #tombstonesScanned}) and warns at most once a minute instead.
+     */
+    public static CursorRangeScan open(PartitionRangeReadCommand command, ReconciledRowFilter filter, boolean failOnTombstones)
+    throws CursorReadUnsupportedException
+    {
         TableMetadata metadata = command.metadata();
         if (metadata.isVirtual())
             throw new CursorReadUnsupportedException("a virtual table");
@@ -115,7 +130,7 @@ public final class CursorRangeScan
             throw new CursorReadUnsupportedException("a row filter expression that needs a row object: " + command.rowFilter());
         ColumnFamilyStore cfs = Keyspace.openAndGetStore(metadata);
         checkGate(command, cfs);
-        return new CursorRangeScan(command, cfs, filter);
+        return new CursorRangeScan(command, cfs, filter, failOnTombstones);
     }
 
     private static void checkGate(PartitionRangeReadCommand command, ColumnFamilyStore cfs)
@@ -180,7 +195,7 @@ public final class CursorRangeScan
         CursorRangeReads.RangeMerge merge = new CursorRangeReads.RangeMerge(segment, cfs, inputs.sstables, inputs.memtables, null, inputs.listener);
         long nowInSec = segment.nowInSec();
         long gcBefore = nowInSec == 0 ? Long.MIN_VALUE : cfs.gcBefore(nowInSec);
-        CursorReads.TombstoneScanGuard scanGuard = new CursorReads.TombstoneScanGuard(segment, cfs.metric, startTimeNanos, nowInSec, null);
+        CursorReads.TombstoneScanGuard scanGuard = new CursorReads.TombstoneScanGuard(segment, cfs.metric, startTimeNanos, nowInSec, null, failOnTombstones);
         ReconciledRowFilter filter = segment.rowFilter().isEmpty() ? null : new ResponseSink.ResponseFilter(segment);
         if (extraFilter != null)
             filter = filter == null ? extraFilter : ReconciledRowFilter.and(filter, extraFilter);
@@ -208,6 +223,7 @@ public final class CursorRangeScan
                 lastPartitionKey = merge.lastPartitionKey;
             failure = CursorRangeReads.finishRead(cfs, merge, inputs, scanGuard, failure);
             iteratorLegsOpened += merge.iteratorLegs;
+            tombstonesScanned += scanGuard.tombstones();
         }
         Throwables.maybeFail(failure);
         return end;
@@ -252,6 +268,12 @@ public final class CursorRangeScan
     public long iteratorLegsOpened()
     {
         return iteratorLegsOpened;
+    }
+
+    /** The tombstones the scan has read, over its segments. */
+    public long tombstonesScanned()
+    {
+        return tombstonesScanned;
     }
 
     /** The segments the scan has run. */
