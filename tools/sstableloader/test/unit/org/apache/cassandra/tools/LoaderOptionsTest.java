@@ -22,15 +22,20 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.Paths;
-import java.security.Permission;
 
 import com.google.common.net.HostAndPort;
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.agent.ByteBuddyAgent;
+import net.bytebuddy.asm.Advice;
+import net.bytebuddy.dynamic.loading.ClassReloadingStrategy;
 
 import org.apache.commons.io.FileUtils;
 import org.junit.Test;
 
 import org.apache.cassandra.io.util.File;
 
+import static net.bytebuddy.matcher.ElementMatchers.named;
+import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -216,33 +221,53 @@ public class LoaderOptionsTest
 
     private void failureHelper(String[] args, int expectedErrorCode)
     {
-        // install security manager to get informed about the exit-code
-        System.setSecurityManager(new SecurityManager()
-        {
-            public void checkExit(int status)
-            {
-                throw new SystemExitException(status);
-            }
-
-            public void checkPermission(Permission perm)
-            {
-            }
-
-            public void checkPermission(Permission perm, Object context)
-            {
-            }
-        });
+        // stop System.exit from ending the test JVM, so we can read the exit code
+        installExitTrap();
+        System.setProperty(EXIT_TRAP_PROPERTY, "true"); // checkstyle: suppress nearby 'blockSystemPropertyUsage'
         try
         {
             LoaderOptions.builder().parseArgs(args).build();
         }
-        catch (SystemExitException e)
+        catch (Error e)
         {
-            assertEquals(expectedErrorCode, e.status);
+            String message = e.getMessage();
+            if (e.getClass() != Error.class || message == null || !message.startsWith(EXIT_MESSAGE_PREFIX))
+                throw e;
+            assertEquals(expectedErrorCode, Integer.parseInt(message.substring(EXIT_MESSAGE_PREFIX.length())));
         }
         finally
         {
-            System.setSecurityManager(null);
+            System.clearProperty(EXIT_TRAP_PROPERTY); // checkstyle: suppress nearby 'blockSystemPropertyUsage'
+        }
+    }
+
+    // Copied from SystemExitTrap in unit tests; this module's tests do not compile against the unit tests.
+    // JDK 24+ removed the Security Manager (JEP 486), so add a check to Runtime.exit through a Java agent instead.
+
+    private static final String EXIT_TRAP_PROPERTY = "cassandra.test.system_exit_trap";
+    private static final String EXIT_MESSAGE_PREFIX = "System.exit blocked by SystemExitTrap, status ";
+    private static boolean exitTrapInstalled;
+
+    private static synchronized void installExitTrap()
+    {
+        if (exitTrapInstalled)
+            return;
+        ByteBuddyAgent.install();
+        new ByteBuddy().redefine(Runtime.class)
+                       .visit(Advice.to(ExitAdvice.class).on(named("exit").and(takesArguments(int.class))))
+                       .make()
+                       .load(null, ClassReloadingStrategy.fromInstalledAgent());
+        exitTrapInstalled = true;
+    }
+
+    /** Copied into the start of {@link Runtime#exit(int)}.  It may use only JDK classes. */
+    static final class ExitAdvice
+    {
+        @Advice.OnMethodEnter
+        static void enter(@Advice.Argument(0) int status)
+        {
+            if (Boolean.getBoolean(EXIT_TRAP_PROPERTY)) // checkstyle: suppress nearby 'blockSystemPropertyUsage'
+                throw new Error(EXIT_MESSAGE_PREFIX + status);
         }
     }
 
@@ -268,17 +293,4 @@ public class LoaderOptionsTest
         FileUtils.copyDirectory(new File(srcDir, "legacy_tables").toJavaIOFile(), new File(dataDir, "legacy_sstables").toJavaIOFile());
         return dataDir;
     }
-
-    // Copied from SystemExitException in unit tests
-
-    private static class SystemExitException extends Error
-    {
-        public final int status;
-
-        public SystemExitException(int status)
-        {
-            this.status = status;
-        }
-    }
 }
-

@@ -32,9 +32,8 @@ import com.google.common.collect.ImmutableSet;
 import org.apache.commons.io.FileUtils;
 import org.assertj.core.api.Assertions;
 import org.assertj.core.data.Offset;
-import org.junit.AfterClass;
+import org.junit.After;
 import org.junit.Before;
-import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -50,7 +49,6 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInstance;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
-import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
 import org.apache.cassandra.io.sstable.UUIDBasedSSTableId;
@@ -59,7 +57,7 @@ import org.apache.cassandra.metrics.RestorableMeter;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
 import org.apache.cassandra.service.snapshot.SnapshotOptions;
 import org.apache.cassandra.service.snapshot.TableSnapshot;
-import org.apache.cassandra.tools.SystemExitException;
+import org.apache.cassandra.tools.SystemExitTrap;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static java.lang.String.format;
@@ -82,28 +80,18 @@ public class SSTableIdGenerationTest extends TestBaseImpl
 
     private int v;
 
-    private static SecurityManager originalSecurityManager;
-
-    @BeforeClass
-    public static void beforeClass() throws Throwable
-    {
-        TestBaseImpl.beforeClass();
-
-        originalSecurityManager = System.getSecurityManager();
-    }
-
     @Before
     public void beforeEach()
     {
         // we prevent system exit and convert it to exception becuase this is one of the expected test outcomes,
         // and we want to make an assertion on that
-        ClusterUtils.preventSystemExit();
+        SystemExitTrap.start();
     }
 
-    @AfterClass
-    public static void afterClass() throws Throwable
+    @After
+    public void afterEach()
     {
-        System.setSecurityManager(originalSecurityManager);
+        SystemExitTrap.stop();
     }
 
     /**
@@ -160,7 +148,7 @@ public class SSTableIdGenerationTest extends TestBaseImpl
 
             Assertions.assertThatExceptionOfType(RuntimeException.class)
                       .isThrownBy(() -> restartNode(cluster, 1, false))
-                      .withCauseInstanceOf(SystemExitException.class);
+                      .satisfies(e -> assertThat(SystemExitTrap.exitStatus(e.getCause())).isPresent());
         }
     }
 

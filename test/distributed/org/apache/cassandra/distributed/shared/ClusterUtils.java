@@ -1651,11 +1651,6 @@ public class ClusterUtils
         }
     }
 
-    public static void preventSystemExit()
-    {
-        System.setSecurityManager(new PreventSystemExit());
-    }
-
     public static void awaitInPeers(Cluster cluster, int[] nodes, IInstance expectedInPeers)
     {
         for (IInvokableInstance inst : cluster.get(nodes))
