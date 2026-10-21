@@ -40,7 +40,9 @@ permissions:
 
 env:
   REGISTRY: containers.salesforce.ghe.com
-  IMAGE: containers.salesforce.ghe.com/bcs/cassandra-flight
+  # The package name matches the repository name, so the package links to
+  # this repository and the job token can read it back after the push.
+  IMAGE: containers.salesforce.ghe.com/bcs/cassandra
 
 jobs:
   publish:
