@@ -19,6 +19,8 @@ name: Cassandra image
 # Builds the binary tarball on JDK 25 and publishes a Cassandra image of
 # this branch, for linux/amd64 and linux/arm64.
 # Tags: the short commit SHA, the branch name, and latest.
+# The tarball goes to a prerelease, build-<branch>-<short SHA>, with a
+# sha256 file.
 #
 # The org allows only GitHub-owned actions, so Docker is driven with the
 # docker CLI.  Jobs run on bcslinux (the bcs runner group); ubuntu-latest
@@ -35,7 +37,8 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  # write: to create the release that holds the tarball.
+  contents: write
   packages: write
 
 env:
@@ -145,6 +148,38 @@ jobs:
           docker logs cassandra-smoke 2>&1 | grep -q 'Startup complete'
           docker exec cassandra-smoke java -version
           docker rm -f cassandra-smoke
+
+      - name: Publish the tarball as a release
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.meta.outputs.sha }}
+          REVISION: ${{ steps.meta.outputs.revision }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BRANCH: ${{ steps.meta.outputs.branch }}
+        run: |
+          set -euo pipefail
+          tag="build-$BRANCH-$SHA"
+          name="apache-cassandra-$VERSION-$SHA-bin.tar.gz"
+          cp .github/cassandra-image/cassandra-bin.tar.gz "$name"
+          sha256sum "$name" > "$name.sha256"
+          api() { curl -sS --fail-with-body -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" "$@"; }
+          json() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+          # A rerun of the same commit reuses its release.
+          if ! release="$(api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>/dev/null)"; then
+            body="$(python3 -c 'import json,sys; print(json.dumps({"tag_name": sys.argv[1], "target_commitish": sys.argv[2], "name": sys.argv[1], "body": "Cassandra " + sys.argv[3] + " built from " + sys.argv[2] + " on " + sys.argv[4] + ".", "prerelease": True, "make_latest": "false"}))' "$tag" "$REVISION" "$VERSION" "$GITHUB_REF_NAME")"
+            release="$(api -X POST "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases" -d "$body")"
+          fi
+          id="$(printf '%s' "$release" | json id)"
+          upload="$(printf '%s' "$release" | json upload_url)"
+          upload="${upload%%\{*}"
+          for f in "$name" "$name.sha256"; do
+            # Replace an asset of the same name from an earlier attempt.
+            old="$(api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/$id/assets" \
+              | python3 -c 'import json,sys; print(" ".join(str(a["id"]) for a in json.load(sys.stdin) if a["name"] == sys.argv[1]))' "$f")"
+            for a in $old; do api -X DELETE "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/assets/$a" >/dev/null; done
+            api -X POST -H "Content-Type: application/octet-stream" --data-binary "@$f" "$upload?name=$f" >/dev/null
+          done
+          echo "Tarball: $(printf '%s' "$release" | json html_url)"
 
       - name: Log in to the container registry
         env:
