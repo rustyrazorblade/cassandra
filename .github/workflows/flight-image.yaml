@@ -52,12 +52,25 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Check out the accord submodule
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional read-only deploy key of bcs/cassandra-accord.
+          ACCORD_DEPLOY_KEY: ${{ secrets.ACCORD_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          # Try the job token first, then the runner's SSH identity.
-          if ! git submodule update --init --depth 1 modules/accord; then
+          if [ -n "${ACCORD_DEPLOY_KEY:-}" ]; then
+            # Keep the key in an agent, never on disk.
+            eval "$(ssh-agent -s)" >/dev/null
+            trap 'kill "$SSH_AGENT_PID"' EXIT
+            printf '%s\n' "$ACCORD_DEPLOY_KEY" | ssh-add - >/dev/null
             git -c url."ssh://salesforce@salesforce.ghe.com/".insteadOf="https://salesforce.ghe.com/" \
                 -c core.sshCommand="ssh -o StrictHostKeyChecking=accept-new" \
+                submodule update --init --depth 1 modules/accord
+          else
+            # A submodule clone does not see the token that actions/checkout
+            # stored in this repo's config, so pass it on the command line.
+            auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+            git -c http.extraheader="AUTHORIZATION: basic $auth" \
                 submodule update --init --depth 1 modules/accord
           fi
           git submodule status modules/accord
