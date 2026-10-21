@@ -24,9 +24,8 @@ name: Flight SQL image
 # docker CLI.  Jobs run on bcslinux (the bcs runner group); ubuntu-latest
 # never gets a runner on this GHE instance.
 
+# Runs only when started by hand (workflow_dispatch), for now.
 on:
-  push:
-    branches: [cassandra-6.0-sf]
   workflow_dispatch:
 
 # Never cancel a publish in flight; a cancelled push can leave a half-written
