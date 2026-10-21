@@ -16,9 +16,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Cassandra with the Arrow Flight SQL server turned on.  It is built from the
-# binary tarball of this branch (ant artifacts) by
-# .github/workflows/flight-image.yaml.  The layout matches the Docker Official
+# Cassandra built from the binary tarball of this branch (ant artifacts) by
+# .github/workflows/cassandra-image.yaml.  The layout matches the Docker Official
 # `cassandra` image: CASSANDRA_HOME=/opt/cassandra, config in /etc/cassandra,
 # data in the /var/lib/cassandra volume.
 #
@@ -91,7 +90,7 @@ ARG OCI_SOURCE
 ARG OCI_VERSION
 ARG OCI_CREATED
 ARG OCI_REF_NAME
-LABEL org.opencontainers.image.title="Cassandra with Arrow Flight SQL" \
+LABEL org.opencontainers.image.title="Cassandra" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.source="${OCI_SOURCE}" \
       org.opencontainers.image.revision="${OCI_REVISION}" \

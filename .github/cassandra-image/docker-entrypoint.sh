@@ -16,7 +16,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Entrypoint for the Flight SQL image.  It takes the same environment
+# Entrypoint for the Cassandra image.  It takes the same environment
 # variables as the Docker Official `cassandra` image (CASSANDRA_LISTEN_ADDRESS,
 # CASSANDRA_SEEDS, CASSANDRA_CLUSTER_NAME, and so on), so it can replace it.
 # Other cassandra.yaml settings can be set with CASSANDRA_SETTINGS_<NAME> when

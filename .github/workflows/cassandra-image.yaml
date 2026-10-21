@@ -14,10 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: Flight SQL image
+name: Cassandra image
 
-# Builds the binary tarball on JDK 25 and publishes a Cassandra image with
-# the Arrow Flight SQL server turned on, for linux/amd64 and linux/arm64.
+# Builds the binary tarball on JDK 25 and publishes a Cassandra image of
+# this branch, for linux/amd64 and linux/arm64.
 # Tags: the short commit SHA, the branch name, and latest.
 #
 # The org allows only GitHub-owned actions, so Docker is driven with the
@@ -31,7 +31,7 @@ on:
 # Never cancel a publish in flight; a cancelled push can leave a half-written
 # manifest list.
 concurrency:
-  group: flight-image-${{ github.ref }}
+  group: cassandra-image-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -93,8 +93,8 @@ jobs:
           ant -version
           ant artifacts -Dno-checkstyle=true -Dant.gen-doc.skip=true
           tarball="$(ls build/apache-cassandra-*-bin.tar.gz)"
-          cp "$tarball" .github/flight-image/cassandra-bin.tar.gz
-          ls -l .github/flight-image/cassandra-bin.tar.gz
+          cp "$tarball" .github/cassandra-image/cassandra-bin.tar.gz
+          ls -l .github/cassandra-image/cassandra-bin.tar.gz
 
       - name: Compute tags
         id: meta
@@ -113,7 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run --privileged --rm tonistiigi/binfmt --install arm64
-          docker buildx create --name "flight-$GITHUB_RUN_ID" --driver docker-container --use
+          docker buildx create --name "cassandra-$GITHUB_RUN_ID" --driver docker-container --use
           docker buildx inspect --bootstrap
 
       - name: Build and smoke test the amd64 image
@@ -133,18 +133,18 @@ jobs:
             --build-arg OCI_VERSION="$VERSION" \
             --build-arg OCI_CREATED="$CREATED" \
             --build-arg OCI_REF_NAME="$BRANCH" \
-            -t "flight-smoke:$SHA" .github/flight-image
-          docker run -d --name flight-smoke -e MAX_HEAP_SIZE=2G -e HEAP_NEWSIZE=512M "flight-smoke:$SHA"
+            -t "cassandra-smoke:$SHA" .github/cassandra-image
+          docker run -d --name cassandra-smoke -e MAX_HEAP_SIZE=2G -e HEAP_NEWSIZE=512M "cassandra-smoke:$SHA"
           for _ in $(seq 1 90); do
-            if docker logs flight-smoke 2>&1 | grep -q 'Startup complete'; then break; fi
-            if [ "$(docker inspect -f '{{.State.Running}}' flight-smoke)" != true ]; then break; fi
+            if docker logs cassandra-smoke 2>&1 | grep -q 'Startup complete'; then break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' cassandra-smoke)" != true ]; then break; fi
             sleep 5
           done
-          docker logs flight-smoke 2>&1 | tail -50
-          docker logs flight-smoke 2>&1 | grep -q 'Arrow Flight SQL server for bulk reads listening on 0.0.0.0:9044'
-          docker logs flight-smoke 2>&1 | grep -q 'Startup complete'
-          docker exec flight-smoke java -version
-          docker rm -f flight-smoke
+          docker logs cassandra-smoke 2>&1 | tail -50
+          docker logs cassandra-smoke 2>&1 | grep -q 'Arrow Flight SQL server for bulk reads listening on 0.0.0.0:9044'
+          docker logs cassandra-smoke 2>&1 | grep -q 'Startup complete'
+          docker exec cassandra-smoke java -version
+          docker rm -f cassandra-smoke
 
       - name: Log in to the container registry
         env:
@@ -170,12 +170,12 @@ jobs:
             --build-arg OCI_CREATED="$CREATED" \
             --build-arg OCI_REF_NAME="$BRANCH" \
             -t "$IMAGE:$SHA" -t "$IMAGE:$BRANCH" -t "$IMAGE:latest" \
-            .github/flight-image
+            .github/cassandra-image
           docker buildx imagetools inspect "$IMAGE:$SHA"
 
       - name: Clean up
         if: always()
         run: |
-          docker rm -f flight-smoke 2>/dev/null || true
-          docker buildx rm "flight-$GITHUB_RUN_ID" 2>/dev/null || true
+          docker rm -f cassandra-smoke 2>/dev/null || true
+          docker buildx rm "cassandra-$GITHUB_RUN_ID" 2>/dev/null || true
           docker logout "$REGISTRY" || true
