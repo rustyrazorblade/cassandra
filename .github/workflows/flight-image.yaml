@@ -1,0 +1,167 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Flight SQL image
+
+# Builds the binary tarball on JDK 25 and publishes a Cassandra image with
+# the Arrow Flight SQL server turned on, for linux/amd64 and linux/arm64.
+# Tags: the short commit SHA, the branch name, and latest.
+#
+# The org allows only GitHub-owned actions, so Docker is driven with the
+# docker CLI.  Jobs run on bcslinux (the bcs runner group); ubuntu-latest
+# never gets a runner on this GHE instance.
+
+on:
+  push:
+    branches: [cassandra-6.0-sf]
+  workflow_dispatch:
+
+# Never cancel a publish in flight; a cancelled push can leave a half-written
+# manifest list.
+concurrency:
+  group: flight-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: containers.salesforce.ghe.com
+  IMAGE: containers.salesforce.ghe.com/bcs/cassandra-flight
+
+jobs:
+  publish:
+    runs-on: bcslinux
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Check out the accord submodule
+        run: |
+          set -euo pipefail
+          # Try the job token first, then the runner's SSH identity.
+          if ! git submodule update --init --depth 1 modules/accord; then
+            git -c url."ssh://salesforce@salesforce.ghe.com/".insteadOf="https://salesforce.ghe.com/" \
+                -c core.sshCommand="ssh -o StrictHostKeyChecking=accept-new" \
+                submodule update --init --depth 1 modules/accord
+          fi
+          git submodule status modules/accord
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Build the binary tarball
+        run: |
+          set -euo pipefail
+          if ! command -v ant >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ant
+          fi
+          java -version
+          ant -version
+          ant artifacts -Dno-checkstyle=true -Dant.gen-doc.skip=true
+          tarball="$(ls build/apache-cassandra-*-bin.tar.gz)"
+          cp "$tarball" .github/flight-image/cassandra-bin.tar.gz
+          ls -l .github/flight-image/cassandra-bin.tar.gz
+
+      - name: Compute tags
+        id: meta
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          echo "sha=$(git rev-parse --short=10 HEAD)" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$(grep -oP 'property name="base.version" value="\K[^"]+' build.xml)" >> "$GITHUB_OUTPUT"
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          # Docker tags allow [A-Za-z0-9_.-].
+          echo "branch=$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9_.-' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Set up buildx and QEMU
+        run: |
+          set -euo pipefail
+          docker run --privileged --rm tonistiigi/binfmt --install arm64
+          docker buildx create --name "flight-$GITHUB_RUN_ID" --driver docker-container --use
+          docker buildx inspect --bootstrap
+
+      - name: Build and smoke test the amd64 image
+        env:
+          SHA: ${{ steps.meta.outputs.sha }}
+          REVISION: ${{ steps.meta.outputs.revision }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          CREATED: ${{ steps.meta.outputs.created }}
+          BRANCH: ${{ steps.meta.outputs.branch }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 --load \
+            --build-arg TARBALL=cassandra-bin.tar.gz \
+            --build-arg OCI_REVISION="$REVISION" \
+            --build-arg OCI_SOURCE="$SOURCE" \
+            --build-arg OCI_VERSION="$VERSION" \
+            --build-arg OCI_CREATED="$CREATED" \
+            --build-arg OCI_REF_NAME="$BRANCH" \
+            -t "flight-smoke:$SHA" .github/flight-image
+          docker run -d --name flight-smoke -e MAX_HEAP_SIZE=2G -e HEAP_NEWSIZE=512M "flight-smoke:$SHA"
+          for _ in $(seq 1 90); do
+            if docker logs flight-smoke 2>&1 | grep -q 'Startup complete'; then break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' flight-smoke)" != true ]; then break; fi
+            sleep 5
+          done
+          docker logs flight-smoke 2>&1 | tail -50
+          docker logs flight-smoke 2>&1 | grep -q 'Arrow Flight SQL server for bulk reads listening on 0.0.0.0:9044'
+          docker logs flight-smoke 2>&1 | grep -q 'Startup complete'
+          docker exec flight-smoke java -version
+          docker rm -f flight-smoke
+
+      - name: Log in to the container registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login "$REGISTRY" --username "$ACTOR" --password-stdin
+
+      - name: Build and push linux/amd64 and linux/arm64
+        env:
+          SHA: ${{ steps.meta.outputs.sha }}
+          REVISION: ${{ steps.meta.outputs.revision }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          CREATED: ${{ steps.meta.outputs.created }}
+          BRANCH: ${{ steps.meta.outputs.branch }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64,linux/arm64 --push --provenance=false \
+            --build-arg TARBALL=cassandra-bin.tar.gz \
+            --build-arg OCI_REVISION="$REVISION" \
+            --build-arg OCI_SOURCE="$SOURCE" \
+            --build-arg OCI_VERSION="$VERSION" \
+            --build-arg OCI_CREATED="$CREATED" \
+            --build-arg OCI_REF_NAME="$BRANCH" \
+            -t "$IMAGE:$SHA" -t "$IMAGE:$BRANCH" -t "$IMAGE:latest" \
+            .github/flight-image
+          docker buildx imagetools inspect "$IMAGE:$SHA"
+
+      - name: Clean up
+        if: always()
+        run: |
+          docker rm -f flight-smoke 2>/dev/null || true
+          docker buildx rm "flight-$GITHUB_RUN_ID" 2>/dev/null || true
+          docker logout "$REGISTRY" || true
