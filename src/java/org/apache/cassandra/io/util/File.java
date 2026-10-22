@@ -729,10 +729,14 @@ public class File implements Comparable<File>
         return this.path.compareTo(that.path);
     }
 
+    /**
+     * @throws IllegalStateException if this File has no path; from JDK 24, java.io.File("") is the current directory
+     */
     public java.io.File toJavaIOFile()
     {
-        return path == null ? new java.io.File("") // checkstyle: permit this instantiation
-                            : path.toFile(); // checkstyle: permit this invocation
+        if (path == null)
+            throw new IllegalStateException("Cannot convert an empty path to java.io.File");
+        return path.toFile(); // checkstyle: permit this invocation
     }
 
     /**

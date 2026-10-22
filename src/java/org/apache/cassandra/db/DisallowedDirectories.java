@@ -35,7 +35,8 @@ public class DisallowedDirectories implements DisallowedDirectoriesMBean
     public static final String DEPRECATED_MBEAN_NAME = "org.apache.cassandra.db:type=BlacklistedDirectories";
     public static final String MBEAN_NAME = "org.apache.cassandra.db:type=DisallowedDirectories";
     private static final Logger logger = LoggerFactory.getLogger(DisallowedDirectories.class);
-    private static final DisallowedDirectories instance = new DisallowedDirectories();
+    @VisibleForTesting
+    static final DisallowedDirectories instance = new DisallowedDirectories();
 
     private final Set<File> unreadableDirectories = new CopyOnWriteArraySet<File>();
     private final Set<File> unwritableDirectories = new CopyOnWriteArraySet<File>();
@@ -61,9 +62,16 @@ public class DisallowedDirectories implements DisallowedDirectoriesMBean
         return toJmx(unwritableDirectories);
     }
 
-    private static Set<java.io.File> toJmx(Set<File> set)
+    /**
+     * Leaves out a File with no path, as it has no java.io.File form.  The internal set still holds it.
+     */
+    @VisibleForTesting
+    static Set<java.io.File> toJmx(Set<File> set)
     {
-        return set.stream().map(f -> f.toPath().toFile()).collect(Collectors.toSet()); // checkstyle: permit this invocation
+        return set.stream()
+                  .filter(f -> !f.path().isEmpty())
+                  .map(f -> f.toPath().toFile()) // checkstyle: permit this invocation
+                  .collect(Collectors.toSet());
     }
 
     public void markUnreadable(String path)

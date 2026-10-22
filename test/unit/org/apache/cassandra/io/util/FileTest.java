@@ -403,6 +403,14 @@ public class FileTest
     }
 
     @Test
+    public void testToJavaIOFile()
+    {
+        // From JDK 24 (JDK-8024695), java.io.File("") is the current directory, so a File with no path must not convert.
+        Assertions.assertThatThrownBy(() -> new File("").toJavaIOFile()).isInstanceOf(IllegalStateException.class);
+        Assert.assertEquals(new java.io.File(dir, "f"), new File(dir, "f").toJavaIOFile()); //checkstyle: permit this instantiation
+    }
+
+    @Test
     public void testOverwrite() throws Exception
     {
         File f = new File(dir, UUID.randomUUID().toString());
