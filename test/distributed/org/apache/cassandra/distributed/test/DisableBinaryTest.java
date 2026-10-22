@@ -118,7 +118,11 @@ public class DisableBinaryTest extends TestBaseImpl
     @Test
     public void testDisallowsNewRequests() throws Throwable
     {
-        ExecutorService executor = Executors.newFixedThreadPool(REQUESTS);
+        // Two threads more than the blocked requests: one for disablebinary and one for the request sent after
+        // it.  Do not use the default CompletableFuture executor.  With one common pool worker (the test JVM has
+        // 2 processors), JDK 21 gives each task its own thread, but JDK 25 queues the request behind
+        // disablebinary, so it is sent only after the connections are closed.
+        ExecutorService executor = Executors.newFixedThreadPool(REQUESTS + 2);
         try (Cluster control = init(Cluster.build().withNodes(1)
                                            .withInstanceInitializer(BlockingSelect::install)
                                            .withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL)).start());
@@ -143,7 +147,7 @@ public class DisableBinaryTest extends TestBaseImpl
                     throw new RuntimeException(e);
                 }
             });
-            CompletableFuture<NodeToolResult> result = CompletableFuture.supplyAsync(() -> control.get(1).nodetoolResult("disablebinary"));
+            CompletableFuture<NodeToolResult> result = CompletableFuture.supplyAsync(() -> control.get(1).nodetoolResult("disablebinary"), executor);
 
             control.get(1).runOnInstance(() -> {
                 while(CassandraDaemon.getInstanceForTesting().nativeTransportService().isRunning()) {
@@ -151,7 +155,7 @@ public class DisableBinaryTest extends TestBaseImpl
                 }
             });
 
-            Future<?> afterShutdown = CompletableFuture.supplyAsync(() -> session.execute("select * from tbl").one());
+            Future<?> afterShutdown = CompletableFuture.supplyAsync(() -> session.execute("select * from tbl").one(), executor);
             try
             {
                 session.execute("select * from tbl").one();
