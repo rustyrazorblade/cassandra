@@ -139,9 +139,20 @@ public class SimulatedTime
 
     public static class Delegating implements ClockAndMonotonicClock
     {
+        // set when a simulation closes; from then on every thread gets real time
+        private static volatile boolean timePermitted;
+
         final Disabled disabled = new Disabled();
+
+        public static void permitTime()
+        {
+            timePermitted = true;
+        }
+
         private ClockAndMonotonicClock check()
         {
+            if (timePermitted)
+                return disabled;
             Thread thread = Thread.currentThread();
             if (thread instanceof InterceptibleThread)
             {
