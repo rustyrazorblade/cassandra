@@ -47,8 +47,10 @@ import static org.apache.cassandra.simulator.asm.Flag.NO_PROXY_METHODS;
 import static org.apache.cassandra.simulator.asm.Flag.SYSTEM_CLOCK;
 import static org.apache.cassandra.simulator.asm.InterceptClasses.BYTECODE_VERSION;
 import static org.objectweb.asm.Opcodes.ALOAD;
+import static org.objectweb.asm.Opcodes.F_SAME;
 import static org.objectweb.asm.Opcodes.GETFIELD;
 import static org.objectweb.asm.Opcodes.GETSTATIC;
+import static org.objectweb.asm.Opcodes.IFNONNULL;
 import static org.objectweb.asm.Opcodes.INVOKESPECIAL;
 import static org.objectweb.asm.Opcodes.INVOKESTATIC;
 import static org.objectweb.asm.Opcodes.INVOKEVIRTUAL;
@@ -204,7 +206,7 @@ public class InterceptAgent
     }
 
     /**
-     * We want Enum to have a deterministic hashCode() so we simply forward calls to ordinal()
+     * We want Enum to have a deterministic hashCode() so we forward calls to ordinal(), except for JDK enums
      */
     private static byte[] transformEnum(byte[] bytes)
     {
@@ -220,9 +222,21 @@ public class InterceptAgent
             {
                 if (descriptor.equals("()I") && name.equals("hashCode"))
                 {
+                    // JDK enums keep their identity hash: the JDK builds hashed sets of its own enums
+                    // (e.g. AccessFlag.Location) before this agent runs, and a new hash breaks their lookups
+                    Label ordinal = new Label();
                     MethodVisitor visitor = super.visitMethod(access, name, descriptor, signature, exceptions);
                     visitor.visitLabel(new Label());
-                    visitor.visitIntInsn(ALOAD, 0);
+                    visitor.visitVarInsn(ALOAD, 0);
+                    visitor.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Enum", "getDeclaringClass", "()Ljava/lang/Class;", false);
+                    visitor.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Class", "getClassLoader", "()Ljava/lang/ClassLoader;", false);
+                    visitor.visitJumpInsn(IFNONNULL, ordinal);
+                    visitor.visitVarInsn(ALOAD, 0);
+                    visitor.visitMethodInsn(INVOKESTATIC, "java/lang/System", "identityHashCode", "(Ljava/lang/Object;)I", false);
+                    visitor.visitInsn(IRETURN);
+                    visitor.visitLabel(ordinal);
+                    visitor.visitFrame(F_SAME, 0, null, 0, null);
+                    visitor.visitVarInsn(ALOAD, 0);
                     visitor.visitFieldInsn(GETFIELD, "java/lang/Enum", "ordinal", "I");
                     visitor.visitInsn(IRETURN);
                     visitor.visitLabel(new Label());
