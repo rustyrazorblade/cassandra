@@ -321,20 +321,23 @@ public class InterceptAgent
                         else if (version.startsWith("1.8")) { unsafeFieldName = "UNSAFE"; unsafeDescriptor = "Lsun/misc/Unsafe;"; }
                         else throw new AssertionError("Unsupported Java Version");
                     }
+                    // a method owner is a class name, not a field descriptor
+                    String unsafeClassName = Utils.descriptorToClassName(unsafeDescriptor);
 
                     MethodVisitor visitor = super.visitMethod(access, name, descriptor, signature, exceptions);
                     visitor.visitLabel(new Label());
-                    visitor.visitIntInsn(ALOAD, 0);
                     visitor.visitFieldInsn(GETSTATIC, "java/util/concurrent/ThreadLocalRandom", unsafeFieldName, unsafeDescriptor);
                     visitor.visitMethodInsn(INVOKESTATIC, "java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", false);
                     visitor.visitFieldInsn(GETSTATIC, "java/util/concurrent/ThreadLocalRandom", "SEED", "J");
                     visitor.visitMethodInsn(INVOKESTATIC, "org/apache/cassandra/simulator/systems/InterceptorOfSystemMethods$Global", "randomSeed", "()J", false);
-                    visitor.visitMethodInsn(INVOKEVIRTUAL, unsafeDescriptor, "putLong", "(Ljava/lang/Object;JJ)V", false);
+                    visitor.visitMethodInsn(INVOKEVIRTUAL, unsafeClassName, "putLong", "(Ljava/lang/Object;JJ)V", false);
                     visitor.visitFieldInsn(GETSTATIC, "java/util/concurrent/ThreadLocalRandom", unsafeFieldName, unsafeDescriptor);
                     visitor.visitMethodInsn(INVOKESTATIC, "java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", false);
                     visitor.visitFieldInsn(GETSTATIC, "java/util/concurrent/ThreadLocalRandom", "PROBE", "J");
-                    visitor.visitLdcInsn(0);
-                    visitor.visitMethodInsn(INVOKEVIRTUAL, unsafeDescriptor, "putInt", "(Ljava/lang/Object;JI)V", false);
+                    // a fixed non-zero probe: the JDK never leaves a probe at 0 after localInit, and the JDK 25
+                    // ForkJoinPool spins forever on probe 0 (advanceProbe(0) stays 0)
+                    visitor.visitLdcInsn(1);
+                    visitor.visitMethodInsn(INVOKEVIRTUAL, unsafeClassName, "putInt", "(Ljava/lang/Object;JI)V", false);
                     visitor.visitInsn(RETURN);
                     visitor.visitLabel(new Label());
                     visitor.visitMaxs(6, 1);
