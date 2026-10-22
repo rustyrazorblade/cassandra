@@ -20,24 +20,31 @@ package org.apache.cassandra.utils.memory;
 
 import java.lang.ref.PhantomReference;
 import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.MapMaker;
 
 import net.nicoulaj.compilecommand.annotations.Inline;
 
@@ -51,10 +58,8 @@ import org.apache.cassandra.metrics.ThreadLocalCounter;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Shared;
 import org.apache.cassandra.utils.concurrent.Ref;
-import org.apache.cassandra.utils.concurrent.Ref.DirectBufferRef;
 
 import io.netty.util.concurrent.FastThreadLocal;
-import jdk.internal.ref.Cleaner;
 import sun.nio.ch.DirectBuffer;
 
 import static com.google.common.collect.ImmutableList.of;
@@ -138,6 +143,10 @@ public class BufferPool
     private static final Logger logger = LoggerFactory.getLogger(BufferPool.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 15L, TimeUnit.MINUTES);
     private static final ByteBuffer EMPTY_BUFFER = ByteBuffer.allocateDirect(0);
+
+    // With ref tracing on: the Ref of each pooled buffer, keyed by the buffer's attachment
+    private static final ConcurrentMap<ByteBuffer, Ref<Chunk>> TRACED_BUFFERS =
+            REF_TRACE_ENABLED ? new MapMaker().weakKeys().makeMap() : null;
 
     private volatile Debug debug = Debug.NO_OP;
     private volatile DebugLeaks debugLeaks = DebugLeaks.NO_OP;
@@ -473,6 +482,7 @@ public class BufferPool
             }
 
             chunk.acquire(null);
+            MacroChunkIndex.add(chunk);
             macroChunks.add(chunk);
 
             final Chunk callerChunk = new Chunk(this, chunk.get(NORMAL_CHUNK_SIZE));
@@ -546,6 +556,18 @@ public class BufferPool
         // WARNING: if we ever change the size of this, we must update removeFromLocalQueue, and addChunk
         private Chunk chunk0, chunk1, chunk2;
         private int count;
+
+        /** The chunk in this queue whose slab is {@code slab}, or null. */
+        private Chunk withSlab(Object slab)
+        {
+            if (chunk0 != null && chunk0.slab == slab)
+                return chunk0;
+            if (chunk1 != null && chunk1.slab == slab)
+                return chunk1;
+            if (chunk2 != null && chunk2.slab == slab)
+                return chunk2;
+            return null;
+        }
 
         // add a new chunk, if necessary evicting the chunk with the least available memory (returning the evicted chunk)
         private Chunk add(Chunk chunk)
@@ -812,9 +834,22 @@ public class BufferPool
             return tinyPool;
         }
 
+        /**
+         * The chunk that sliced {@code buffer}. Buffers usually come back to the thread that took them,
+         * so this pool's own chunks are checked before the full lookup.
+         */
+        private Chunk parentChunk(ByteBuffer buffer)
+        {
+            Object slab = Chunk.slabOf(buffer);
+            Chunk chunk = chunks.withSlab(slab);
+            if (chunk == null && tinyPool != null)
+                chunk = tinyPool.chunks.withSlab(slab);
+            return chunk != null ? chunk : Chunk.chunkWithSlab(slab);
+        }
+
         public void put(ByteBuffer buffer)
         {
-            Chunk chunk = Chunk.getParentChunk(buffer);
+            Chunk chunk = parentChunk(buffer);
             int size = buffer.capacity();
 
             if (chunk == null)
@@ -880,7 +915,7 @@ public class BufferPool
 
         public void putUnusedPortion(ByteBuffer buffer)
         {
-            Chunk chunk = Chunk.getParentChunk(buffer);
+            Chunk chunk = parentChunk(buffer);
             if (chunk == null)
             {
                 // unpooled buffers are not shrunk; put() releases their full capacity
@@ -989,6 +1024,7 @@ public class BufferPool
             ByteBuffer buffer = chunk.slab;
             Chunk parentChunk = Chunk.getParentChunk(buffer);
             assert parentChunk != null;  // tiny chunk always has a parent chunk
+            parentChunk.removeChild(chunk);
             put(buffer, parentChunk);
         }
 
@@ -1094,6 +1130,110 @@ public class BufferPool
         }
     }
 
+    /**
+     * Finds the macro chunk that contains an address, for every pool. Macro chunks are found by the
+     * {@code MACRO_CHUNK_SIZE} sized block of address space where they start; at most one macro chunk
+     * starts in each block. Readers take no lock. Writers copy the table, which only happens when a
+     * macro chunk is allocated or, in tests, freed. Entries are weak so that a pool that is dropped can
+     * be collected.
+     */
+    static final class MacroChunkIndex
+    {
+        private static final int BLOCK_SHIFT = Integer.numberOfTrailingZeros(GlobalPool.MACRO_CHUNK_SIZE);
+        private static final long EMPTY = -1L;
+
+        private static final class Table
+        {
+            final long[] blocks;
+            final WeakReference<Chunk>[] chunks;
+
+            @SuppressWarnings("unchecked")
+            Table(int size)
+            {
+                blocks = new long[size];
+                Arrays.fill(blocks, EMPTY);
+                chunks = new WeakReference[size];
+            }
+
+            Chunk get(long block)
+            {
+                int mask = blocks.length - 1;
+                for (int i = hash(block) & mask; ; i = (i + 1) & mask)
+                {
+                    long b = blocks[i];
+                    if (b == EMPTY)
+                        return null;
+                    if (b == block)
+                        return chunks[i].get();
+                }
+            }
+
+            void put(Chunk chunk)
+            {
+                long block = chunk.baseAddress >>> BLOCK_SHIFT;
+                int mask = blocks.length - 1;
+                int i = hash(block) & mask;
+                while (blocks[i] != EMPTY && blocks[i] != block)
+                    i = (i + 1) & mask;
+                blocks[i] = block;
+                chunks[i] = new WeakReference<>(chunk);
+            }
+        }
+
+        private static volatile Table table = new Table(16);
+
+        private static int hash(long block)
+        {
+            long h = block * 0x9E3779B97F4A7C15L;
+            return (int) (h ^ (h >>> 32));
+        }
+
+        /** The registered macro chunk that contains {@code address}, or null. */
+        static Chunk find(long address)
+        {
+            Table t = table;
+            long block = address >>> BLOCK_SHIFT;
+            Chunk chunk = t.get(block);
+            if (chunk != null && address >= chunk.baseAddress)
+                return chunk;
+            // a macro chunk that starts in the previous block may reach into this one
+            chunk = t.get(block - 1);
+            if (chunk != null && address - chunk.baseAddress < chunk.capacity())
+                return chunk;
+            return null;
+        }
+
+        static synchronized void add(Chunk chunk)
+        {
+            rebuild(chunk, null);
+        }
+
+        static synchronized void remove(Chunk chunk)
+        {
+            rebuild(null, chunk);
+        }
+
+        private static void rebuild(Chunk add, Chunk remove)
+        {
+            Table old = table;
+            List<Chunk> live = new ArrayList<>();
+            for (WeakReference<Chunk> ref : old.chunks)
+            {
+                Chunk chunk = ref == null ? null : ref.get();
+                if (chunk != null && chunk != remove)
+                    live.add(chunk);
+            }
+            if (add != null)
+                live.add(add);
+
+            // keep the table at most a quarter full
+            Table t = new Table(Math.max(16, Integer.highestOneBit(Math.max(1, live.size()) * 4) << 1));
+            for (Chunk chunk : live)
+                t.put(chunk);
+            table = t;
+        }
+    }
+
     private static ByteBuffer allocateDirectAligned(int capacity)
     {
         int align = MemoryUtil.pageSize();
@@ -1133,8 +1273,13 @@ public class BufferPool
      *
      * When we reiceve a release request we work out the position by comparing the buffer
      * address to our base address and we simply release the units.
+     *
+     * Each buffer sliced from a chunk has the chunk's slab as its attachment. The JDK expects every
+     * attachment of a direct buffer to be a direct buffer (the AES/GCM cipher walks them), so the chunk
+     * itself is never attached. The chunk is found from the slab by {@link #getParentChunk}: the macro
+     * chunk by address in {@link MacroChunkIndex}, then the chunks inside it through {@link #children}.
      */
-    final static class Chunk implements DirectBuffer
+    final static class Chunk
     {
         enum Status
         {
@@ -1162,6 +1307,12 @@ public class BufferPool
                 AtomicReferenceFieldUpdater.newUpdater(Chunk.class, Status.class, "status");
         private volatile Status status = Status.IN_USE;
 
+        // Chunks sliced from this chunk, by the unit where their slab starts: normal chunks in a macro
+        // chunk, tiny chunks in a normal chunk. Created on first use and kept when the chunk is recycled.
+        private volatile AtomicReferenceArray<Chunk> children;
+        private static final AtomicReferenceFieldUpdater<Chunk, AtomicReferenceArray> childrenUpdater =
+                AtomicReferenceFieldUpdater.newUpdater(Chunk.class, AtomicReferenceArray.class, "children");
+
         @VisibleForTesting
         Object debugAttachment;
 
@@ -1173,6 +1324,8 @@ public class BufferPool
             this.shift = recycle.shift;
             this.freeSlots = -1L;
             this.recycler = recycle.recycler;
+            this.children = recycle.children;
+            registerWithParent();
         }
 
         Chunk(Recycler recycler, ByteBuffer slab)
@@ -1187,24 +1340,49 @@ public class BufferPool
             this.shift = 31 & (Integer.numberOfTrailingZeros(slab.capacity() / 64));
             // -1 means all free whilst 0 means all in use
             this.freeSlots = slab.capacity() == 0 ? 0L : -1L;
+            registerWithParent();
         }
 
-        @Override
-        public long address()
+        /**
+         * If the slab was sliced from another chunk, record this chunk in that chunk, replacing
+         * the chunk it was recycled from.
+         */
+        private void registerWithParent()
         {
-            return baseAddress;
+            Chunk parent = getParentChunk(slab);
+            if (parent == null)
+                return;
+
+            AtomicReferenceArray<Chunk> c = parent.children;
+            if (c == null)
+            {
+                c = new AtomicReferenceArray<>(64);
+                if (!childrenUpdater.compareAndSet(parent, null, c))
+                    c = parent.children;
+            }
+            c.set(parent.unitOf(baseAddress), this);
         }
 
-        @Override
-        public Object attachment()
+        /** Called before the slab of a tiny chunk is given back to its parent. */
+        void removeChild(Chunk child)
         {
-            return MemoryUtil.getAttachment(slab);
+            boolean removed = children.compareAndSet(unitOf(child.baseAddress), child, null);
+            assert removed : "Chunk " + child + " was not a child of " + this;
         }
 
-        @Override
-        public Cleaner cleaner()
+        /** The chunk sliced from this chunk whose slab starts at {@code address}, if any. */
+        private Chunk childAt(long address)
         {
-            return null;
+            AtomicReferenceArray<Chunk> c = children;
+            if (c == null)
+                return null;
+            long unit = (address - baseAddress) >>> shift;
+            return unit < 64 ? c.getAcquire((int) unit) : null;
+        }
+
+        private int unitOf(long address)
+        {
+            return (int) ((address - baseAddress) >>> shift);
         }
 
         /**
@@ -1313,29 +1491,55 @@ public class BufferPool
         }
 
         /**
-         * We stash the chunk in the attachment of a buffer
-         * that was returned by get(), this method simply
-         * retrives the chunk that sliced a buffer, if any.
+         * Returns the chunk that sliced a buffer returned by get(), if any. The buffer's attachment is
+         * the chunk's slab. With ref tracing on there is one more buffer in between, see {@link #setAttachment}.
          */
         static Chunk getParentChunk(ByteBuffer buffer)
         {
-            Object attachment = MemoryUtil.getAttachment(buffer);
-
-            if (attachment instanceof Chunk)
-                return (Chunk) attachment;
-
-            if (attachment instanceof DirectBufferRef)
-                return ((DirectBufferRef<Chunk>) attachment).get();
-
-            return null;
+            return chunkWithSlab(slabOf(buffer));
         }
 
+        /** The slab a pooled buffer was sliced from, or some other object if the buffer is not pooled. */
+        static Object slabOf(ByteBuffer buffer)
+        {
+            Object attachment = MemoryUtil.getAttachment(buffer);
+            if (REF_TRACE_ENABLED && attachment instanceof ByteBuffer && isExactlyDirect((ByteBuffer) attachment))
+                attachment = MemoryUtil.getAttachment((ByteBuffer) attachment);
+            return attachment;
+        }
+
+        static Chunk chunkWithSlab(Object attachment)
+        {
+            if (!(attachment instanceof ByteBuffer) || !isExactlyDirect((ByteBuffer) attachment))
+                return null;
+
+            ByteBuffer slab = (ByteBuffer) attachment;
+            long address = MemoryUtil.getAddress(slab);
+            Chunk chunk = MacroChunkIndex.find(address);
+            // at most three levels: macro, normal and tiny chunks
+            while (chunk != null && chunk.slab != slab)
+                chunk = chunk.childAt(address);
+            return chunk;
+        }
+
+        /**
+         * With ref tracing on, each buffer gets its own attachment: a view of the same memory whose
+         * attachment is the slab. Its Ref is kept in {@link #TRACED_BUFFERS}, which holds the view weakly,
+         * so a buffer that is dropped without being put back is reported as a leak.
+         */
         void setAttachment(ByteBuffer buffer)
         {
             if (REF_TRACE_ENABLED)
-                MemoryUtil.setAttachment(buffer, new DirectBufferRef<>(this, null));
+            {
+                ByteBuffer view = MemoryUtil.duplicateDirectByteBuffer(buffer, MemoryUtil.getHollowDirectByteBuffer());
+                MemoryUtil.setAttachment(view, slab);
+                TRACED_BUFFERS.put(view, new Ref<>(this, null));
+                MemoryUtil.setAttachment(buffer, view);
+            }
             else
-                MemoryUtil.setAttachment(buffer, this);
+            {
+                MemoryUtil.setAttachment(buffer, slab);
+            }
         }
 
         boolean releaseAttachment(ByteBuffer buffer)
@@ -1345,7 +1549,12 @@ public class BufferPool
                 return false;
 
             if (REF_TRACE_ENABLED)
-                ((DirectBufferRef<Chunk>) attachment).release();
+            {
+                Ref<Chunk> ref = TRACED_BUFFERS.remove(attachment);
+                if (ref == null)
+                    throw new IllegalStateException("Attempted to release a reference that has already been released");
+                ref.release();
+            }
 
             return true;
         }
@@ -1565,6 +1774,7 @@ public class BufferPool
                 parent.free(slab);
             else
             {
+                MacroChunkIndex.remove(this);
                 // slab may be an aligned slice from allocateDirectAligned(); clean the root allocation
                 ByteBuffer attachment = (ByteBuffer) ((DirectBuffer) slab).attachment();
                 MemoryUtil.clean(attachment != null ? attachment : slab);
@@ -1621,6 +1831,13 @@ public class BufferPool
     public void shutdownLocalCleaner(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
     {
         shutdownAndWait(timeout, unit, of(localPoolCleaner));
+    }
+
+    /** With ref tracing on, the number of pooled buffers and chunk slabs that hold a Ref; otherwise 0. */
+    @VisibleForTesting
+    public static int tracedBufferCount()
+    {
+        return REF_TRACE_ENABLED ? TRACED_BUFFERS.size() : 0;
     }
 
     @VisibleForTesting

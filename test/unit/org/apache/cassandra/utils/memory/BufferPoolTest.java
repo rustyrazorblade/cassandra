@@ -29,15 +29,20 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.collect.Iterables;
+import com.google.common.util.concurrent.Uninterruptibles;
 
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.utils.concurrent.Ref;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -1069,6 +1074,85 @@ public class BufferPoolTest
         bufferPool.put(buffer);
 
         assertEquals(0, bufferPool.usedSizeInBytes());
+    }
+
+    @Test
+    public void testAttachmentsAreDirectBuffers()
+    {
+        // the JDK AES/GCM cipher casts each attachment of a direct buffer to java.nio.Buffer
+        for (int size : new int[]{ 64, 4096, BufferPool.NORMAL_CHUNK_SIZE })
+        {
+            ByteBuffer buffer = bufferPool.get(size, BufferType.OFF_HEAP);
+            int depth = 0;
+            Object attachment = MemoryUtil.getAttachment(buffer);
+            assertNotNull(attachment);
+            while (attachment != null)
+            {
+                assertTrue("attachment " + attachment.getClass(), attachment instanceof ByteBuffer);
+                assertTrue(MemoryUtil.isExactlyDirect((ByteBuffer) attachment));
+                attachment = MemoryUtil.getAttachment((ByteBuffer) attachment);
+                assertTrue(++depth < 10);
+            }
+            bufferPool.put(buffer);
+        }
+    }
+
+    @Test
+    public void testParentChunkOfDuplicatesAndOtherBuffers()
+    {
+        ByteBuffer normal = bufferPool.get(4096, BufferType.OFF_HEAP);
+        ByteBuffer tiny = bufferPool.get(64, BufferType.OFF_HEAP);
+        BufferPool.Chunk normalChunk = BufferPool.Chunk.getParentChunk(normal);
+        BufferPool.Chunk tinyChunk = BufferPool.Chunk.getParentChunk(tiny);
+        assertNotNull(normalChunk);
+        assertNotNull(tinyChunk);
+        assertNotSame(normalChunk, tinyChunk);
+        assertEquals(BufferPool.NORMAL_CHUNK_SIZE, normalChunk.capacity());
+        assertEquals(BufferPool.TINY_CHUNK_SIZE, tinyChunk.capacity());
+
+        // JDK views share the attachment, so they resolve to the same chunk
+        assertSame(normalChunk, BufferPool.Chunk.getParentChunk(normal.duplicate()));
+        assertSame(normalChunk, BufferPool.Chunk.getParentChunk(normal.slice(16, 32)));
+        assertSame(tinyChunk, BufferPool.Chunk.getParentChunk(tiny.duplicate()));
+
+        // buffers not sliced by a chunk have no parent chunk
+        ByteBuffer direct = ByteBuffer.allocateDirect(4096);
+        assertNull(BufferPool.Chunk.getParentChunk(direct));
+        assertNull(BufferPool.Chunk.getParentChunk(direct.slice(0, 64)));
+        ByteBuffer hollow = MemoryUtil.getHollowDirectByteBuffer();
+        MemoryUtil.duplicateDirectByteBuffer(normal, hollow);
+        MemoryUtil.setAttachment(hollow, normal);
+        assertNull(BufferPool.Chunk.getParentChunk(hollow));
+
+        bufferPool.put(tiny);
+        bufferPool.put(normal);
+        assertEquals(0, bufferPool.usedSizeInBytes());
+    }
+
+    @Test
+    public void testDroppedBufferIsReportedAsLeak()
+    {
+        Assume.assumeTrue("needs -Dcassandra.debugrefcount=true", Ref.TRACE_ENABLED);
+        AtomicInteger leaks = new AtomicInteger();
+        Ref.setOnLeak(state -> leaks.incrementAndGet());
+        try
+        {
+            // drop a pooled buffer without putting it back
+            bufferPool.get(4096, BufferType.OFF_HEAP);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+            while (leaks.get() == 0 && System.nanoTime() < deadline)
+            {
+                System.gc();
+                // a put and get on the pool lets the traced map drop entries whose keys were collected
+                bufferPool.put(bufferPool.get(64, BufferType.OFF_HEAP));
+                Uninterruptibles.sleepUninterruptibly(100, TimeUnit.MILLISECONDS);
+            }
+            assertEquals(1, leaks.get());
+        }
+        finally
+        {
+            Ref.setOnLeak(null);
+        }
     }
 
     private BufferPool.Chunk allocate(int num, int bufferSize, List<ByteBuffer> buffers)
