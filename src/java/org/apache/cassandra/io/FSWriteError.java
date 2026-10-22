@@ -41,7 +41,7 @@ public class FSWriteError extends FSError
 
     public FSWriteError(Throwable cause)
     {
-        this(cause, new File(""));
+        super(null, cause);
     }
 
     public FSWriteError(String message, Throwable cause, Path path)
@@ -61,6 +61,6 @@ public class FSWriteError extends FSError
 
     public FSWriteError(String message, Throwable cause)
     {
-        this(message, cause, new File(""));
+        super(message, cause);
     }
 }

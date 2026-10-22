@@ -25,7 +25,18 @@ import org.apache.cassandra.io.util.File;
 public abstract class FSError extends IOError
 {
     final String message;
+    /** The path of the file the error is about, or null if the error has no path */
     public final String path;
+
+    /**
+     * An error that has no path.
+     */
+    public FSError(String message, Throwable cause)
+    {
+        super(cause);
+        this.message = message;
+        this.path = null;
+    }
 
     public FSError(Throwable cause, File path)
     {
@@ -76,6 +87,7 @@ public abstract class FSError extends IOError
     @Override
     public String toString()
     {
-        return getClass().getSimpleName() + (message != null ? ' ' + message : "") + (path != null ? " in " + path : "");
+        // An error with no path prints " in " with nothing after it, as it did when the path was empty.
+        return getClass().getSimpleName() + (message != null ? ' ' + message : "") + " in " + (path != null ? path : "");
     }
 }

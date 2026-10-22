@@ -19,6 +19,7 @@
 package org.apache.cassandra.service;
 
 import java.nio.file.FileStore;
+import java.nio.file.Path;
 import java.util.Set;
 
 import com.google.common.collect.ImmutableSet;
@@ -103,10 +104,11 @@ public class DefaultDiskErrorsHandler implements DiskErrorsHandler
                 }
 
                 // for both read and write errors mark the path as unwritable.
-                DisallowedDirectories.maybeMarkUnwritable(new File(e.path));
+                File path = errorPath(e);
+                DisallowedDirectories.maybeMarkUnwritable(path);
                 if (e instanceof FSReadError && shouldMaybeRemoveData(e))
                 {
-                    File directory = DisallowedDirectories.maybeMarkUnreadable(new File(e.path));
+                    File directory = DisallowedDirectories.maybeMarkUnreadable(path);
                     if (directory != null)
                         Keyspace.removeUnreadableSSTables(directory);
                 }
@@ -117,6 +119,15 @@ public class DefaultDiskErrorsHandler implements DiskErrorsHandler
             default:
                 throw new IllegalStateException();
         }
+    }
+
+    /**
+     * An error with no path gives a File with no path.  It matches no directory, but marking it still
+     * bumps the disallowed directories version, as it always has.
+     */
+    private static File errorPath(FSError e)
+    {
+        return e.path == null ? new File((Path) null) : new File(e.path);
     }
 
     @Override

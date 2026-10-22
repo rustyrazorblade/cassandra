@@ -33,9 +33,12 @@ import org.junit.runners.Parameterized;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.DisallowedDirectories;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.FSReadError;
+import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.JOIN_RING;
@@ -110,6 +113,31 @@ public class DefaultFSErrorHandlerTest
         DatabaseDescriptor.setDiskFailurePolicy(testDiskPolicy);
         handler.handleFSError(new FSReadError(new IOException(), "blah"));
         assertEquals(gossipRunningFSError, Gossiper.instance.isEnabled());
+    }
+
+    @Test
+    public void testFSErrorsWithoutPath()
+    {
+        DatabaseDescriptor.setDiskFailurePolicy(testDiskPolicy);
+        assertFSErrorWithoutPath(new FSWriteError(new IOException()));
+        assertFSErrorWithoutPath(new FSReadError("msg", new IOException()));
+    }
+
+    private void assertFSErrorWithoutPath(FSError error)
+    {
+        StorageService.instance.startGossiping();
+        DisallowedDirectories.clearUnwritableUnsafe();
+        int version = DisallowedDirectories.getDirectoriesVersion();
+
+        handler.handleFSError(error);
+
+        assertEquals(gossipRunningFSError, Gossiper.instance.isEnabled());
+        // best_effort marks the error's directory as unwritable even when the error has no path,
+        // and that bumps the version that tells disk boundaries to refresh.
+        if (testDiskPolicy == Config.DiskFailurePolicy.best_effort)
+            assertTrue(DisallowedDirectories.getDirectoriesVersion() > version);
+        else
+            assertEquals(version, DisallowedDirectories.getDirectoriesVersion());
     }
 
     @Test

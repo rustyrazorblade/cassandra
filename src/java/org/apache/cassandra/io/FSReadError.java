@@ -56,6 +56,6 @@ public class FSReadError extends FSError
 
     public FSReadError(String message, Throwable cause)
     {
-        this(message, cause, new File(""));
+        super(message, cause);
     }
 }
