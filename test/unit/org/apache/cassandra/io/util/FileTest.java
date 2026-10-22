@@ -84,7 +84,7 @@ public class FileTest
         Files.createSymbolicLink(nonEmptySubdirLink.toPath(), nonEmptySubdir.toPath());
         new java.io.File(nonEmptySubdir, "something").createNewFile(); //checkstyle: permit this instantiation
 
-        testEquivalence("");
+        testNoPathEquivalence(notExists);
 
         List<Runnable> setup = ImmutableList.of(
             () -> {},
@@ -119,6 +119,52 @@ public class FileTest
         nonEmptySubdir.delete();
         nonEmptySubdirLink.delete();
         dir.setReadable(true);
+    }
+
+    /**
+     * JDK 24 (JDK-8024695) made {@code java.io.File("")} mean the current directory.  Our {@code File("")} still
+     * means no file, so file system calls on it are compared with a {@code java.io.File} that does not exist.
+     * The path names of the empty path did not change and are still compared with {@code java.io.File("")}.
+     */
+    private void testNoPathEquivalence(java.io.File notExists) throws IOException
+    {
+        testEquivalence("", java.io.File::getPath, File::path);
+        testEquivalence("", java.io.File::isAbsolute, File::isAbsolute);
+        testEquivalence("", java.io.File::getAbsolutePath, File::absolutePath);
+        testEquivalence("", java.io.File::getCanonicalPath, File::canonicalPath);
+        testEquivalence("", java.io.File::getParent, File::parentPath);
+        testEquivalence("", java.io.File::toPath, File::toPath);
+
+        Assert.assertFalse(notExists.exists());
+        testEquivalence(notExists, "", f -> f.lastModified() / 1000, f -> f.lastModified() / 1000);
+        testEquivalence(notExists, "", java.io.File::length, File::length);
+        testEquivalence(notExists, "", java.io.File::canExecute, File::isExecutable);
+        testEquivalence(notExists, "", java.io.File::canRead, File::isReadable);
+        testEquivalence(notExists, "", java.io.File::canWrite, File::isWritable);
+        testEquivalence(notExists, "", java.io.File::exists, File::exists);
+        testEquivalence(notExists, "", java.io.File::isDirectory, File::isDirectory);
+        testEquivalence(notExists, "", java.io.File::isFile, File::isFile);
+        testEquivalence(notExists, "", java.io.File::list, File::tryListNames);
+        testEquivalence(notExists, "", java.io.File::listFiles, File::tryList);
+        for (boolean value : new boolean[]{ true, false })
+        {
+            testEquivalence(notExists, "", f -> f.setReadable(value), f -> f.trySetReadable(value));
+            testEquivalence(notExists, "", f -> f.setWritable(value), f -> f.trySetWritable(value));
+            testEquivalence(notExists, "", f -> f.setExecutable(value), f -> f.trySetExecutable(value));
+        }
+        testEquivalence(notExists, "", java.io.File::delete, File::tryDelete);
+        testTryVsConfirm(notExists, "", java.io.File::delete, File::delete, (f, s) -> {});
+
+        // Creating a file or directory at no path fails, as it did for java.io.File("") before JDK 24.
+        Assert.assertFalse(new File("").tryCreateDirectory());
+        Assert.assertFalse(new File("").tryCreateDirectories());
+        Assertions.assertThatThrownBy(() -> new File("").createFileIfNotExists()).isInstanceOf(IllegalStateException.class);
+        Assert.assertFalse(notExists.exists());
+
+        // The absolute and canonical forms of the empty path are the current directory.
+        java.io.File currentDirectory = new java.io.File("."); //checkstyle: permit this instantiation
+        testBasic(currentDirectory.getAbsoluteFile().getParent());
+        testBasic(currentDirectory.getCanonicalPath());
     }
 
     private static String nonAbsolute(java.io.File file)
@@ -226,7 +272,19 @@ public class FileTest
 
     private <T> void testEquivalence(String path, IOFn<java.io.File, T> canonical, IOFn<File, T> test, IOBiConsumer<java.io.File, Boolean> afterEach)
     {
-        java.io.File file = new java.io.File(path); //checkstyle: permit this instantiation
+        testEquivalence(new java.io.File(path), path, canonical, test, afterEach); //checkstyle: permit this instantiation
+    }
+
+    private <T> void testEquivalence(java.io.File file, String path, IOFn<java.io.File, T> canonical, IOFn<File, T> test)
+    {
+        testEquivalence(file, path, canonical, test, (f, ignore) -> {});
+    }
+
+    /**
+     * Compares {@code canonical} applied to {@code file} with {@code test} applied to {@code new File(path)}
+     */
+    private <T> void testEquivalence(java.io.File file, String path, IOFn<java.io.File, T> canonical, IOFn<File, T> test, IOBiConsumer<java.io.File, Boolean> afterEach)
+    {
         Object expect;
         try
         {
@@ -262,7 +320,11 @@ public class FileTest
     }
     private void testTryVsConfirm(String path, Predicate<java.io.File> canonical, IOConsumer<File> test, IOBiConsumer<java.io.File, Boolean> afterEach)
     {
-        java.io.File file = new java.io.File(path); //checkstyle: permit this instantiation
+        testTryVsConfirm(new java.io.File(path), path, canonical, test, afterEach); //checkstyle: permit this instantiation
+    }
+
+    private void testTryVsConfirm(java.io.File file, String path, Predicate<java.io.File> canonical, IOConsumer<File> test, IOBiConsumer<java.io.File, Boolean> afterEach)
+    {
         boolean expect = canonical.test(file);
         try { afterEach.accept(file, expect); } catch (IOException e) { throw new AssertionError(e); }
         boolean actual;
@@ -337,7 +399,7 @@ public class FileTest
     public void testAncestry()
     {
         Assert.assertTrue(new File("somewhere/../").isAncestorOf(new File("somewhere")));
-        Assert.assertTrue(new File("../").isAncestorOf(new File("")));
+        Assert.assertTrue(new File("../").isAncestorOf(new File(".")));
     }
 
     @Test
