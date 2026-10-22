@@ -1260,8 +1260,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             try (CapturingOutput output = new CapturingOutput();
                  DTestNodeTool nodetool = new DTestNodeTool(withNotifications, output.delegate))
             {
-                // stop System.exit in a command from ending the JVM, and read its exit code instead
-                SystemExitTrap.start();
+                // stop System.exit in a command from ending the JVM, and read its exit code instead.  Trap this
+                // thread only: if the command never returns, the test runner must still be able to exit.
+                SystemExitTrap.startOnThisThread();
 
                 int rc;
                 try
@@ -1274,7 +1275,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 }
                 finally
                 {
-                    SystemExitTrap.stop();
+                    SystemExitTrap.stopOnThisThread();
                 }
                 return new NodeToolResult(commandAndArgs, rc,
                                           new ArrayList<>(nodetool.notifications.notifications),
