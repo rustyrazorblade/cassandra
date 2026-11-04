@@ -170,6 +170,10 @@ New features
       bytes, as before. When async_compaction_writer_enabled is true and background_write_disk_access_mode is
       direct, compaction writes skip the trickle_fsync per-interval sync; the final sync still runs.
       See CASSANDRA-21655.
+    - The cost of a schema change no longer grows with the number of tables in the cluster. A new cassandra.yaml
+      property, schema_flush_coalescing_window (default 1000ms), flushes the system_schema tables at most once per
+      window instead of synchronously on every schema change, so a burst of DDL statements pays for a single flush.
+      Set it to 0ms to restore the previous synchronous behaviour. (CASSANDRA-21664)
 Upgrading
 ---------
     - memtable_offheap_space: 0 is now rejected at startup when memtable_allocation_type is
@@ -251,6 +255,10 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
     return the same value as the address column. This avoids the risk of client connections overwhelming
     DNS. (CASSANDRA-21539)
+    - The tables_warn_threshold guardrail now defaults to 1000 instead of -1 (disabled). Creating a user table beyond
+    that count logs a client and server warning; it does not reject the statement, and tables_fail_threshold stays
+    disabled by default. Each table retains roughly 290KiB of heap on every node, so large table counts are a heap
+    risk. Set tables_warn_threshold to -1 in cassandra.yaml to restore the old behaviour. (CASSANDRA-21664)
 
 Deprecation
 -----------
