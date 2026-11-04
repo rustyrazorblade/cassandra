@@ -745,6 +745,21 @@ public class Config
      */
     public volatile boolean cursor_range_reads_enabled = CURSOR_RANGE_READS_ENABLED.getBoolean();
 
+    /**
+     * Moves compression, checksums and the Data file write of a compressed SSTable onto a writer
+     * thread of its own, for compaction-family operations only (see DataComponent). Experimental;
+     * off by default.
+     */
+    public boolean async_compaction_writer_enabled = false;
+
+    /**
+     * Bytes the async compaction writer may keep in flight per open Data file, before the compaction
+     * thread waits for the writer thread. The number of chunk slots is derived from this and the
+     * table's chunk_length_in_kb, with a minimum of two, so the byte budget stays fixed regardless of
+     * the chunk size. Validated to 1MiB-256MiB when the option is on.
+     */
+    public DataStorageSpec.IntMebibytesBound async_compaction_writer_buffer = new DataStorageSpec.IntMebibytesBound("4MiB");
+
     public volatile boolean use_statements_enabled = true;
 
     /**

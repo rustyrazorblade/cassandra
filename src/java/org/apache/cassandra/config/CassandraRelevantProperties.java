@@ -655,6 +655,8 @@ public enum CassandraRelevantProperties
     TEST_ANTICOMPACTION_BURN_RANGES("cassandra.test.anticompaction_burn_ranges", "256"),
     TEST_ANTICOMPACTION_BURN_ROWS("cassandra.test.anticompaction_burn_rows", "100000"),
     TEST_ANTICOMPACTION_BURN_SSTABLES("cassandra.test.anticompaction_burn_sstables", "4"),
+    /** Rows written by AsyncCompactionWriterBurnTest. */
+    TEST_ASYNC_COMPACTION_WRITER_BURN_ROWS("cassandra.test.async_compaction_writer.burn_rows", "100000"),
     TEST_BBFAILHELPER_ENABLED("test.bbfailhelper.enabled"),
     TEST_BLOB_SHARED_SEED("cassandra.test.blob.shared.seed", "42"),
     TEST_BYTEMAN_TRANSFORMATIONS_DEBUG("cassandra.test.byteman.transformations.debug"),

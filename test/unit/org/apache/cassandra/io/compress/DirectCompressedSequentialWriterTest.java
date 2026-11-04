@@ -33,10 +33,14 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+
+import com.google.common.collect.ImmutableMap;
 
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -48,6 +52,7 @@ import accord.utils.Gen;
 import accord.utils.Gens;
 import accord.utils.RandomSource;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -65,6 +70,7 @@ import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.utils.concurrent.Transactional;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -76,6 +82,7 @@ import static org.apache.cassandra.schema.CompressionParams.DEFAULT_CHUNK_LENGTH
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -430,6 +437,84 @@ public class DirectCompressedSequentialWriterTest
             // doPreCleanup frees and nulls writeBuffer even on the abort path.
             assertNull("writeBuffer must be released by doPreCleanup on abort", writerRef.writeBuffer());
         }));
+    }
+
+    /**
+     * On abort while the writer thread is stuck mid-compress, doPreCleanup must NOT free writeBuffer.
+     * The thread can still be inside writeToAlignedBuffer (a put into writeBuffer) or a channel write
+     * on it, and freeing the native buffer there faults the JVM. The parent already guards its own
+     * buffers this way: it quiesces first and, when the thread will not stop, frees nothing and only
+     * closes the channel. This test holds the writer inside the first compress, aborts, and asserts
+     * the abort does not fault, the pipeline is still running, the channel is closed, and writeBuffer
+     * was left alone. It then releases the writer and lets it settle. A cleanup that freed writeBuffer
+     * before the quiesce would leave it null here, and the released writer would touch freed memory.
+     */
+    @Test
+    public void abortWithStuckWriterFreesNoBuffersAndClosesChannel() throws Exception
+    {
+        CompressionParams params = faultyParams();
+        int chunk = params.chunkLength();
+        int asyncBytes = 4 * chunk;   // asyncBytes > 0 gives the writer a pipeline with a small pool
+
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch arrived = new CountDownLatch(1);
+        FaultyCompressor.blockAt(1, release, arrived);   // hold the writer inside the first compress
+
+        // Shorten the quiesce timeout so the abort exercises the join-timeout path in milliseconds
+        // rather than the 30s production default.
+        long savedQuiesce = AsyncChunkPipeline.quiesceMillis;
+        AsyncChunkPipeline.quiesceMillis = 200;
+
+        File data = FileUtils.createTempFile("stuckWriter", ".db");
+        File meta = new File(data.absolutePath() + ".metadata");
+
+        DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
+        data, meta, null, SequentialWriterOption.DEFAULT, params, newCollector(), null, asyncBytes);
+        try
+        {
+            // Two full chunks: the first is flushed to the pipeline and picked up by the writer, which
+            // then blocks in compress; the second stays buffered. Random bytes keep each chunk full.
+            byte[] payload = new byte[chunk * 2];
+            new Random(7).nextBytes(payload);
+            writer.write(payload);
+
+            assertTrue("writer thread never reached the blocking compress",
+                       arrived.await(10, TimeUnit.SECONDS));
+
+            assertTrue("writer thread should be running while stuck", writer.pipeline.stillRunning());
+            assertNotNull("writeBuffer must exist before abort", writer.writeBuffer());
+            assertTrue("channel should be open before abort", writer.isOpen());
+
+            Throwable result = writer.abort(null);
+
+            assertNull("abort with a stuck writer must not fault: " + result, result);
+            assertTrue("the stuck writer must still be running after a timed-out quiesce",
+                       writer.pipeline.stillRunning());
+            assertNotNull("writeBuffer must NOT be freed while the writer thread may still touch it",
+                          writer.writeBuffer());
+            assertFalse("abort must close the channel so the stuck writer's next write fails", writer.isOpen());
+            // The writer adds the chunk offset when it resumes, so the offsets must still be allocated.
+            assertNotEquals("the chunk offsets must not be freed while the writer may still add one",
+                            Transactional.AbstractTransactional.State.ABORTED, writer.metadataWriter.state());
+        }
+        finally
+        {
+            release.countDown();
+            Util.spinUntilTrue(() -> !writer.pipeline.stillRunning(), 30, TimeUnit.SECONDS);
+            Util.spinUntilTrue(() -> writer.metadataWriter.state() == Transactional.AbstractTransactional.State.ABORTED,
+                               30, TimeUnit.SECONDS);
+            AsyncChunkPipeline.quiesceMillis = savedQuiesce;
+            FaultyCompressor.reset();
+            data.tryDelete();
+            meta.tryDelete();
+        }
+    }
+
+    /** Builds params by class name so CompressionParams instantiates FaultyCompressor as production would. */
+    private static CompressionParams faultyParams()
+    {
+        return new CompressionParams(FaultyCompressor.class.getName(), ImmutableMap.of(),
+                                     DEFAULT_CHUNK_LENGTH, CompressionParams.DEFAULT_MIN_COMPRESS_RATIO);
     }
 
     @Test
@@ -1420,23 +1505,42 @@ public class DirectCompressedSequentialWriterTest
     @Test
     public void testWriteFailureMidStreamThrowsFSWriteErrorAndAbortsCleanly() throws Exception
     {
+        writeFaultSweep(60, false);
+    }
+
+    /**
+     * The same faults with the async pipeline: the channel write then fails on the writer thread.
+     * The error must still reach the producer with its cause, and the abort must stop the thread and
+     * balance the direct buffer gauge.
+     */
+    @Test
+    public void testWriteFailureOnTheAsyncWriterThreadAbortsCleanly() throws Exception
+    {
+        writeFaultSweep(40, true);
+    }
+
+    private void writeFaultSweep(int examples, boolean async) throws Exception
+    {
         AtomicBoolean anyFaultFired = new AtomicBoolean();
         // Floor-sized buffer maximizes mid-stream channel writes, so most fault points land.
         withDirectWriteBufferSize(1, () ->
-            qt().withSeed(seed).withExamples(60).forAll(Gens.random()).check(rs -> {
+            qt().withSeed(seed).withExamples(examples).forAll(Gens.random()).check(rs -> {
                 int blockSize = rs.pickInt(8, 16, 64, 512);
                 CompressionParams params = paramsForKind(rs.pick(CompressorKind.values()), rs.pickInt(1024, 2048, 4096));
                 byte[] payload = new byte[rs.nextInt(1, 64 * 1024 + 1)];
                 rs.nextBytes(payload);
                 int failOnWrite = rs.nextInt(1, 9);
-                runWriteFaultExample(blockSize, params, payload, failOnWrite, anyFaultFired);
+                long gaugeBefore = StorageMetrics.directWriteBufferBytes.getCount();
+                runWriteFaultExample(blockSize, params, payload, failOnWrite, async ? 4 * params.chunkLength() : 0, anyFaultFired);
+                assertEquals("direct buffer gauge did not balance after the abort",
+                             gaugeBefore, StorageMetrics.directWriteBufferBytes.getCount());
             }));
         assertTrue("no example fired its injected write fault; the sweep degraded to all-success",
                    anyFaultFired.get());
     }
 
     private void runWriteFaultExample(int blockSize, CompressionParams params, byte[] payload,
-                                      int failOnWrite, AtomicBoolean anyFaultFired) throws Exception
+                                      int failOnWrite, int asyncBytes, AtomicBoolean anyFaultFired) throws Exception
     {
         byte[] standardBytes = standardWriterBytes(payload, params);
 
@@ -1455,9 +1559,11 @@ public class DirectCompressedSequentialWriterTest
                 SequentialWriterOption abortOnCloseOption = SequentialWriterOption.newBuilder()
                                                                                   .finishOnClose(false)
                                                                                   .build();
+                DirectCompressedSequentialWriter opened;
                 try (DirectCompressedSequentialWriter writer = new DirectCompressedSequentialWriter(
-                     dataFile, metaFile, null, abortOnCloseOption, params, collector, null))
+                     dataFile, metaFile, null, abortOnCloseOption, params, collector, null, asyncBytes))
                 {
+                    opened = writer;
                     channel = installFaultChannel(writer, dataFile).failOnWriteIndex(failOnWrite);
                     try
                     {
@@ -1469,6 +1575,9 @@ public class DirectCompressedSequentialWriterTest
                         observed = e;
                     }
                 }
+
+                if (opened.pipeline != null)
+                    assertFalse("writer thread outlived the writer", opened.pipeline.stillRunning());
 
                 if (channel.faultFired)
                 {

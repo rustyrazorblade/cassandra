@@ -51,6 +51,7 @@ cursor_compaction_enabled: true
 cursor_repair_enabled: true
 cursor_reads_enabled: true
 cursor_range_reads_enabled: true
+async_compaction_writer_enabled: true
 
 background_write_disk_access_mode: direct
 
