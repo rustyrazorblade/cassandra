@@ -1,0 +1,240 @@
+/*
+ * Apache Cassandra — Gradle build (phase 1).
+ *
+ * This build runs ALONGSIDE the Ant build (build.xml). It does not replace it.
+ * Ant remains untouched and keeps working.
+ *
+ * Division of labour in phase 1:
+ *   - Ant does the hard bootstrap: third-party dependency resolution, the
+ *     `accord` submodule build, and source generation (ANTLR CQL parser,
+ *     jflex lexer, and the gen-java class copies).
+ *   - Gradle compiles src/java (+ generated sources), runs tests, and builds
+ *     a tar.gz distribution.
+ *
+ * Native Gradle dependency management (a version catalog) and native code
+ * generation are LATER phases. For now Gradle consumes the jars and generated
+ * sources that Ant produces.
+ */
+
+plugins {
+    id 'java'
+    id 'distribution'
+}
+
+group = 'org.apache.cassandra'
+version = '7.0-SNAPSHOT'
+
+// ---------------------------------------------------------------------------
+// Toolchain
+// ---------------------------------------------------------------------------
+// Cassandra supports JDK 11/17/21 only. This build uses JDK 17.
+//
+// IMPORTANT: do NOT use javac's `--release` flag. Cassandra needs access to
+// sun.misc.Unsafe and other internal APIs that `--release` hides. We set
+// source/target compatibility to 17 instead (below), which does not restrict
+// access to JDK-internal packages.
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+// The JDK 17 home used for the Ant sub-steps. The PATH default here is JDK 25,
+// which Cassandra rejects, so every Ant call overrides JAVA_HOME with this.
+def jdk17Home = '/Users/jonathan.haddad/.sdkman/candidates/java/17.0.19-amzn'
+
+// The same JDK-internal exports Ant passes to javac. Needed to compile against
+// sun.misc.Unsafe, sun.nio.ch, and the RMI internals Cassandra uses.
+def jdkInternalExports = [
+    '--add-exports', 'java.rmi/sun.rmi.registry=ALL-UNNAMED',
+    '--add-exports', 'java.rmi/sun.rmi.transport.tcp=ALL-UNNAMED',
+    '--add-exports', 'java.base/jdk.internal.ref=ALL-UNNAMED',
+    '--add-exports', 'java.base/sun.nio.ch=ALL-UNNAMED',
+    '--add-exports', 'java.management/com.sun.jmx.remote.security=ALL-UNNAMED',
+]
+
+// ---------------------------------------------------------------------------
+// Ant bootstrap tasks
+// ---------------------------------------------------------------------------
+// These wrap the existing Ant targets. They run with JAVA_HOME forced to
+// JDK 17. Gradle wires them ahead of compileJava so the jars and generated
+// sources exist before the compiler runs.
+
+// Resolve third-party compile/test jars and build the accord submodule.
+// `ant resolver-dist-lib` also runs resolver-retrieve-build and _build-accord,
+// so it populates build/lib/jars (compile) and build/test/lib/jars (test),
+// and publishes the cassandra-accord jar.
+tasks.register('antResolveDependencies', Exec) {
+    description = 'Resolve third-party jars and build the accord submodule via Ant.'
+    group = 'bootstrap'
+
+    workingDir projectDir
+    environment 'JAVA_HOME', jdk17Home
+    commandLine 'ant', 'resolver-dist-lib'
+
+    // Treat the resolved jar directories as the outputs. If they already hold
+    // jars, Gradle skips this slow step. Delete build/lib/jars to force a redo.
+    outputs.dir layout.buildDirectory.dir('lib/jars')
+    outputs.dir layout.buildDirectory.dir('test/lib/jars')
+    onlyIf {
+        !file("$projectDir/build/lib/jars").exists() ||
+            fileTree("$projectDir/build/lib/jars").filter { it.name.endsWith('.jar') }.empty
+    }
+}
+
+// Generate the ANTLR CQL parser, the jflex lexer, and the gen-java class
+// copies. resolver-init defines the ANTLR/jflex classpath refs the gen targets
+// need, so it must run in the same Ant invocation.
+tasks.register('antGenerateSources', Exec) {
+    description = 'Generate the CQL parser, jflex lexer, and gen-java copies via Ant.'
+    group = 'bootstrap'
+
+    workingDir projectDir
+    environment 'JAVA_HOME', jdk17Home
+    commandLine 'ant', 'resolver-init', 'gen-cql3-grammar', 'generate-jflex-java', 'gen-java-copies'
+
+    // Inputs: the grammar and jflex sources. Output: the generated tree.
+    inputs.dir "$projectDir/src/antlr"
+    inputs.file "$projectDir/src/java/org/apache/cassandra/index/sasi/analyzer/StandardTokenizerImpl.jflex"
+    outputs.dir "$projectDir/src/gen-java"
+
+    // Source generation reads ANTLR/jflex jars, so resolve them first.
+    dependsOn 'antResolveDependencies'
+}
+
+// ---------------------------------------------------------------------------
+// Source sets
+// ---------------------------------------------------------------------------
+// Main sources are src/java plus the generated src/gen-java tree. Resources
+// live in src/resources.
+//
+// The compile classpath is the third-party jars Ant resolved into
+// build/lib/jars (this includes the cassandra-accord jar the accord build
+// published). Building a real version catalog is a later phase.
+sourceSets {
+    main {
+        java {
+            srcDirs = ['src/java', 'src/gen-java']
+        }
+        resources {
+            srcDirs = ['src/resources']
+        }
+        compileClasspath += fileTree(dir: "$projectDir/build/lib/jars", include: '*.jar')
+    }
+    test {
+        java {
+            // Phase 1 proves tests RUN on one small, self-contained class.
+            // Compiling the whole test tree (unit + long + burn + simulator +
+            // microbench + distributed) is a later phase; those roots
+            // cross-reference each other and need extra test-only tooling.
+            srcDirs = ['test/unit']
+            include 'org/apache/cassandra/utils/EstimatedHistogramTest.java'
+        }
+        // Test classpath: the third-party test jars Ant resolved, plus the
+        // compile jars, plus the main output.
+        compileClasspath += fileTree(dir: "$projectDir/build/test/lib/jars", include: '*.jar')
+        compileClasspath += fileTree(dir: "$projectDir/build/lib/jars", include: '*.jar')
+        runtimeClasspath += fileTree(dir: "$projectDir/build/test/lib/jars", include: '*.jar')
+        runtimeClasspath += fileTree(dir: "$projectDir/build/lib/jars", include: '*.jar')
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compilation
+// ---------------------------------------------------------------------------
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'utf-8'
+    // Source/target 17 rather than --release, so JDK-internal APIs stay visible.
+    sourceCompatibility = '17'
+    targetCompatibility = '17'
+    options.compilerArgs += ['-XDignore.symbol.file']
+    options.compilerArgs += jdkInternalExports
+}
+
+// Generated sources must exist before the main compile.
+tasks.named('compileJava') {
+    dependsOn 'antGenerateSources'
+}
+
+// ---------------------------------------------------------------------------
+// Main jar manifest (mirrors the Ant _main-jar manifest)
+// ---------------------------------------------------------------------------
+tasks.named('jar', Jar) {
+    manifest {
+        attributes(
+            'Multi-Release'         : 'true',
+            'Implementation-Title'  : 'Cassandra',
+            'Implementation-Version': project.version,
+            'Implementation-Vendor' : 'Apache',
+        )
+    }
+    from('.') {
+        include 'LICENSE.txt', 'NOTICE.txt'
+        into 'META-INF'
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+// Cassandra runs on JUnit 4; the vintage engine bridges it to the platform.
+// The JUnit jars come from build/test/lib/jars via the test source set above.
+test {
+    useJUnit()
+    // The same JVM opens/exports Ant grants the test JVM on JDK 17.
+    jvmArgs += [
+        '--add-exports', 'java.base/jdk.internal.misc=ALL-UNNAMED',
+        '--add-exports', 'jdk.unsupported/sun.misc=ALL-UNNAMED',
+        '--add-opens',   'java.base/java.lang=ALL-UNNAMED',
+        '--add-opens',   'java.base/java.nio=ALL-UNNAMED',
+        '--add-opens',   'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens',   'java.base/java.util=ALL-UNNAMED',
+        '--add-opens',   'java.base/java.util.concurrent=ALL-UNNAMED',
+    ]
+    testLogging {
+        events 'passed', 'failed', 'skipped'
+        showStandardStreams = false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Distribution (mirrors the Ant bintar layout: bin/, conf/, lib/, tools/)
+// ---------------------------------------------------------------------------
+// The tar.gz is not byte-identical to Ant's; it carries the same top-level
+// layout and contains the built cassandra jar plus its bin/conf/lib.
+distributions {
+    main {
+        distributionBaseName = 'apache-cassandra'
+        contents {
+            // The cassandra jar and every third-party jar go under lib/.
+            from(tasks.named('jar')) {
+                into 'lib'
+            }
+            from("$projectDir/build/lib/jars") {
+                into 'lib'
+                include '*.jar'
+            }
+            // Runtime scripts, config, and tools mirror the committed tree.
+            from("$projectDir/bin") {
+                into 'bin'
+            }
+            from("$projectDir/conf") {
+                into 'conf'
+            }
+            from("$projectDir/tools/bin") {
+                into 'tools/bin'
+            }
+        }
+    }
+}
+
+// distTar (from the distribution plugin) needs the jars present first.
+// Gzip the tar so the artifact is a .tar.gz, matching the Ant bintar output.
+tasks.named('distTar', Tar) {
+    dependsOn 'jar', 'antResolveDependencies'
+    compression = Compression.GZIP
+    archiveExtension = 'tar.gz'
+}
+tasks.named('distZip') {
+    dependsOn 'jar', 'antResolveDependencies'
+}

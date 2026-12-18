@@ -1,0 +1,13 @@
+/*
+ * Gradle settings for the Apache Cassandra build.
+ *
+ * Phase 1 of the Gradle modernization: a SINGLE-project build that lives
+ * ALONGSIDE the existing Ant build. Ant stays the source of truth for the
+ * hard bootstrap steps (dependency resolution, the accord submodule, and
+ * generated sources). Gradle compiles, tests, and packages.
+ *
+ * Later phases will split this into a multi-project build. Keep this file
+ * simple for now; new `include` lines land here when that work starts.
+ */
+
+rootProject.name = 'cassandra'
