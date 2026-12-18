@@ -1332,9 +1332,10 @@ public class DatabaseDescriptor
         }
         else
         {
-            // offheap_buffers and offheap_objects with a limit of 0 would leave that usage unbounded
+            // offheap_buffers, offheap_objects and offheap_arena with a limit of 0 would leave that usage unbounded
             if (conf.memtable_allocation_type == Config.MemtableAllocationType.offheap_buffers
-                    || conf.memtable_allocation_type == Config.MemtableAllocationType.offheap_objects)
+                    || conf.memtable_allocation_type == Config.MemtableAllocationType.offheap_objects
+                    || conf.memtable_allocation_type == Config.MemtableAllocationType.offheap_arena)
                 throw new ConfigurationException("memtable_offheap_space must be positive when memtable_allocation_type is "
                                                  + conf.memtable_allocation_type
                                                  + ", otherwise off-heap memtable memory is not limited", false);

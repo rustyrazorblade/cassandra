@@ -25,15 +25,15 @@ import net.nicoulaj.compilecommand.annotations.Inline;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.concurrent.OpOrder;
+import org.apache.cassandra.utils.memory.AddressBasedAllocator;
 import org.apache.cassandra.utils.memory.MemoryUtil;
-import org.apache.cassandra.utils.memory.NativeAllocator;
 import org.apache.cassandra.utils.memory.NativeEndianMemoryUtil;
 
 public class NativeDecoratedKey extends DecoratedKey
 {
     final long peer;
 
-    public NativeDecoratedKey(Token token, NativeAllocator allocator, OpOrder.Group writeOp, ByteBuffer key)
+    public NativeDecoratedKey(Token token, AddressBasedAllocator allocator, OpOrder.Group writeOp, ByteBuffer key)
     {
         super(token);
         assert key != null;
@@ -45,7 +45,7 @@ public class NativeDecoratedKey extends DecoratedKey
         MemoryUtil.setBytes(peer + 4, key);
     }
 
-    public NativeDecoratedKey(Token token, NativeAllocator allocator, OpOrder.Group writeOp, byte[] keyBytes)
+    public NativeDecoratedKey(Token token, AddressBasedAllocator allocator, OpOrder.Group writeOp, byte[] keyBytes)
     {
         super(token);
         assert keyBytes != null;

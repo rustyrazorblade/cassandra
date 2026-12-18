@@ -1392,6 +1392,10 @@
         <pathelement location="${sstableloader.build.classes}"/>
      </classpath>
      <compilerarg value="-XDignore.symbol.file"/>
+     <!-- Since JDK 23 javac no longer runs classpath-discovered annotation processors by default
+          (JDK-8321314).  The JMH BenchmarkList and its generated benchmark classes come from the JMH
+          annotation processor, so it must be requested explicitly, or no microbench can run. -->
+     <compilerarg value="-proc:full"/>
      <!-- needed to compile org.apache.cassandra.utils.memory.BufferPoolTest -->
      <compilerarg line="${jdk11plus-javac-exports}"/>
      <src path="${test.anttasks.src}"/>

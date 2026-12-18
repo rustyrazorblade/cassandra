@@ -1376,7 +1376,8 @@ public class Config
         unslabbed_heap_buffers_logged,
         heap_buffers,
         offheap_buffers,
-        offheap_objects;
+        offheap_objects,
+        offheap_arena;
 
         public BufferType toBufferType()
         {
@@ -1388,6 +1389,7 @@ public class Config
                     return BufferType.ON_HEAP;
                 case offheap_buffers:
                 case offheap_objects:
+                case offheap_arena:
                     return BufferType.OFF_HEAP;
                 default:
                     throw new AssertionError();

@@ -45,6 +45,7 @@ import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.Promise;
+import org.apache.cassandra.utils.memory.ArenaPool;
 import org.apache.cassandra.utils.memory.HeapPool;
 import org.apache.cassandra.utils.memory.MemtableAllocator;
 import org.apache.cassandra.utils.memory.MemtableCleaner;
@@ -110,6 +111,9 @@ public abstract class AbstractAllocatorMemtable extends AbstractMemtableWithComm
         case offheap_objects:
             logger.debug("Memtables allocating with off-heap objects");
             return new NativePool(heapLimit, offHeapLimit, memtableCleanupThreshold, cleaner);
+        case offheap_arena:
+            logger.debug("Memtables allocating from an off-heap FFM arena");
+            return new ArenaPool(heapLimit, offHeapLimit, memtableCleanupThreshold, cleaner);
         default:
             throw new AssertionError();
         }
